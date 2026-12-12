@@ -70,7 +70,7 @@
     },
     "orca": {
       "repository": "https://github.com/stablyai/orca.git",
-      "verifiedRelease": "1.4.290",
+      "verifiedRelease": "1.4.301",
       "contract": {
         "slot": "gemini",
         "settingsOverrideKey": "agentCmdOverrides.gemini",

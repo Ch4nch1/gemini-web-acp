@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -27,6 +29,39 @@ import { ManagedBrowserController } from './browser.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
 const T3_PROVIDER_ID = 'gemini-web-acp';
+
+function safeRealpath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
+const CLI_REAL_PATH = safeRealpath(CLI_PATH);
+
+// npm bin shims and manual symlinks make argv[1] differ from import.meta.url.
+// Compare real paths so a symlinked launch still reaches the CLI dispatcher.
+export function isCliEntryPoint(argv1) {
+  if (typeof argv1 !== 'string' || !argv1) return false;
+  return safeRealpath(argv1) === CLI_REAL_PATH;
+}
+
+// Hosts such as T3 Code spawn the CLI file directly and require the execute bit
+// (accessSync with X_OK). Setup repairs the bit so a fresh clone registers.
+export function ensureCliExecutable(filePath = CLI_PATH) {
+  try {
+    const mode = statSync(filePath).mode & 0o777;
+    if ((mode & 0o111) !== 0) {
+      return { ok: true, changed: false, mode: mode.toString(8) };
+    }
+    const next = mode | 0o755;
+    chmodSync(filePath, next);
+    return { ok: true, changed: true, mode: next.toString(8) };
+  } catch (error) {
+    return { ok: false, changed: false, error: String(error?.message || error) };
+  }
+}
 
 const ORCA_VALUE_FLAGS = new Set(['--approval-mode', '--model', '-m', '--policy', '--admin-policy', '-e', '--extensions']);
 const ORCA_BOOL_FLAGS = new Set(['--yolo', '-y', '--sandbox', '-s', '--skip-trust', '--debug', '-d']);
@@ -199,7 +234,7 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
 `);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === CLI_PATH) {
+if (isCliEntryPoint(process.argv[1])) {
   const parsed = classifyCliInvocation(process.argv.slice(2));
   if (parsed.mode === 'version') {
     if (parsed.json) {
@@ -238,6 +273,7 @@ if (process.argv[1] && resolve(process.argv[1]) === CLI_PATH) {
     console.log(JSON.stringify(controller.stop(), null, 2));
   } else if (parsed.mode === 'setup') {
     const dir = ensureStateDir();
+    const executable = ensureCliExecutable();
     const token = ensureToken();
     const bootstrap = syncExtensionBootstrapFile({
       wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
@@ -247,7 +283,7 @@ if (process.argv[1] && resolve(process.argv[1]) === CLI_PATH) {
     const t3Result = t3Idx >= 0 && parsed.args[t3Idx + 1]
       ? configureT3Settings({ t3BaseDir: parsed.args[t3Idx + 1], apply: parsed.args.includes('--apply') })
       : null;
-    console.log(JSON.stringify({ ok: true, stateDir: dir, bootstrap, t3code: t3Result }, null, 2));
+    console.log(JSON.stringify({ ok: true, stateDir: dir, executable, bootstrap, t3code: t3Result }, null, 2));
   } else if (parsed.mode === 'status') {
     const payload = await queryDaemonEndpoint('/internal/health');
     console.log(JSON.stringify(payload, null, 2));
