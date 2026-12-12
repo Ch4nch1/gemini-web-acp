@@ -267,8 +267,9 @@ if (isCliEntryPoint(process.argv[1])) {
       token,
     });
     const hidden = !parsed.args.includes('--show');
+    const restart = parsed.args.includes('--restart');
     const controller = new ManagedBrowserController();
-    const launched = controller.launch({ hidden });
+    const launched = controller.launch({ hidden, restart });
     console.log(JSON.stringify({ ok: true, stateDir: dir, bootstrap, browser: launched }, null, 2));
   } else if (parsed.mode === 'open-extensions') {
     const token = ensureToken();

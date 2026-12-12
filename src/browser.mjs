@@ -384,17 +384,23 @@ export class ManagedBrowserController {
     };
   }
 
-  launch({ hidden = true, startUrl = 'https://gemini.google.com/app' } = {}) {
+  launch({ hidden = true, restart = false, startUrl = 'https://gemini.google.com/app' } = {}) {
     const current = this.status();
-    if (current.running && !current.shouldReplaceWithUnpacked) {
+    const procCmd = current.running && current.pid ? (inspectProcess(current.pid)?.command || '') : '';
+    const poisonedBrandedFlag = Boolean(
+      current.running &&
+      current.runningExecutable?.endsWith('/Google Chrome') &&
+      procCmd.includes('--disable-extensions-except='),
+    );
+    const needsRelaunch = Boolean(restart || current.shouldReplaceWithUnpacked || poisonedBrandedFlag);
+
+    if (current.running && !needsRelaunch) {
       if (hidden && current.pid) hideManagedBrowserOnMac(current.pid);
       else if (!hidden && current.pid) this.focusManagedWindow();
       return { ...current, reused: true };
     }
-    if (current.running && current.shouldReplaceWithUnpacked) {
-      // Old branded Chrome ignored --load-extension and has no unpacked extension installed;
-      // stop it cleanly so we can relaunch under Google Chrome for Testing / Edge / Brave!
-      this.stop();
+    if (current.running && needsRelaunch) {
+      this.stop({ preserveExecutable: !current.shouldReplaceWithUnpacked });
       waitForProfileUnlock(this.profileDir, 4_000);
     }
 
@@ -447,15 +453,24 @@ export class ManagedBrowserController {
     return { ...this.status(), pid: child.pid, running: true, reused: false, replacedBrandedChrome: Boolean(current.shouldReplaceWithUnpacked) };
   }
 
-  stop() {
+  stop({ preserveExecutable = true } = {}) {
     const meta = this.readMeta();
     const verified = verifyManagedBrowserProcess(meta, this.profileDir);
     if (verified.alive && verified.pid) {
       try {
         process.kill(verified.pid, 'SIGTERM');
       } catch {}
+      waitForProfileUnlock(this.profileDir, 4_000);
     }
-    rmSync(this.metaPath, { force: true });
+    if (preserveExecutable && meta?.executable) {
+      writeFileSync(
+        this.metaPath,
+        `${JSON.stringify({ ...meta, pid: null, pgid: null, stoppedAt: Date.now() }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+    } else {
+      rmSync(this.metaPath, { force: true });
+    }
     return { ok: true, stoppedPid: verified.alive ? verified.pid : null };
   }
 }

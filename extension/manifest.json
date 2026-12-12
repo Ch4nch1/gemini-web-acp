@@ -11,15 +11,18 @@
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
-    "http://127.0.0.1/*",
-    "ws://127.0.0.1/*"
+    "https://*.gemini.google.com/*",
+    "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://*.gemini.google.com/*"
+      ],
       "js": [
         "auto-allow.js",
         "content.js"
