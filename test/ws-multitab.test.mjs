@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import readline from 'node:readline';
 import test from 'node:test';
 import { createDaemonBackend, serveAcp } from '../src/acp.mjs';
+import { normalizeWebcodexMcpUrl, sha256 } from '../src/constants.mjs';
 import { createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs';
 import { TaskStore } from '../src/store.mjs';
-import { LoopbackWebCodexClient } from '../src/webcodex.mjs';
+import {
+  LoopbackWebCodexClient,
+  buildLoopbackToolSystemHeader,
+  discoverGitToplevel,
+  resolveWebCodexProjectTarget,
+} from '../src/webcodex.mjs';
 import { ExtensionWsHub } from '../src/ws-hub.mjs';
 
 function createRpcPeer(acpInput, acpOutput) {
@@ -46,6 +53,75 @@ function createRpcPeer(acpInput, acpOutput) {
     },
   };
 }
+
+test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery and nested CLI schema header', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'gwa-wc-disc-'));
+  const repoDir = join(tempRoot, 'Sample-Repo');
+  const stateHome = join(tempRoot, 'xdg-state');
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+
+  try {
+    const gitRoot = discoverGitToplevel(repoDir);
+    assert.ok(gitRoot);
+    const id = sha256(gitRoot);
+    const execProjId = `sample-repo-${id.slice(0, 10)}`;
+    const projStateDir = join(stateHome, 'webcodex', 'projects', 'personal', execProjId);
+    mkdirSync(join(projStateDir, 'credentials'), { recursive: true });
+
+    const portNum = 22078;
+    writeFileSync(
+      join(projStateDir, 'project.toml'),
+      [
+        'version = 2',
+        'project_name = "sample-repo"',
+        `port = ${portNum}`,
+        `executor_project_id = "${execProjId}"`,
+        'executor_client_id = "local-12345678-abcdef01"',
+      ].join('\n'),
+    );
+    writeFileSync(join(projStateDir, 'credentials', 'project-credential'), 'webcodex_testcredential\n');
+
+    const resolved = resolveWebCodexProjectTarget(repoDir, {
+      profile: 'personal',
+      env: { XDG_STATE_HOME: stateHome },
+    });
+    assert.equal(resolved.configured, true);
+    assert.equal(resolved.port, portNum);
+    assert.equal(resolved.url, normalizeWebcodexMcpUrl(`http://127.0.0.1:${portNum}`));
+    assert.equal(resolved.authHeader, 'Bearer webcodex_testcredential');
+    assert.equal(resolved.projectRef, `agent:local-12345678-abcdef01:${execProjId}`);
+
+    const header = buildLoopbackToolSystemHeader({
+      cwd: gitRoot,
+      sid: 's123456',
+      projectRef: resolved.projectRef,
+      tools: [
+        {
+          name: 'read_files',
+          description: 'Read bounded UTF-8 ranges within the Project.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              project: { type: 'string' },
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: { path: { type: 'string' }, start_line: { type: 'integer' }, limit: { type: 'integer' } },
+                },
+              },
+            },
+          },
+        },
+      ],
+    });
+    assert.ok(header.includes('items:[{path, start_line, limit}]'));
+    assert.ok(!header.includes('read_files({ project'));
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
 
 test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReAct Loop', async () => {
   const projA = mkdtempSync(join(tmpdir(), 'gwa-proj-a-'));
@@ -88,7 +164,12 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
             {
               name: 'read_files',
               description: 'Read bounded ranges of files in the registered repository.',
-              inputSchema: { type: 'object', properties: { paths: { type: 'array' } } },
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  items: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } } } },
+                },
+              },
             },
             {
               name: 'run_shell',
@@ -134,7 +215,7 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
 
   extWs.send(JSON.stringify({
     type: 'HELLO',
-    extensionVersion: '0.1.0',
+    extensionVersion: '0.2.0',
     managedTabs: [],
   }));
 
@@ -177,7 +258,7 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
 
       setTimeout(() => {
         if (text.includes('Inspect demo-repo') && !text.includes('[Local WebCodex Tool Results]')) {
-          const step1Out = 'Let me check `package.json` first.\n```mcp-call\n[{"tool":"read_files","args":{"paths":["package.json"]}}]\n```';
+          const step1Out = 'Let me check `package.json` first.\n```mcp-call\n[{"tool":"read_files","args":{"items":[{"path":"package.json"}]}}]\n```';
           extWs.send(JSON.stringify({
             type: 'STREAM_DELTA',
             sessionId,

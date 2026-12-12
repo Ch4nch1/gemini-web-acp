@@ -417,19 +417,22 @@ export class WebTaskCoordinator {
 
       let outboundPrompt = promptWithMarker(initialTask.prompt, initialTask.marker);
       let loopbackToolsEnabled = false;
+      const taskCwd = initialTask.directory || session?.cwd || process.cwd();
 
       if (transport === 'loopback' && initialTask.mode === 'task') {
         try {
-          const tools = await this.webcodex.listTools({ signal: slot.abortController.signal });
-          if (tools.length > 0) {
+          const wcCtx = await this.webcodex.resolveContext({
+            cwd: taskCwd,
+            signal: slot.abortController.signal,
+          });
+          if (wcCtx.tools.length > 0) {
             loopbackToolsEnabled = true;
             if (!isFollowUp) {
-              const cwd = initialTask.directory || session?.cwd || process.cwd();
               const header = buildLoopbackToolSystemHeader({
-                cwd,
+                cwd: taskCwd,
                 sid: shortSid(sessionId || taskId),
-                tools,
-                projectRef: this.webcodex.projectRef,
+                tools: wcCtx.tools,
+                projectRef: wcCtx.projectRef,
               });
               outboundPrompt = `${promptWithMarker(header, initialTask.marker)}\n\n${initialTask.prompt}`;
             }
@@ -543,6 +546,7 @@ export class WebTaskCoordinator {
           let output = '';
           try {
             const res = await this.webcodex.callTool(call.name, call.arguments, {
+              cwd: taskCwd,
               signal: slot.abortController.signal,
             });
             isError = res.isError;
@@ -716,7 +720,8 @@ export function createDaemonServer({
     const { pathname, searchParams } = url;
 
     if (pathname === '/internal/health' && req.method === 'GET') {
-      const wcStatus = await webcodex.probeStatus();
+      const probeCwd = searchParams.get('cwd') || null;
+      const wcStatus = await webcodex.probeStatus({ cwd: probeCwd });
       sendJson(res, 200, {
         ok: true,
         service: PACKAGE_NAME,

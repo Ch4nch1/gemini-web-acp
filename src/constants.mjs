@@ -1,10 +1,11 @@
 import { hash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_NAME = 'gemini-web-acp';
-export const PACKAGE_VERSION = '0.1.0';
+export const PACKAGE_VERSION = '0.2.0';
 export const ORCA_COMPAT_CLI_VERSION = '0.68.0';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
@@ -33,6 +34,35 @@ export class WebAcpError extends Error {
 
 export function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function realUserHomeDir() {
+  try {
+    const dir = userInfo().homedir;
+    if (dir) return dir;
+  } catch {}
+  return homedir();
+}
+
+export function webcodexStateBaseDir(env = process.env) {
+  if (env.XDG_STATE_HOME && env.XDG_STATE_HOME.trim()) {
+    return resolve(env.XDG_STATE_HOME.trim());
+  }
+  return join(realUserHomeDir(), '.local', 'state');
+}
+
+export function normalizeWebcodexMcpUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/mcp';
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
 }
 
 export function normalizeConversationTitle(rawTitle) {
@@ -158,11 +188,16 @@ export function wsExtensionUrl(env = process.env) {
 }
 
 export function webcodexUrl(env = process.env) {
-  return (env.GEMINI_WEB_ACP_WEBCODEX_URL || `http://127.0.0.1:${DEFAULT_WEBCODEX_PORT}`).trim();
+  if (env.GEMINI_WEB_ACP_WEBCODEX_URL && env.GEMINI_WEB_ACP_WEBCODEX_URL.trim()) {
+    return normalizeWebcodexMcpUrl(env.GEMINI_WEB_ACP_WEBCODEX_URL);
+  }
+  return `http://127.0.0.1:${DEFAULT_WEBCODEX_PORT}/mcp`;
 }
 
 export function webcodexAuthHeader(env = process.env) {
-  return (env.GEMINI_WEB_ACP_WEBCODEX_AUTH || '').trim();
+  const raw = (env.GEMINI_WEB_ACP_WEBCODEX_AUTH || '').trim();
+  if (!raw) return '';
+  return /^bearer\s+/i.test(raw) ? raw : `Bearer ${raw}`;
 }
 
 export function defaultToolTransport(env = process.env) {
