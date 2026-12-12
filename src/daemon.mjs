@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import {
@@ -465,6 +467,7 @@ export class WebTaskCoordinator {
           return;
         }
 
+        let stepEmittedAnyDelta = false;
         const stepResult = await this.#runSingleBrowserStep({
           taskId,
           sessionId: sessionId || taskId,
@@ -478,9 +481,10 @@ export class WebTaskCoordinator {
           stripToolBlocks: loopbackToolsEnabled,
           timeoutMs: taskBudgetMs,
           onCleanDelta: (delta) => {
-            const prefix = reactStep > 0 && accumulatedCleanReply && !accumulatedCleanReply.endsWith('\n\n')
+            const prefix = !stepEmittedAnyDelta && reactStep > 0 && accumulatedCleanReply && !accumulatedCleanReply.endsWith('\n\n')
               ? '\n\n'
               : '';
+            stepEmittedAnyDelta = true;
             if (prefix) {
               accumulatedCleanReply += prefix;
               this.emitTaskEvent(taskId, { type: 'reply_delta', delta: prefix, totalChars: accumulatedCleanReply.length });
@@ -673,6 +677,7 @@ export function createDaemonServer({
   browser = new ManagedBrowserController(),
   coordinator,
   upstreams = readUpstreamsLock(),
+  onShutdown = null,
   log = () => {},
   now = () => Date.now(),
 }) {
@@ -726,6 +731,7 @@ export function createDaemonServer({
         ok: true,
         service: PACKAGE_NAME,
         version: PACKAGE_VERSION,
+        pid: process.pid,
         node: process.version,
         now: now(),
         ws: wsHub.status(),
@@ -735,6 +741,14 @@ export function createDaemonServer({
         activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
         upstreams,
       });
+      return;
+    }
+
+    if (pathname === '/internal/shutdown' && req.method === 'POST') {
+      sendJson(res, 200, { ok: true, stopping: true, pid: process.pid });
+      if (typeof onShutdown === 'function') {
+        setTimeout(() => { void onShutdown('HTTP_SHUTDOWN'); }, 30).unref?.();
+      }
       return;
     }
 
@@ -1055,6 +1069,7 @@ export function createDaemonServer({
     async close() {
       wsHub.close();
       if (server.listening) {
+        server.closeAllConnections?.();
         await new Promise((resolveClose) => server.close(resolveClose));
       }
     },
@@ -1112,7 +1127,20 @@ export async function startDaemon(env = process.env) {
     log,
   });
 
-  const daemon = createDaemonServer({
+  const pidFile = join(dir, 'daemon.pid');
+  let stopping = false;
+  let daemon;
+  const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    log({ event: 'daemon_stopping', signal, pid: process.pid });
+    rmSync(pidFile, { force: true });
+    await daemon?.close();
+    store.close();
+    process.exit(0);
+  };
+
+  daemon = createDaemonServer({
     host: '127.0.0.1',
     port: listenPort,
     token,
@@ -1121,24 +1149,21 @@ export async function startDaemon(env = process.env) {
     webcodex,
     browser,
     coordinator,
+    onShutdown: shutdown,
     log,
   });
 
   const { port: boundPort } = await daemon.listen();
+  writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
   log({
     event: 'daemon_started',
+    pid: process.pid,
     dir,
     port: boundPort,
     recovered,
     node: process.version,
   });
 
-  const shutdown = async (signal) => {
-    log({ event: 'daemon_stopping', signal });
-    await daemon.close();
-    store.close();
-    process.exit(0);
-  };
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 

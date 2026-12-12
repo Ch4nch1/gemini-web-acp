@@ -14,7 +14,9 @@ import {
   LoopbackWebCodexClient,
   buildLoopbackToolSystemHeader,
   discoverGitToplevel,
+  parseLoopbackToolCalls,
   resolveWebCodexProjectTarget,
+  stripLoopbackToolBlocks,
 } from '../src/webcodex.mjs';
 import { ExtensionWsHub } from '../src/ws-hub.mjs';
 
@@ -118,6 +120,17 @@ test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery and nested CLI s
     });
     assert.ok(header.includes('items:[{path, start_line, limit}]'));
     assert.ok(!header.includes('read_files({ project'));
+
+    const bareDomFence = '正在读取配置：\n```\n[{"tool":"read_files","args":{"items":[{"path":"package.json"}]}}]\n```';
+    const parsedBare = parseLoopbackToolCalls(bareDomFence);
+    assert.equal(parsedBare.length, 1);
+    assert.equal(parsedBare[0].name, 'read_files');
+    assert.deepEqual(parsedBare[0].arguments, { items: [{ path: 'package.json' }] });
+    assert.equal(stripLoopbackToolBlocks(bareDomFence), '正在读取配置：');
+
+    const normalJsonExample = '示例配置：\n```json\n{"name":"demo","version":"1.0.0"}\n```';
+    assert.equal(parseLoopbackToolCalls(normalJsonExample).length, 0);
+    assert.equal(stripLoopbackToolBlocks(normalJsonExample), normalJsonExample);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

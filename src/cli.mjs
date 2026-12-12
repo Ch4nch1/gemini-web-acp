@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -75,6 +76,8 @@ export function classifyCliInvocation(argv) {
 
   const first = argv[0];
   if (first === 'daemon') return { mode: 'daemon', args: argv.slice(1) };
+  if (first === 'stop-daemon') return { mode: 'stop-daemon', args: argv.slice(1) };
+  if (first === 'restart-daemon') return { mode: 'restart-daemon', args: argv.slice(1) };
   if (first === 'host-mcp') return { mode: 'host-mcp', args: argv.slice(1) };
   if (first === 'launch-browser') return { mode: 'launch-browser', args: argv.slice(1) };
   if (first === 'open-extensions') return { mode: 'open-extensions', args: argv.slice(1) };
@@ -259,6 +262,32 @@ if (isCliEntryPoint(process.argv[1])) {
   } else if (parsed.mode === 'daemon') {
     const { startDaemon } = await import('./daemon.mjs');
     await startDaemon();
+  } else if (parsed.mode === 'stop-daemon' || parsed.mode === 'restart-daemon') {
+    const dir = ensureStateDir();
+    try { await queryDaemonEndpoint('/internal/shutdown', { method: 'POST' }); } catch {}
+    const lsof = spawnSync('/usr/sbin/lsof', [`-tiTCP:${port()}`, '-sTCP:LISTEN'], { encoding: 'utf8' });
+    for (const rawPid of (lsof.stdout || '').trim().split(/\r?\n/)) {
+      const pid = Number(rawPid.trim());
+      if (Number.isInteger(pid) && pid > 1) {
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+      }
+    }
+    spawnSync('sleep', ['0.4']);
+    if (parsed.mode === 'stop-daemon') {
+      console.log(JSON.stringify({ ok: true, stoppedPort: port() }, null, 2));
+    } else {
+      const token = ensureToken();
+      syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${port()}/ws/extension`, token });
+      const logFd = openSync(join(dir, 'daemon.log'), 'a');
+      const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'daemon'], {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+      });
+      child.unref();
+      spawnSync('sleep', ['0.8']);
+      const status = await queryDaemonEndpoint('/internal/health');
+      console.log(JSON.stringify({ ok: true, restartedPid: child.pid, status }, null, 2));
+    }
   } else if (parsed.mode === 'launch-browser') {
     const dir = ensureStateDir();
     const token = ensureToken();

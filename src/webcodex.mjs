@@ -176,66 +176,119 @@ export function neutralizeRuleOutputForWeb(rawText) {
     .replace(/必须遵循/g, '遵循');
 }
 
+const DEFAULT_KNOWN_WEBCODEX_TOOLS = new Set([
+  'read_files',
+  'search_project_texts',
+  'edit_project_files',
+  'run_shell',
+  'observe_jobs',
+  'stop_job',
+  'read_tool_manifest',
+  'call_runtime_tool',
+  'list_projects',
+]);
+
+function extractToolCandidate(obj, { requireKnownTool = false, allowedToolNames = null } = {}) {
+  if (!isPlainObject(obj)) return null;
+  const hasExplicitArgs = isPlainObject(obj.args) || isPlainObject(obj.arguments);
+  const name = typeof obj.tool === 'string'
+    ? obj.tool.trim()
+    : (typeof obj.name === 'string' && hasExplicitArgs ? obj.name.trim() : '');
+  if (!name) return null;
+  if (requireKnownTool) {
+    const allowed = allowedToolNames instanceof Set && allowedToolNames.size > 0
+      ? allowedToolNames
+      : DEFAULT_KNOWN_WEBCODEX_TOOLS;
+    if (!allowed.has(name)) return null;
+    if (!hasExplicitArgs && typeof obj.tool !== 'string') return null;
+  }
+  const args = isPlainObject(obj.arguments)
+    ? obj.arguments
+    : (isPlainObject(obj.args) ? obj.args : {});
+  return { name, arguments: args };
+}
+
+function parseToolBlockBody(body, { requireKnownTool = false, allowedToolNames = null } = {}) {
+  const trimmed = String(body || '').trim();
+  if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) return [];
+  const parsedCalls = [];
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    if (items.length === 0) return [];
+    for (const item of items) {
+      const candidate = extractToolCandidate(item, { requireKnownTool, allowedToolNames });
+      if (!candidate) return [];
+      parsedCalls.push(candidate);
+    }
+    return parsedCalls;
+  } catch {}
+
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return [];
+  for (const ln of lines) {
+    if (!ln.startsWith('{')) return [];
+    try {
+      const candidate = extractToolCandidate(JSON.parse(ln), { requireKnownTool, allowedToolNames });
+      if (!candidate) return [];
+      parsedCalls.push(candidate);
+    } catch {
+      return [];
+    }
+  }
+  return parsedCalls;
+}
+
 // Extracts structured tool calls emitted by Gemini Web in Loopback ReAct mode.
-// Supports ```mcp-call ... ``` JSON/JSONL blocks as well as <mcp_call>{...}</mcp_call>.
-export function parseLoopbackToolCalls(markdownText) {
+// Supports ```mcp-call ... ```, bare ``` / ```json blocks (Gemini Web DOM strips unknown fence labels!),
+// as well as <mcp_call>{...}</mcp_call>.
+export function parseLoopbackToolCalls(markdownText, { allowedToolNames = null } = {}) {
   const text = String(markdownText || '');
   const calls = [];
 
-  const pushCandidate = (obj) => {
-    if (!isPlainObject(obj)) return;
-    const name = typeof obj.tool === 'string'
-      ? obj.tool.trim()
-      : (typeof obj.name === 'string' ? obj.name.trim() : '');
-    if (!name) return;
-    const args = isPlainObject(obj.arguments)
-      ? obj.arguments
-      : (isPlainObject(obj.args) ? obj.args : {});
-    calls.push({ name, arguments: args });
-  };
-
-  const tryParseBlock = (body) => {
-    const trimmed = body.trim();
-    if (!trimmed) return;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) parsed.forEach(pushCandidate);
-      else pushCandidate(parsed);
-      return;
-    } catch {}
-    for (const line of trimmed.split(/\r?\n/)) {
-      const ln = line.trim();
-      if (!ln.startsWith('{')) continue;
-      try {
-        pushCandidate(JSON.parse(ln));
-      } catch {}
-    }
-  };
-
-  const fenceRe = /```(?:mcp-call|json:mcp-call|tool-call)\s*\n([\s\S]*?)```/gi;
+  const anyFenceRe = /```([a-zA-Z0-9_:-]*)\s*\n([\s\S]*?)```/g;
   let match;
-  while ((match = fenceRe.exec(text)) !== null) {
-    tryParseBlock(match[1]);
+  while ((match = anyFenceRe.exec(text)) !== null) {
+    const lang = (match[1] || '').trim().toLowerCase();
+    const isExplicitTag = lang === 'mcp-call' || lang === 'json:mcp-call' || lang === 'tool-call';
+    const isGenericFence = lang === '' || lang === 'json' || lang === 'jsonl';
+    if (!isExplicitTag && !isGenericFence) continue;
+    const blockCalls = parseToolBlockBody(match[2], {
+      requireKnownTool: !isExplicitTag,
+      allowedToolNames,
+    });
+    calls.push(...blockCalls);
   }
 
   const xmlRe = /<mcp_call>\s*([\s\S]*?)\s*<\/mcp_call>/gi;
   while ((match = xmlRe.exec(text)) !== null) {
-    tryParseBlock(match[1]);
+    calls.push(...parseToolBlockBody(match[1], { requireKnownTool: false, allowedToolNames }));
   }
 
   return calls;
 }
 
-// Strips raw ```mcp-call blocks (including incomplete trailing blocks while streaming)
+// Strips raw ```mcp-call (and bare ``` / ```json tool-call) blocks, including incomplete trailing blocks while streaming,
 // so ACP clients only see clean human prose + native ACP tool_call cards.
-export function stripLoopbackToolBlocks(markdownText, { streaming = false } = {}) {
+export function stripLoopbackToolBlocks(markdownText, { streaming = false, allowedToolNames = null } = {}) {
   let out = String(markdownText || '')
-    .replace(/```(?:mcp-call|json:mcp-call|tool-call)\s*\n[\s\S]*?```/gi, '')
+    .replace(/```([a-zA-Z0-9_:-]*)\s*\n([\s\S]*?)```/g, (full, rawLang, body) => {
+      const lang = String(rawLang || '').trim().toLowerCase();
+      const isExplicitTag = lang === 'mcp-call' || lang === 'json:mcp-call' || lang === 'tool-call';
+      if (isExplicitTag) return '';
+      const isGenericFence = lang === '' || lang === 'json' || lang === 'jsonl';
+      if (isGenericFence && parseToolBlockBody(body, { requireKnownTool: true, allowedToolNames }).length > 0) {
+        return '';
+      }
+      return full;
+    })
     .replace(/<mcp_call>[\s\S]*?<\/mcp_call>/gi, '');
 
   if (streaming) {
     out = out
       .replace(/```(?:mcp-call|json:mcp-call|tool-call)[\s\S]*$/i, '')
+      .replace(/```(?:json|jsonl)?\s*\n\s*(?:\[\s*)?\{\s*"(?:tool|name)"\s*:[\s\S]*$/i, '')
       .replace(/<mcp_call[\s\S]*$/i, '');
   }
   return out.replace(/\n{3,}/g, '\n\n').trim();
