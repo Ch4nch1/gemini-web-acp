@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -76,6 +77,7 @@ export function classifyCliInvocation(argv) {
   if (first === 'daemon') return { mode: 'daemon', args: argv.slice(1) };
   if (first === 'host-mcp') return { mode: 'host-mcp', args: argv.slice(1) };
   if (first === 'launch-browser') return { mode: 'launch-browser', args: argv.slice(1) };
+  if (first === 'open-extensions') return { mode: 'open-extensions', args: argv.slice(1) };
   if (first === 'stop-browser') return { mode: 'stop-browser', args: argv.slice(1) };
   if (first === 'setup') return { mode: 'setup', args: argv.slice(1) };
   if (first === 'status') return { mode: 'status', args: argv.slice(1) };
@@ -268,6 +270,13 @@ if (isCliEntryPoint(process.argv[1])) {
     const controller = new ManagedBrowserController();
     const launched = controller.launch({ hidden });
     console.log(JSON.stringify({ ok: true, stateDir: dir, bootstrap, browser: launched }, null, 2));
+  } else if (parsed.mode === 'open-extensions') {
+    const token = ensureToken();
+    syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${port()}/ws/extension`, token });
+    const controller = new ManagedBrowserController();
+    const focused = controller.focusManagedWindow();
+    const copied = spawnSync('pbcopy', [], { input: controller.extDir, encoding: 'utf8' }).status === 0;
+    console.log(JSON.stringify({ ...focused, copiedExtensionPathToClipboard: copied, nextStep: 'Open chrome://extensions -> Developer mode -> Load unpacked -> Cmd+Shift+G -> Cmd+V -> Select' }, null, 2));
   } else if (parsed.mode === 'stop-browser') {
     const controller = new ManagedBrowserController();
     console.log(JSON.stringify(controller.stop(), null, 2));

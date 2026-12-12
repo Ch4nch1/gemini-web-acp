@@ -305,16 +305,60 @@ export class ManagedBrowserController {
     }
   }
 
-  status() {
-    const target = detectChromiumTarget(this.env);
+  #resolveTarget() {
+    const preferred = (this.env.GEMINI_WEB_ACP_BROWSER || 'auto').trim().toLowerCase();
+    const meta = this.readMeta();
+    // If the user already unpacked the extension into an existing branded Chrome profile (Option A),
+    // stick to that exact browser executable so macOS Keychain Safe Storage cookies stay decryptable!
+    if (
+      preferred === 'auto' &&
+      !this.env.GEMINI_WEB_ACP_BROWSER_BIN &&
+      meta?.executable &&
+      isExtensionInstalledInProfile(this.profileDir) &&
+      (isExecutableFile(meta.executable) || existsSync(meta.executable))
+    ) {
+      const isBranded = meta.executable.endsWith('/Google Chrome');
+      return {
+        mode: 'exec',
+        executable: meta.executable,
+        appName: meta.appName || (isBranded ? BRANDED_CHROME_APP.appName : null),
+        supportsUnpackedExtension: !isBranded,
+        extensionLoadWarning: null,
+      };
+    }
+    return detectChromiumTarget(this.env);
+  }
+
+  focusManagedWindow() {
     const meta = this.readMeta();
     const verified = verifyManagedBrowserProcess(meta, this.profileDir);
+    if (!verified.alive || !verified.pid) {
+      return { ok: false, running: false, pid: null };
+    }
+    if (process.platform === 'darwin') {
+      const script = `tell application "System Events"
+        set matchingProcs to (every process whose unix id is ${verified.pid})
+        repeat with p in matchingProcs
+          set visible of p to true
+          set frontmost of p to true
+        end repeat
+      end tell`;
+      spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 3_000 });
+    }
+    return { ok: true, running: true, pid: verified.pid, extensionDir: this.extDir };
+  }
+
+  status() {
+    const target = this.#resolveTarget();
+    const meta = this.readMeta();
+    const verified = verifyManagedBrowserProcess(meta, this.profileDir);
+    const extInstalled = isExtensionInstalledInProfile(this.profileDir);
     const runningExecutable = verified.alive ? (meta?.executable || null) : null;
     const runningBrandedWithoutExt = Boolean(
       verified.alive &&
       runningExecutable &&
       runningExecutable.endsWith('/Google Chrome') &&
-      !isExtensionInstalledInProfile(this.profileDir),
+      !extInstalled,
     );
     const shouldReplaceWithUnpacked = Boolean(
       runningBrandedWithoutExt &&
@@ -326,8 +370,9 @@ export class ManagedBrowserController {
       executable: target?.executable || null,
       appName: target?.appName || null,
       supportsUnpackedExtension: target?.supportsUnpackedExtension ?? null,
-      extensionLoadWarning: target?.extensionLoadWarning || (
-        runningBrandedWithoutExt ? BRANDED_CHROME_WARNING : null
+      extensionInstalledInProfile: extInstalled,
+      extensionLoadWarning: extInstalled ? null : (
+        target?.extensionLoadWarning || (runningBrandedWithoutExt ? BRANDED_CHROME_WARNING : null)
       ),
       profileId: this.profileId,
       profileDir: this.profileDir,
@@ -343,6 +388,7 @@ export class ManagedBrowserController {
     const current = this.status();
     if (current.running && !current.shouldReplaceWithUnpacked) {
       if (hidden && current.pid) hideManagedBrowserOnMac(current.pid);
+      else if (!hidden && current.pid) this.focusManagedWindow();
       return { ...current, reused: true };
     }
     if (current.running && current.shouldReplaceWithUnpacked) {
@@ -352,7 +398,7 @@ export class ManagedBrowserController {
       waitForProfileUnlock(this.profileDir, 4_000);
     }
 
-    const target = detectChromiumTarget(this.env);
+    const target = this.#resolveTarget();
     if (!target) {
       throw new WebAcpError(
         'ERR_BROWSER_NOT_FOUND',
