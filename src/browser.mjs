@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -57,6 +58,44 @@ function isExecutableFile(filePath) {
   } catch {
     return false;
   }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function readProfileSingletonLockPid(profileDir) {
+  if (!profileDir) return null;
+  try {
+    const linkTarget = readlinkSync(join(profileDir, 'SingletonLock'));
+    const match = String(linkTarget).match(/-(\d+)$/);
+    if (!match) return null;
+    const pid = Number(match[1]);
+    return isPidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isExtensionInstalledInProfile(profileDir) {
+  if (!profileDir) return false;
+  for (const name of ['Preferences', 'Secure Preferences']) {
+    const prefFile = join(profileDir, 'Default', name);
+    if (!existsSync(prefFile)) continue;
+    try {
+      const raw = readFileSync(prefFile, 'utf8');
+      if (raw.includes('Gemini Web ACP Bridge') || raw.includes('gemini-web-acp/extension')) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
 }
 
 function findPlaywrightChromeForTesting(homeDir) {
@@ -197,24 +236,28 @@ function findPidByProfileDir(profileDir) {
   return pids[0] || null;
 }
 
-// Ported from Krittof/gemini-web-bridge-cli (MIT) mac_proc.py:
-// Three-proof PID ownership verification (PID alive + PGID match + exact --user-data-dir substring)
-// so we NEVER hide or terminate the user's daily browser instance!
-export function verifyManagedBrowserProcess(meta) {
-  if (!meta || !meta.profileDir) {
+// Ported from Krittof/gemini-web-bridge-cli (MIT) mac_proc.py + SingletonLock fallback:
+// Verifies PID ownership against exact --user-data-dir so we NEVER touch the user's daily browser!
+export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
+  const profileDir = meta?.profileDir || profileDirOverride;
+  if (!profileDir) {
     return { alive: false };
   }
-  if (Number.isInteger(meta.pid) && meta.pid > 1) {
+  if (meta && Number.isInteger(meta.pid) && meta.pid > 1) {
     const info = inspectProcess(meta.pid);
     if (info) {
-      if ((!meta.pgid || info.pgid === meta.pgid) && info.command.includes(`--user-data-dir=${meta.profileDir}`)) {
+      if ((!meta.pgid || info.pgid === meta.pgid) && info.command.includes(`--user-data-dir=${profileDir}`)) {
         return { alive: true, ...info };
       }
     }
   }
-  const pgrepPid = findPidByProfileDir(meta.profileDir);
+  const pgrepPid = findPidByProfileDir(profileDir);
   if (pgrepPid) {
-    return { alive: true, pid: pgrepPid, pgid: null, command: `--user-data-dir=${meta.profileDir}` };
+    return { alive: true, pid: pgrepPid, pgid: null, command: `--user-data-dir=${profileDir}` };
+  }
+  const lockPid = readProfileSingletonLockPid(profileDir);
+  if (lockPid && (!meta?.pid || lockPid === meta.pid)) {
+    return { alive: true, pid: lockPid, pgid: meta?.pgid || null, command: `SingletonLock:${profileDir}` };
   }
   return { alive: false };
 }
@@ -229,6 +272,15 @@ export function hideManagedBrowserOnMac(pid) {
   end tell`;
   const res = spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 3_000 });
   return res.status === 0;
+}
+
+function waitForProfileUnlock(profileDir, maxWaitMs = 4_000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (!readProfileSingletonLockPid(profileDir)) return true;
+    spawnSync('sleep', ['0.15']);
+  }
+  return !readProfileSingletonLockPid(profileDir);
 }
 
 export class ManagedBrowserController {
@@ -256,26 +308,50 @@ export class ManagedBrowserController {
   status() {
     const target = detectChromiumTarget(this.env);
     const meta = this.readMeta();
-    const verified = verifyManagedBrowserProcess(meta);
+    const verified = verifyManagedBrowserProcess(meta, this.profileDir);
+    const runningExecutable = verified.alive ? (meta?.executable || null) : null;
+    const runningBrandedWithoutExt = Boolean(
+      verified.alive &&
+      runningExecutable &&
+      runningExecutable.endsWith('/Google Chrome') &&
+      !isExtensionInstalledInProfile(this.profileDir),
+    );
+    const shouldReplaceWithUnpacked = Boolean(
+      runningBrandedWithoutExt &&
+      target?.supportsUnpackedExtension &&
+      target.executable !== runningExecutable,
+    );
+
     return {
       executable: target?.executable || null,
       appName: target?.appName || null,
       supportsUnpackedExtension: target?.supportsUnpackedExtension ?? null,
-      extensionLoadWarning: target?.extensionLoadWarning || null,
+      extensionLoadWarning: target?.extensionLoadWarning || (
+        runningBrandedWithoutExt ? BRANDED_CHROME_WARNING : null
+      ),
       profileId: this.profileId,
       profileDir: this.profileDir,
       extensionDir: this.extDir,
       running: verified.alive,
       pid: verified.alive ? verified.pid : null,
+      runningExecutable,
+      shouldReplaceWithUnpacked,
     };
   }
 
   launch({ hidden = true, startUrl = 'https://gemini.google.com/app' } = {}) {
     const current = this.status();
-    if (current.running) {
+    if (current.running && !current.shouldReplaceWithUnpacked) {
       if (hidden && current.pid) hideManagedBrowserOnMac(current.pid);
       return { ...current, reused: true };
     }
+    if (current.running && current.shouldReplaceWithUnpacked) {
+      // Old branded Chrome ignored --load-extension and has no unpacked extension installed;
+      // stop it cleanly so we can relaunch under Google Chrome for Testing / Edge / Brave!
+      this.stop();
+      waitForProfileUnlock(this.profileDir, 4_000);
+    }
+
     const target = detectChromiumTarget(this.env);
     if (!target) {
       throw new WebAcpError(
@@ -322,12 +398,12 @@ export class ManagedBrowserController {
     if (hidden && child.pid) {
       setTimeout(() => hideManagedBrowserOnMac(child.pid), 1_200).unref?.();
     }
-    return { ...this.status(), pid: child.pid, running: true, reused: false };
+    return { ...this.status(), pid: child.pid, running: true, reused: false, replacedBrandedChrome: Boolean(current.shouldReplaceWithUnpacked) };
   }
 
   stop() {
     const meta = this.readMeta();
-    const verified = verifyManagedBrowserProcess(meta);
+    const verified = verifyManagedBrowserProcess(meta, this.profileDir);
     if (verified.alive && verified.pid) {
       try {
         process.kill(verified.pid, 'SIGTERM');
