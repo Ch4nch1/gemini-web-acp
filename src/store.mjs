@@ -1,0 +1,621 @@
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  WebAcpError,
+  isGenericWindowTitle,
+  normalizeConversationUrl,
+  normalizeRoots,
+  parseConversationId,
+  sha256,
+} from './constants.mjs';
+
+export const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
+
+const TRANSITIONS = {
+  queued: new Set(['submitting', 'cancelled', 'failed']),
+  submitting: new Set(['running', 'cancelled', 'failed', 'attention_required']),
+  running: new Set(['completed', 'cancelled', 'failed', 'attention_required']),
+  attention_required: new Set(['running', 'cancelled', 'failed', 'completed']),
+  completed: new Set(),
+  cancelled: new Set(),
+  failed: new Set(),
+};
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id TEXT PRIMARY KEY,
+  cwd TEXT NOT NULL,
+  roots_json TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('task', 'chat')),
+  model TEXT NOT NULL DEFAULT 'default',
+  tool_transport TEXT NOT NULL DEFAULT 'loopback' CHECK (tool_transport IN ('loopback', 'native', 'none')),
+  attach_directory TEXT,
+  conversation_url TEXT,
+  conversation_id TEXT,
+  tab_id INTEGER,
+  last_task_id TEXT,
+  first_marker TEXT,
+  last_marker TEXT,
+  window_title TEXT,
+  synced_external_count INTEGER NOT NULL DEFAULT 0,
+  turns INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id TEXT PRIMARY KEY,
+  session_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('task', 'chat')),
+  model TEXT,
+  directory TEXT,
+  continue_from_task_id TEXT,
+  conversation_url TEXT,
+  window_title TEXT,
+  timeout_ms INTEGER,
+  react_steps INTEGER NOT NULL DEFAULT 0,
+  released INTEGER NOT NULL DEFAULT 0,
+  marker TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  prompt_hash TEXT NOT NULL,
+  roots_json TEXT,
+  status TEXT NOT NULL CHECK (
+    status IN ('queued', 'submitting', 'running', 'completed', 'cancelled', 'failed', 'attention_required')
+  ),
+  reply TEXT,
+  thought TEXT,
+  error_code TEXT,
+  error_detail TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_status_created ON tasks (status, created_at);
+CREATE INDEX IF NOT EXISTS tasks_session_created ON tasks (session_id, created_at);
+`;
+
+export class TaskStore {
+  constructor({ dbPath = ':memory:', now = () => Date.now() } = {}) {
+    this.now = now;
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL');
+    this.db.exec('PRAGMA busy_timeout = 5000');
+    this.db.exec(SCHEMA);
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  validateDirectory(rawPath, { mustExist = false } = {}) {
+    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'directory must be a valid non-empty path.');
+    }
+    if (!isAbsolute(rawPath)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'directory must be an absolute path.');
+    }
+    const resolved = resolve(rawPath);
+    if (resolved === '/') {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'directory must identify a local folder other than root "/".');
+    }
+    if (mustExist && (!existsSync(resolved) || !statSync(resolved).isDirectory())) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', `directory does not exist or is not a folder: ${resolved}`);
+    }
+    return resolved;
+  }
+
+  upsertSession({
+    sessionId,
+    cwd,
+    additionalDirectories = [],
+    mode = 'task',
+    model = 'default',
+    toolTransport = 'loopback',
+    attachDirectory,
+  }) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'sessionId is required.');
+    }
+    const roots = normalizeRoots([cwd, ...(Array.isArray(additionalDirectories) ? additionalDirectories : [])]);
+    if (mode !== 'task' && mode !== 'chat') {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    }
+    if (!['loopback', 'native', 'none'].includes(toolTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    }
+    const resolvedAttach = attachDirectory === null
+      ? null
+      : (attachDirectory ? this.validateDirectory(attachDirectory) : (roots[0] !== '/' ? roots[0] : null));
+    const at = this.now();
+    const existing = this.getSession(sessionId);
+    if (existing) {
+      if (existing.turns > 0 && mode !== existing.mode) {
+        throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task and Chat mode.', 409);
+      }
+      this.db.prepare(`
+        UPDATE sessions
+        SET cwd = ?, roots_json = ?, mode = ?, model = ?, tool_transport = ?, attach_directory = ?, updated_at = ?
+        WHERE session_id = ?
+      `).run(
+        roots[0],
+        JSON.stringify(roots),
+        mode,
+        model,
+        toolTransport,
+        attachDirectory === undefined ? existing.attach_directory : resolvedAttach,
+        at,
+        sessionId,
+      );
+      return this.getSession(sessionId);
+    }
+
+    this.db.prepare(`
+      INSERT INTO sessions (
+        session_id, cwd, roots_json, mode, model, tool_transport, attach_directory, turns, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    `).run(sessionId, roots[0], JSON.stringify(roots), mode, model, toolTransport, resolvedAttach, at, at);
+    return this.getSession(sessionId);
+  }
+
+  getSession(sessionId) {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(sessionId);
+    if (!row) return null;
+    return {
+      ...row,
+      roots: JSON.parse(row.roots_json),
+    };
+  }
+
+  listSessions({ cwd = null, limit = 100 } = {}) {
+    const capped = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 100;
+    const rows = cwd
+      ? this.db.prepare('SELECT * FROM sessions WHERE cwd = ? ORDER BY updated_at DESC LIMIT ?').all(resolve(cwd), capped)
+      : this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?').all(capped);
+    return rows.map((row) => ({
+      ...row,
+      roots: JSON.parse(row.roots_json),
+    }));
+  }
+
+  listSessionTasks(sessionId) {
+    if (!sessionId) return [];
+    const rows = this.db.prepare(`
+      SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
+    `).all(sessionId);
+    return rows.map((row) => ({
+      ...row,
+      released: Boolean(row.released),
+      roots: row.roots_json ? JSON.parse(row.roots_json) : null,
+    }));
+  }
+
+  updateSessionOptions(sessionId, { mode, model, toolTransport, attachDirectory } = {}) {
+    const session = this.getSession(sessionId);
+    if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+    const nextMode = mode ?? session.mode;
+    const nextModel = model ?? session.model;
+    const nextTransport = toolTransport ?? session.tool_transport;
+    const nextAttach = attachDirectory === undefined
+      ? session.attach_directory
+      : (attachDirectory === null ? null : this.validateDirectory(attachDirectory));
+    if (nextMode !== 'task' && nextMode !== 'chat') {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    }
+    if (!['loopback', 'native', 'none'].includes(nextTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    }
+    if (session.turns > 0 && nextMode !== session.mode) {
+      throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task and Chat mode.', 409);
+    }
+    this.db.prepare(`
+      UPDATE sessions
+      SET mode = ?, model = ?, tool_transport = ?, attach_directory = ?, updated_at = ?
+      WHERE session_id = ?
+    `).run(nextMode, nextModel, nextTransport, nextAttach, this.now(), sessionId);
+    return this.getSession(sessionId);
+  }
+
+  bindSessionConversation(sessionId, { conversationUrl = null, tabId = null, windowTitle = null } = {}) {
+    if (!sessionId) return null;
+    const normalizedUrl = conversationUrl ? normalizeConversationUrl(conversationUrl) : null;
+    const conversationId = normalizedUrl ? parseConversationId(normalizedUrl) : null;
+    const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
+    const numericTabId = Number.isInteger(tabId) && tabId > 0 ? tabId : null;
+    this.db.prepare(`
+      UPDATE sessions
+      SET
+        conversation_url = COALESCE(?, conversation_url),
+        conversation_id = COALESCE(?, conversation_id),
+        tab_id = COALESCE(?, tab_id),
+        window_title = COALESCE(?, window_title),
+        updated_at = ?
+      WHERE session_id = ?
+    `).run(normalizedUrl, conversationId, numericTabId, meaningfulTitle, this.now(), sessionId);
+    return this.getSession(sessionId);
+  }
+
+  recordSessionSubmission(sessionId, { taskId, marker, conversationUrl = null, windowTitle = null } = {}) {
+    if (!sessionId || !taskId || !marker) return null;
+    const normalizedUrl = conversationUrl ? normalizeConversationUrl(conversationUrl) : null;
+    const conversationId = normalizedUrl ? parseConversationId(normalizedUrl) : null;
+    const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
+    this.db.prepare(`
+      UPDATE sessions
+      SET
+        turns = CASE WHEN last_task_id IS ? THEN turns ELSE turns + 1 END,
+        synced_external_count = CASE WHEN last_task_id IS ? THEN synced_external_count ELSE 0 END,
+        last_task_id = ?,
+        first_marker = COALESCE(first_marker, ?),
+        last_marker = ?,
+        conversation_url = COALESCE(?, conversation_url),
+        conversation_id = COALESCE(?, conversation_id),
+        window_title = COALESCE(?, window_title),
+        updated_at = ?
+      WHERE session_id = ?
+    `).run(taskId, taskId, taskId, marker, marker, normalizedUrl, conversationId, meaningfulTitle, this.now(), sessionId);
+    return this.getSession(sessionId);
+  }
+
+  recordExternalTurns(sessionId, rawTurns, { beforeTaskId = null, windowTitle = null } = {}) {
+    if (!sessionId || !Array.isArray(rawTurns)) {
+      return { delta: [], session: sessionId ? this.getSession(sessionId) : null };
+    }
+    const normalized = rawTurns
+      .filter((item) => item && typeof item === 'object' && typeof item.prompt === 'string' && item.prompt.trim())
+      .map((item) => ({
+        prompt: item.prompt.trim(),
+        reply: typeof item.reply === 'string' ? item.reply.trim() : '',
+      }));
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const session = this.getSession(sessionId);
+      if (!session) {
+        this.db.exec('COMMIT');
+        return { delta: [], session: null };
+      }
+
+      const alreadySynced = Number.isInteger(session.synced_external_count) && session.synced_external_count > 0
+        ? session.synced_external_count
+        : 0;
+      const delta = normalized.slice(alreadySynced);
+      const nextExternalCount = Math.max(alreadySynced, normalized.length);
+      const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
+      const effectiveTitle = meaningfulTitle || session.window_title || null;
+
+      if (delta.length > 0) {
+        const beforeTask = beforeTaskId ? this.get(beforeTaskId) : null;
+        const baseTs = beforeTask ? beforeTask.created_at : this.now();
+        const insertStmt = this.db.prepare(`
+          INSERT OR IGNORE INTO tasks (
+            task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
+            timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
+            reply, thought, error_code, error_detail, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, 0, 'web:manual', ?, ?, ?, 'completed', ?, NULL, NULL, NULL, ?, ?)
+        `);
+
+        let insertedCount = 0;
+        for (let i = 0; i < delta.length; i += 1) {
+          const item = delta[i];
+          const ordinal = alreadySynced + i;
+          const hashKey = `${session.last_marker || sessionId}:${ordinal}:${item.prompt}`;
+          const manualTaskId = `web-${sessionId.slice(0, 8)}-${sha256(hashKey).slice(0, 12)}`;
+          const promptHash = sha256(JSON.stringify(['web:manual', session.mode, ordinal, item.prompt]));
+          const ts = baseTs + i;
+          const res = insertStmt.run(
+            manualTaskId,
+            sessionId,
+            session.mode,
+            session.model && session.model !== 'default' ? session.model : null,
+            session.attach_directory || null,
+            session.conversation_url || null,
+            effectiveTitle,
+            item.prompt,
+            promptHash,
+            session.roots_json,
+            item.reply,
+            ts,
+            ts,
+          );
+          insertedCount += Number(res.changes || 0);
+        }
+
+        if (beforeTask) {
+          const bumpedTs = Math.max(beforeTask.created_at, baseTs + delta.length);
+          this.db.prepare('UPDATE tasks SET created_at = ?, updated_at = ? WHERE task_id = ?')
+            .run(bumpedTs, Math.max(beforeTask.updated_at, bumpedTs), beforeTask.task_id);
+        }
+
+        this.db.prepare(`
+          UPDATE sessions
+          SET turns = turns + ?, synced_external_count = ?, window_title = COALESCE(?, window_title), updated_at = ?
+          WHERE session_id = ?
+        `).run(insertedCount, nextExternalCount, meaningfulTitle, this.now(), sessionId);
+      } else if (meaningfulTitle && meaningfulTitle !== session.window_title) {
+        this.db.prepare('UPDATE sessions SET window_title = ?, updated_at = ? WHERE session_id = ?')
+          .run(meaningfulTitle, this.now(), sessionId);
+      }
+
+      this.db.exec('COMMIT');
+      return { delta, session: this.getSession(sessionId) };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  deleteSession(sessionId) {
+    this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
+  }
+
+  get(taskId) {
+    const row = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+    if (!row) return null;
+    return {
+      ...row,
+      released: Boolean(row.released),
+      roots: row.roots_json ? JSON.parse(row.roots_json) : null,
+    };
+  }
+
+  createTask({
+    taskId,
+    sessionId = null,
+    prompt,
+    mode = 'task',
+    model = null,
+    directory = null,
+    requireExistingDirectory = true,
+    continueFromTaskId = null,
+    timeoutMs = null,
+    marker,
+    roots = null,
+  }) {
+    if (typeof taskId !== 'string' || !taskId.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'taskId is required.');
+    }
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'prompt is required.');
+    }
+    if (mode !== 'task' && mode !== 'chat') {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    }
+    if (typeof marker !== 'string' || !marker.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'marker is required.');
+    }
+
+    const normalizedDir = directory ? this.validateDirectory(directory, { mustExist: false }) : null;
+    const normalizedModel = typeof model === 'string' && model.trim() && model !== 'default'
+      ? model.trim()
+      : null;
+    const promptHash = sha256(JSON.stringify([
+      mode,
+      prompt,
+      normalizedDir,
+      normalizedModel,
+      continueFromTaskId || null,
+    ]));
+
+    const existing = this.get(taskId);
+    if (existing) {
+      if (existing.prompt_hash !== promptHash) {
+        throw new WebAcpError('ERR_TASK_ID_CONFLICT', 'taskId already exists with a different request.', 409);
+      }
+      return { task: existing, created: false };
+    }
+
+    let effectiveDir = normalizedDir
+      ? this.validateDirectory(normalizedDir, { mustExist: requireExistingDirectory })
+      : null;
+    const session = sessionId ? this.getSession(sessionId) : null;
+    let inheritedUrl = session?.conversation_url || null;
+    let inheritedTitle = session?.window_title || null;
+    let effectiveRoots = roots;
+
+    if (continueFromTaskId) {
+      const parent = this.get(continueFromTaskId);
+      if (!parent) {
+        throw new WebAcpError('ERR_PARENT_TASK_NOT_FOUND', `continue_from_task_id not found: ${continueFromTaskId}`, 404);
+      }
+      if (parent.mode !== mode) {
+        throw new WebAcpError(
+          'ERR_PARENT_MODE_MISMATCH',
+          `continue_from_task_id belongs to a ${parent.mode} conversation, not ${mode}.`,
+          409,
+        );
+      }
+      if (!effectiveDir) effectiveDir = parent.directory || null;
+      inheritedUrl = inheritedUrl || parent.conversation_url || null;
+      inheritedTitle = inheritedTitle || parent.window_title || null;
+      if (!effectiveRoots && parent.roots) effectiveRoots = parent.roots;
+    }
+
+    const normalizedRoots = effectiveRoots
+      ? normalizeRoots(effectiveRoots)
+      : (effectiveDir ? normalizeRoots([effectiveDir]) : null);
+    const resolvedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : null;
+    const at = this.now();
+
+    this.db.prepare(`
+      INSERT INTO tasks (
+        task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
+        timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
+        reply, thought, error_code, error_detail, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, NULL, ?, ?)
+    `).run(
+      taskId,
+      sessionId,
+      mode,
+      normalizedModel,
+      effectiveDir,
+      continueFromTaskId || null,
+      inheritedUrl,
+      inheritedTitle,
+      resolvedTimeoutMs,
+      marker,
+      prompt,
+      promptHash,
+      normalizedRoots ? JSON.stringify(normalizedRoots) : null,
+      at,
+      at,
+    );
+
+    return { task: this.get(taskId), created: true };
+  }
+
+  updateTaskMeta(taskId, { conversationUrl, windowTitle, model, reactSteps, thought } = {}) {
+    const current = this.get(taskId);
+    if (!current) return null;
+    const nextUrl = conversationUrl ? (normalizeConversationUrl(conversationUrl) || current.conversation_url) : current.conversation_url;
+    const nextTitle = typeof windowTitle === 'string' && windowTitle.trim() ? windowTitle.trim() : current.window_title;
+    const nextModel = typeof model === 'string' && model.trim() ? model.trim() : current.model;
+    const nextSteps = Number.isInteger(reactSteps) ? reactSteps : current.react_steps;
+    const nextThought = typeof thought === 'string' ? thought : current.thought;
+    this.db.prepare(`
+      UPDATE tasks
+      SET conversation_url = ?, window_title = ?, model = ?, react_steps = ?, thought = ?, updated_at = ?
+      WHERE task_id = ?
+    `).run(nextUrl ?? null, nextTitle ?? null, nextModel ?? null, nextSteps, nextThought ?? null, this.now(), taskId);
+    return this.get(taskId);
+  }
+
+  transition(taskId, nextStatus, {
+    reply = null,
+    thought = null,
+    errorCode = null,
+    errorDetail = null,
+    conversationUrl = null,
+    windowTitle = null,
+  } = {}) {
+    const current = this.get(taskId);
+    if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
+    const allowed = TRANSITIONS[current.status];
+    if (!allowed || !allowed.has(nextStatus)) {
+      throw new WebAcpError(
+        'ERR_TASK_TRANSITION',
+        `Illegal transition ${current.status} -> ${nextStatus} for ${taskId}.`,
+        409,
+      );
+    }
+
+    const nextUrl = conversationUrl
+      ? (normalizeConversationUrl(conversationUrl) || current.conversation_url)
+      : current.conversation_url;
+    const nextTitle = typeof windowTitle === 'string' && windowTitle.trim()
+      ? windowTitle.trim()
+      : current.window_title;
+
+    this.db.prepare(`
+      UPDATE tasks SET
+        status = ?,
+        reply = COALESCE(?, reply),
+        thought = COALESCE(?, thought),
+        error_code = ?,
+        error_detail = ?,
+        conversation_url = ?,
+        window_title = ?,
+        updated_at = ?
+      WHERE task_id = ? AND status = ?
+    `).run(
+      nextStatus,
+      reply,
+      thought,
+      errorCode,
+      errorDetail,
+      nextUrl ?? null,
+      nextTitle ?? null,
+      this.now(),
+      taskId,
+      current.status,
+    );
+
+    const updated = this.get(taskId);
+    if (updated.status !== nextStatus) {
+      throw new WebAcpError('ERR_TASK_TRANSITION', `Task ${taskId} changed concurrently.`, 409);
+    }
+    return updated;
+  }
+
+  cancel(taskId) {
+    const current = this.get(taskId);
+    if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
+    if (TERMINAL_STATUSES.has(current.status)) return current;
+    return this.transition(taskId, 'cancelled');
+  }
+
+  releaseTask(taskId, { confirmed = true } = {}) {
+    if (!confirmed) {
+      throw new WebAcpError('ERR_RELEASE_UNCONFIRMED', 'Release requires confirmed=true.', 400);
+    }
+    const current = this.get(taskId);
+    if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
+    if (!TERMINAL_STATUSES.has(current.status)) {
+      this.transition(taskId, 'cancelled', {
+        errorCode: 'ERR_RELEASED',
+        errorDetail: 'Tracking released at caller request.',
+      });
+    }
+    this.db.prepare('UPDATE tasks SET released = 1, updated_at = ? WHERE task_id = ?').run(this.now(), taskId);
+    return this.get(taskId);
+  }
+
+  // Multi-session concurrency: dequeue the oldest queued task whose session has NO in-flight task!
+  nextRunnableQueued() {
+    const row = this.db.prepare(`
+      SELECT t.*
+      FROM tasks t
+      WHERE t.status = 'queued'
+        AND (
+          t.session_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1 FROM tasks active
+            WHERE active.session_id = t.session_id
+              AND active.task_id != t.task_id
+              AND active.status IN ('submitting', 'running')
+          )
+        )
+      ORDER BY t.created_at ASC, t.rowid ASC
+      LIMIT 1
+    `).get();
+    if (!row) return null;
+    return {
+      ...row,
+      released: Boolean(row.released),
+      roots: row.roots_json ? JSON.parse(row.roots_json) : null,
+    };
+  }
+
+  activeTaskForSession(sessionId) {
+    if (!sessionId) return null;
+    return this.db.prepare(`
+      SELECT * FROM tasks
+      WHERE session_id = ? AND status IN ('queued', 'submitting', 'running')
+      ORDER BY created_at DESC LIMIT 1
+    `).get(sessionId) ?? null;
+  }
+
+  activeTasks() {
+    return this.db.prepare(`
+      SELECT * FROM tasks
+      WHERE status IN ('submitting', 'running')
+      ORDER BY updated_at DESC
+    `).all();
+  }
+
+  counts() {
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS count FROM tasks GROUP BY status').all();
+    return Object.fromEntries(rows.map((row) => [row.status, row.count]));
+  }
+
+  interruptRecovered(detail = 'The daemon restarted while the task was active.') {
+    const changed = this.db.prepare(`
+      UPDATE tasks SET
+        status = 'attention_required',
+        error_code = 'ERR_DAEMON_RESTARTED',
+        error_detail = ?,
+        updated_at = ?
+      WHERE status IN ('submitting', 'running')
+    `).run(detail, this.now());
+    return Number(changed.changes || 0);
+  }
+}

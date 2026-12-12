@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-12",
+  "runtime": {
+    "engine": "node",
+    "minimumVersion": "24.13.1",
+    "verifiedLocalVersion": "24.22.1",
+    "rationale": "Matches T3 Code engines.node (^24.13.1) and Orca Electron Node 24 runtime with built-in node:sqlite, global WebSocket, and zero external npm dependencies."
+  },
+  "foundations": {
+    "geminiWebBridgeCli": {
+      "repository": "https://github.com/Krittof/gemini-web-bridge-cli.git",
+      "verifiedRef": "1e6af34",
+      "verifiedRelease": "1.3.2",
+      "license": "MIT",
+      "adoptedMechanisms": [
+        "persistentExtensionWebSocket",
+        "isolatedChromiumUserDataDir",
+        "macosThreeProofProcessOwnershipAndHide",
+        "alwaysAllowBackgroundMicrotaskEngine",
+        "gemini4PeriodicTableModelPicker",
+        "streamingFenceAndTableRowHoldback"
+      ]
+    },
+    "webcodex": {
+      "repository": "https://github.com/yyjeqhc/webcodex.git",
+      "verifiedRef": "0474f79",
+      "verifiedRelease": "0.5.1",
+      "license": "Apache-2.0",
+      "adoptedMechanisms": [
+        "loopbackCliMcpSurfaceHeader",
+        "expectedReadRevisionOptimisticLock",
+        "durableObserveJobs",
+        "optionalCloudflareOauthDcrTunnel"
+      ]
+    },
+    "designReferencesOnly": [
+      {
+        "name": "ZeroG-Code-release",
+        "adoptedInvariants": [
+          "sessionTabsManagedWindowIsolation",
+          "shortSendLockWithConcurrentMultiTabRotation2200ms",
+          "holdForMcpInFlightCompletionGuard",
+          "ruleDocPromptFilterNeutralization"
+        ]
+      },
+      {
+        "name": "MCP-SuperAssistant-G",
+        "note": "Zero GPL code copied; pure state-machine invariants only.",
+        "adoptedInvariants": [
+          "landingToConcreteConversationUrlMigration",
+          "orderedTimeoutHierarchyToolLessThanWsLessThanTurn",
+          "compactCliToolIndexBudget"
+        ]
+      }
+    ]
+  },
+  "hosts": {
+    "t3code": {
+      "repository": "https://github.com/pingdotgg/t3code.git",
+      "verifiedRef": "44f977f4e819c2355cb2f8c75b93547fb9815fec",
+      "contract": {
+        "driver": "acpRegistry",
+        "source": "local",
+        "spawnArgs": ["acp"],
+        "probeClientName": "t3-code-provider-test",
+        "protocolVersion": 1,
+        "requiresLazySessionNew": true
+      }
+    },
+    "orca": {
+      "repository": "https://github.com/stablyai/orca.git",
+      "verifiedRelease": "1.4.290",
+      "contract": {
+        "slot": "gemini",
+        "settingsOverrideKey": "agentCmdOverrides.gemini",
+        "minimumReportedCliVersion": "0.68.0",
+        "spawnFlags": ["--acp", "--experimental-acp"],
+        "protocolVersion": 1,
+        "requiresLazySessionNew": true
+      }
+    }
+  }
+}

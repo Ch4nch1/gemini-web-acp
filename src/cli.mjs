@@ -1,0 +1,267 @@
+#!/usr/bin/env node
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ORCA_COMPAT_CLI_VERSION,
+  PACKAGE_NAME,
+  PACKAGE_VERSION,
+  baseUrl,
+  ensureStateDir,
+  ensureToken,
+  port,
+  readUpstreamsLock,
+  stateDir,
+  syncExtensionBootstrapFile,
+  tokenPath,
+} from './constants.mjs';
+import { ManagedBrowserController } from './browser.mjs';
+
+const CLI_PATH = fileURLToPath(import.meta.url);
+const T3_PROVIDER_ID = 'gemini-web-acp';
+
+const ORCA_VALUE_FLAGS = new Set(['--approval-mode', '--model', '-m', '--policy', '--admin-policy', '-e', '--extensions']);
+const ORCA_BOOL_FLAGS = new Set(['--yolo', '-y', '--sandbox', '-s', '--skip-trust', '--debug', '-d']);
+
+export function classifyCliInvocation(argv) {
+  if (argv.includes('--help') || argv.includes('-h')) return { mode: 'help' };
+  if (argv.includes('--version') || argv.includes('-v')) {
+    return { mode: 'version', json: argv.includes('--json') };
+  }
+
+  const first = argv[0];
+  if (first === 'daemon') return { mode: 'daemon', args: argv.slice(1) };
+  if (first === 'host-mcp') return { mode: 'host-mcp', args: argv.slice(1) };
+  if (first === 'launch-browser') return { mode: 'launch-browser', args: argv.slice(1) };
+  if (first === 'stop-browser') return { mode: 'stop-browser', args: argv.slice(1) };
+  if (first === 'setup') return { mode: 'setup', args: argv.slice(1) };
+  if (first === 'status') return { mode: 'status', args: argv.slice(1) };
+  if (first === 'quota') return { mode: 'quota', args: argv.slice(1) };
+  if (first === 'models') return { mode: 'models', args: argv.slice(1) };
+  if (first === 'acp') return { mode: 'acp', hostHint: 't3code', passthrough: argv.slice(1) };
+
+  let hasAcpFlag = false;
+  const passthrough = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--acp' || token === '--experimental-acp') {
+      hasAcpFlag = true;
+      continue;
+    }
+    if (ORCA_BOOL_FLAGS.has(token) || token.startsWith('--approval-mode=') || token.startsWith('--model=')) {
+      passthrough.push(token);
+      continue;
+    }
+    if (ORCA_VALUE_FLAGS.has(token)) {
+      passthrough.push(token);
+      if (i + 1 < argv.length) {
+        passthrough.push(argv[i + 1]);
+        i += 1;
+      }
+      continue;
+    }
+    return { mode: 'unknown', unknownArg: token };
+  }
+
+  if (hasAcpFlag) return { mode: 'acp', hostHint: 'orca', passthrough };
+  return { mode: 'help' };
+}
+
+export function buildT3ProviderEntry({ commandPath = CLI_PATH } = {}) {
+  return {
+    driver: 'acpRegistry',
+    enabled: true,
+    displayName: 'Gemini Web (Multi-Tab + WebCodex)',
+    config: {
+      source: 'local',
+      commandPath,
+      commandArgs: ['acp'],
+      authMethodId: '',
+      distribution: 'auto',
+      customModels: [],
+    },
+  };
+}
+
+export function configureT3Settings({
+  t3BaseDir,
+  commandPath = CLI_PATH,
+  apply = false,
+  remove = false,
+  backupRoot = join(stateDir(), 'backups'),
+} = {}) {
+  const settingsFile = join(resolve(t3BaseDir), 'userdata', 'settings.json');
+  if (!existsSync(settingsFile)) {
+    return { ok: false, skipped: true, reason: `T3 settings not found at ${settingsFile}` };
+  }
+  if (!statSync(settingsFile).isFile()) {
+    throw new Error(`Not a regular file: ${settingsFile}`);
+  }
+  const original = readFileSync(settingsFile, 'utf8');
+  const parsed = JSON.parse(original);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('T3 settings.json must contain a JSON object.');
+  }
+  parsed.providerInstances ??= {};
+  const current = parsed.providerInstances[T3_PROVIDER_ID];
+  let changed = false;
+
+  if (remove) {
+    if (current) {
+      delete parsed.providerInstances[T3_PROVIDER_ID];
+      changed = true;
+    }
+  } else {
+    const desired = buildT3ProviderEntry({ commandPath });
+    if (!current || JSON.stringify(current) !== JSON.stringify(desired)) {
+      parsed.providerInstances[T3_PROVIDER_ID] = desired;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { ok: true, changed: false, applied: true, providerId: T3_PROVIDER_ID, file: settingsFile };
+  }
+  if (!apply) {
+    return {
+      ok: true,
+      changed: true,
+      applied: false,
+      providerId: T3_PROVIDER_ID,
+      file: settingsFile,
+      entry: parsed.providerInstances[T3_PROVIDER_ID] ?? null,
+    };
+  }
+
+  mkdirSync(backupRoot, { recursive: true });
+  const stamp = new Date().toISOString().replaceAll(':', '-');
+  const backupDir = mkdtempSync(join(backupRoot, `t3-${stamp}-`));
+  const backupFile = join(backupDir, 'settings.json');
+  writeFileSync(backupFile, original, { flag: 'wx' });
+
+  const tempFile = join(dirname(settingsFile), `.settings.json.${process.pid}.tmp`);
+  writeFileSync(tempFile, `${JSON.stringify(parsed, null, 2)}\n`, { flag: 'wx' });
+  renameSync(tempFile, settingsFile);
+
+  return {
+    ok: true,
+    changed: true,
+    applied: true,
+    removed: Boolean(remove),
+    providerId: T3_PROVIDER_ID,
+    file: settingsFile,
+    backup: backupFile,
+  };
+}
+
+async function queryDaemonEndpoint(pathname, { method = 'GET', body } = {}) {
+  const tok = readFileSync(tokenPath(), 'utf8').trim();
+  const response = await fetch(`${baseUrl()}${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${tok}`,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    const err = new Error(payload?.detail || `HTTP ${response.status}`);
+    err.payload = payload;
+    throw err;
+  }
+  return payload;
+}
+
+function printHelp() {
+  console.log(`${PACKAGE_NAME} v${PACKAGE_VERSION} (Orca CLI compat ${ORCA_COMPAT_CLI_VERSION})
+
+Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unified ACP v1:
+  ${PACKAGE_NAME} daemon                 Start local HTTP/SSE + /ws/extension daemon on 127.0.0.1:${port()}
+  ${PACKAGE_NAME} launch-browser [--show] Launch isolated Chromium profile with MV3 extension preloaded
+  ${PACKAGE_NAME} stop-browser           Stop the isolated managed Chromium process
+  ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (T3 Code / Zed)
+  ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
+  ${PACKAGE_NAME} host-mcp               8-tool stdio MCP for Claude Code / Codex / Antigravity
+  ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token & extension/bridge-config.json (optional T3 registration)
+  ${PACKAGE_NAME} status                 Query daemon, extension WS, browser profile, & WebCodex status
+  ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
+  ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
+  ${PACKAGE_NAME} --version [--json]     Report Orca-compatible version (${ORCA_COMPAT_CLI_VERSION})
+`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === CLI_PATH) {
+  const parsed = classifyCliInvocation(process.argv.slice(2));
+  if (parsed.mode === 'version') {
+    if (parsed.json) {
+      console.log(JSON.stringify({
+        name: PACKAGE_NAME,
+        version: PACKAGE_VERSION,
+        orcaCompatVersion: ORCA_COMPAT_CLI_VERSION,
+        node: process.version,
+        upstreams: readUpstreamsLock(),
+      }, null, 2));
+    } else {
+      console.log(ORCA_COMPAT_CLI_VERSION);
+    }
+  } else if (parsed.mode === 'acp') {
+    const { serveAcp } = await import('./acp.mjs');
+    await serveAcp();
+  } else if (parsed.mode === 'host-mcp') {
+    const { serveHostMcp } = await import('./host-mcp.mjs');
+    serveHostMcp();
+  } else if (parsed.mode === 'daemon') {
+    const { startDaemon } = await import('./daemon.mjs');
+    await startDaemon();
+  } else if (parsed.mode === 'launch-browser') {
+    const dir = ensureStateDir();
+    const token = ensureToken();
+    const bootstrap = syncExtensionBootstrapFile({
+      wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
+      token,
+    });
+    const hidden = !parsed.args.includes('--show');
+    const controller = new ManagedBrowserController();
+    const launched = controller.launch({ hidden });
+    console.log(JSON.stringify({ ok: true, stateDir: dir, bootstrap, browser: launched }, null, 2));
+  } else if (parsed.mode === 'stop-browser') {
+    const controller = new ManagedBrowserController();
+    console.log(JSON.stringify(controller.stop(), null, 2));
+  } else if (parsed.mode === 'setup') {
+    const dir = ensureStateDir();
+    const token = ensureToken();
+    const bootstrap = syncExtensionBootstrapFile({
+      wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
+      token,
+    });
+    const t3Idx = parsed.args.indexOf('--t3-dir');
+    const t3Result = t3Idx >= 0 && parsed.args[t3Idx + 1]
+      ? configureT3Settings({ t3BaseDir: parsed.args[t3Idx + 1], apply: parsed.args.includes('--apply') })
+      : null;
+    console.log(JSON.stringify({ ok: true, stateDir: dir, bootstrap, t3code: t3Result }, null, 2));
+  } else if (parsed.mode === 'status') {
+    const payload = await queryDaemonEndpoint('/internal/health');
+    console.log(JSON.stringify(payload, null, 2));
+  } else if (parsed.mode === 'models') {
+    const modeIdx = parsed.args.indexOf('--mode');
+    const mode = modeIdx >= 0 && parsed.args[modeIdx + 1] === 'chat' ? 'chat' : 'task';
+    console.log(JSON.stringify(await queryDaemonEndpoint(`/internal/models?mode=${mode}`), null, 2));
+  } else if (parsed.mode === 'quota') {
+    console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota'), null, 2));
+  } else if (parsed.mode === 'unknown') {
+    console.error(`Unknown argument: ${parsed.unknownArg}`);
+    printHelp();
+    process.exitCode = 2;
+  } else {
+    printHelp();
+  }
+}

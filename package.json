@@ -1,0 +1,18 @@
+{
+  "name": "gemini-web-acp",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Background Isolated-Browser Gemini Web Bridge + Multi-Tab Concurrent Session Router + Loopback WebCodex MCP ReAct Engine + Unified ACP v1 adapter for T3 Code, Orca, and Zed.",
+  "type": "module",
+  "bin": {
+    "gemini-web-acp": "./src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --no-warnings --test test/*.test.mjs test/contracts/*.test.mjs",
+    "test:contracts": "node --no-warnings --test test/contracts/*.test.mjs"
+  }
+}

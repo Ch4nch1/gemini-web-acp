@@ -1,0 +1,668 @@
+/*
+ * gemini-web-acp —— MV3 Background Service Worker
+ * -----------------------------------------------------------------
+ * Combines:
+ *   1. Persistent WebSocket RPC + Streaming Event transport to ws://127.0.0.1:18769/ws/extension
+ *      (Krittof/gemini-web-bridge-cli MIT pattern, replacing 350ms HTTP polling)
+ *   2. Multi-Session Managed Window & Tab Pool (`sessionTabs`, `managedTabIds`, `managedWindowId`)
+ *      with short 2-3s send mutex + concurrent background streaming + 2200ms active-tab rotation
+ *      (ZeroG multi-tab anti-throttling pattern, never touching user's unmanaged tabs)
+ *   3. First-turn `/app` -> `/app/<conversationId>` URL migration tracking
+ *      (MCP-SuperAssistant-G state-machine invariant)
+ */
+'use strict';
+
+const EXTENSION_VERSION = '0.1.0';
+const DEFAULT_WS_URL = 'ws://127.0.0.1:18769/ws/extension';
+const KEEPALIVE_ALARM = 'gwa-ws-keepalive';
+const TAB_ROTATE_INTERVAL_MS = 2200;
+const SEND_MUTEX_MAX_HOLD_MS = 6000;
+
+let ws = null;
+let wsConnecting = false;
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+let rotateTimer = null;
+let lastRotateIndex = 0;
+
+let managedWindowId = null;
+// sessionId -> { sessionId, tabId, conversationUrl, activeTurnId, generating, updatedAt }
+const sessionTabs = new Map();
+// tabId -> sessionId
+const tabSessions = new Map();
+const managedTabIds = new Set();
+
+// Short send-phase mutex queue so two tabs never fight for clipboard/focus during the 1.5s paste+submit window,
+// while releasing immediately upon TURN_STAGE='submitted' so multiple tabs generate concurrently!
+let sendLockHolder = null;
+const sendLockWaiters = [];
+
+function parseConversationId(url) {
+  if (typeof url !== 'string') return null;
+  const m = url.match(/\/app\/([a-zA-Z0-9_-]{6,})/);
+  if (m && m[1] !== 'settings' && m[1] !== 'usage' && m[1] !== 'download') {
+    return m[1];
+  }
+  return null;
+}
+
+function snapshotManagedTabs() {
+  return Array.from(sessionTabs.values()).map((entry) => ({
+    sessionId: entry.sessionId,
+    tabId: entry.tabId,
+    conversationUrl: entry.conversationUrl || null,
+    activeTurnId: entry.activeTurnId || null,
+    generating: Boolean(entry.generating),
+  }));
+}
+
+async function persistPoolToSessionStorage() {
+  try {
+    if (!chrome.storage?.session) return;
+    await chrome.storage.session.set({
+      managedWindowId,
+      managedPool: snapshotManagedTabs(),
+    });
+  } catch {}
+}
+
+async function hydratePoolFromSessionStorage() {
+  try {
+    if (!chrome.storage?.session) return;
+    const stored = await chrome.storage.session.get(['managedWindowId', 'managedPool']);
+    if (Number.isInteger(stored.managedWindowId)) {
+      try {
+        await chrome.windows.get(stored.managedWindowId);
+        managedWindowId = stored.managedWindowId;
+      } catch {
+        managedWindowId = null;
+      }
+    }
+    if (Array.isArray(stored.managedPool)) {
+      for (const item of stored.managedPool) {
+        if (!item?.sessionId || !Number.isInteger(item.tabId)) continue;
+        try {
+          const tab = await chrome.tabs.get(item.tabId);
+          if (tab?.id) {
+            const rec = {
+              sessionId: item.sessionId,
+              tabId: tab.id,
+              conversationUrl: tab.url || item.conversationUrl || null,
+              activeTurnId: item.activeTurnId || null,
+              generating: Boolean(item.generating),
+              updatedAt: Date.now(),
+            };
+            sessionTabs.set(item.sessionId, rec);
+            tabSessions.set(tab.id, item.sessionId);
+            managedTabIds.add(tab.id);
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+/* ------------------------------------------------ WebSocket Transport */
+
+async function loadBridgeConfig() {
+  let fileCfg = {};
+  try {
+    const resp = await fetch(chrome.runtime.getURL('bridge-config.json'), { cache: 'no-store' });
+    if (resp.ok) fileCfg = await resp.json();
+  } catch {}
+
+  let storageCfg = {};
+  try {
+    storageCfg = await chrome.storage.local.get(['wsUrl', 'token']);
+  } catch {}
+
+  return {
+    wsUrl: storageCfg.wsUrl || fileCfg.wsUrl || DEFAULT_WS_URL,
+    token: storageCfg.token || fileCfg.token || '',
+  };
+}
+
+function wsSend(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delayMs = Math.min(1000 * Math.pow(2, Math.min(reconnectAttempt, 4)), 15000);
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectWebSocket();
+  }, delayMs);
+}
+
+async function connectWebSocket() {
+  if (wsConnecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+    return;
+  }
+  wsConnecting = true;
+  try {
+    const { wsUrl, token } = await loadBridgeConfig();
+    const targetUrl = token
+      ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+      : wsUrl;
+
+    const socket = new WebSocket(targetUrl);
+    ws = socket;
+
+    socket.onopen = () => {
+      wsConnecting = false;
+      reconnectAttempt = 0;
+      wsSend({
+        type: 'HELLO',
+        extensionVersion: EXTENSION_VERSION,
+        userAgent: navigator.userAgent,
+        managedTabs: snapshotManagedTabs(),
+      });
+    };
+
+    socket.onmessage = (evt) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(evt.data || ''));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'PING') {
+        wsSend({
+          type: 'PONG',
+          ts: Date.now(),
+          managedTabs: snapshotManagedTabs(),
+        });
+        return;
+      }
+
+      if (msg.type === 'RPC_REQUEST' && typeof msg.id === 'string') {
+        void handleRpcCommand(msg.id, msg.command, msg.payload || {});
+      }
+    };
+
+    socket.onclose = () => {
+      wsConnecting = false;
+      if (ws === socket) ws = null;
+      scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+      wsConnecting = false;
+      try { socket.close(); } catch {}
+    };
+  } catch {
+    wsConnecting = false;
+    scheduleReconnect();
+  }
+}
+
+/* ------------------------------------------- Short Send-Phase Mutex */
+
+function acquireSendMutex(turnId) {
+  return new Promise((resolveMutex) => {
+    const grant = () => {
+      const autoReleaseTimer = setTimeout(() => {
+        releaseSendMutex(turnId);
+      }, SEND_MUTEX_MAX_HOLD_MS);
+      sendLockHolder = { turnId, autoReleaseTimer };
+      resolveMutex();
+    };
+    if (!sendLockHolder) {
+      grant();
+    } else {
+      sendLockWaiters.push(grant);
+    }
+  });
+}
+
+function releaseSendMutex(turnId) {
+  if (!sendLockHolder) return;
+  if (turnId && sendLockHolder.turnId !== turnId) return;
+  clearTimeout(sendLockHolder.autoReleaseTimer);
+  sendLockHolder = null;
+  const next = sendLockWaiters.shift();
+  if (next) next();
+}
+
+/* ------------------------------ Multi-Tab 2200ms Background Rotation */
+
+function ensureRotationLoop() {
+  if (rotateTimer) return;
+  rotateTimer = setInterval(async () => {
+    const generatingEntries = Array.from(sessionTabs.values()).filter((e) => e.generating && Number.isInteger(e.tabId));
+    if (generatingEntries.length < 2) return;
+
+    // Never steal focus from the user if they happen to be viewing an unmanaged tab in the same window
+    try {
+      if (managedWindowId) {
+        const activeTabs = await chrome.tabs.query({ windowId: managedWindowId, active: true });
+        const currentActive = activeTabs[0];
+        if (currentActive && !managedTabIds.has(currentActive.id)) {
+          return;
+        }
+      }
+    } catch {}
+
+    lastRotateIndex = (lastRotateIndex + 1) % generatingEntries.length;
+    const target = generatingEntries[lastRotateIndex];
+    try {
+      await chrome.tabs.update(target.tabId, { active: true });
+    } catch {}
+  }, TAB_ROTATE_INTERVAL_MS);
+}
+
+/* -------------------------------------- Managed Window & Tab Routing */
+
+async function ensureManagedWindow(initialUrl) {
+  if (managedWindowId !== null) {
+    try {
+      const win = await chrome.windows.get(managedWindowId);
+      if (win?.id) return { windowId: win.id, initialTabId: null };
+    } catch {
+      managedWindowId = null;
+    }
+  }
+
+  // Reuse an existing dedicated profile window if every tab inside it is on gemini.google.com or about:blank
+  const allWindows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
+  for (const win of allWindows) {
+    const tabs = win.tabs || [];
+    if (tabs.length === 1 && !managedTabIds.has(tabs[0].id)) {
+      const u = tabs[0].url || '';
+      if (u.startsWith('https://gemini.google.com/') || u === 'about:blank' || u.startsWith('chrome://newtab')) {
+        managedWindowId = win.id;
+        return { windowId: win.id, initialTabId: tabs[0].id };
+      }
+    }
+  }
+
+  const created = await chrome.windows.create({
+    url: initialUrl || 'https://gemini.google.com/app',
+    type: 'normal',
+    focused: false,
+    width: 1100,
+    height: 820,
+  });
+  managedWindowId = created.id;
+  const firstTabId = created.tabs && created.tabs[0] ? created.tabs[0].id : null;
+  return { windowId: created.id, initialTabId: firstTabId };
+}
+
+function waitForTabComplete(tabId, timeoutMs = 20000) {
+  return new Promise((resolveWait) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolveWait();
+    };
+    const listener = (updatedId, info) => {
+      if (updatedId === tabId && info.status === 'complete') finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.get(tabId).then((t) => {
+      if (t?.status === 'complete' && (t.url || '').startsWith('https://gemini.google.com/')) {
+        finish();
+      }
+    }).catch(finish);
+  });
+}
+
+async function sendTabMessageWithRetry(tabId, message, maxWaitMs = 10000) {
+  const deadline = Date.now() + maxWaitMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const resp = await chrome.tabs.sendMessage(tabId, message);
+      if (resp !== undefined) return resp;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(lastErr?.message || `Content script in tab ${tabId} did not respond.`);
+}
+
+async function ensureSessionTab({ sessionId, conversationUrl, newChat = false }) {
+  if (!sessionId) throw new Error('sessionId is required.');
+  const desiredUrl = (!newChat && conversationUrl)
+    ? conversationUrl
+    : 'https://gemini.google.com/app';
+
+  const existing = sessionTabs.get(sessionId);
+  if (existing && Number.isInteger(existing.tabId)) {
+    try {
+      const liveTab = await chrome.tabs.get(existing.tabId);
+      if (liveTab?.id) {
+        if (newChat) {
+          await chrome.tabs.update(liveTab.id, { url: 'https://gemini.google.com/app', active: true });
+          await waitForTabComplete(liveTab.id);
+          existing.conversationUrl = 'https://gemini.google.com/app';
+        } else if (conversationUrl && parseConversationId(liveTab.url) !== parseConversationId(conversationUrl)) {
+          await chrome.tabs.update(liveTab.id, { url: conversationUrl, active: true });
+          await waitForTabComplete(liveTab.id);
+          existing.conversationUrl = conversationUrl;
+        }
+        existing.updatedAt = Date.now();
+        await persistPoolToSessionStorage();
+        return existing;
+      }
+    } catch {
+      managedTabIds.delete(existing.tabId);
+      tabSessions.delete(existing.tabId);
+      sessionTabs.delete(sessionId);
+    }
+  }
+
+  const { windowId, initialTabId } = await ensureManagedWindow(desiredUrl);
+  let tabId = initialTabId;
+  if (tabId && !managedTabIds.has(tabId)) {
+    const initialTab = await chrome.tabs.get(tabId);
+    if ((initialTab.url || '') !== desiredUrl) {
+      await chrome.tabs.update(tabId, { url: desiredUrl, active: true });
+    }
+  } else {
+    const createdTab = await chrome.tabs.create({
+      windowId,
+      url: desiredUrl,
+      active: true,
+    });
+    tabId = createdTab.id;
+  }
+
+  managedTabIds.add(tabId);
+  tabSessions.set(tabId, sessionId);
+  const record = {
+    sessionId,
+    tabId,
+    conversationUrl: desiredUrl,
+    activeTurnId: null,
+    generating: false,
+    updatedAt: Date.now(),
+  };
+  sessionTabs.set(sessionId, record);
+  await persistPoolToSessionStorage();
+  await waitForTabComplete(tabId);
+  return record;
+}
+
+/* ------------------------------------------------ RPC Command Router */
+
+async function handleRpcCommand(rpcId, command, payload) {
+  const replyOk = (result) => wsSend({ type: 'RPC_RESULT', id: rpcId, ok: true, result });
+  const replyErr = (code, error) => wsSend({ type: 'RPC_RESULT', id: rpcId, ok: false, code, error: String(error) });
+
+  try {
+    if (command === 'ENSURE_TAB') {
+      const rec = await ensureSessionTab(payload);
+      const dom = await sendTabMessageWithRetry(rec.tabId, {
+        type: 'GWA_BIND_SESSION',
+        sessionId: rec.sessionId,
+      });
+      replyOk({ tabId: rec.tabId, conversationUrl: dom?.url || rec.conversationUrl, dom });
+      return;
+    }
+
+    if (command === 'SEND_TURN') {
+      const { turnId, sessionId } = payload;
+      if (!turnId || !sessionId) {
+        replyErr('ERR_INVALID_PAYLOAD', 'SEND_TURN requires turnId and sessionId.');
+        return;
+      }
+
+      await acquireSendMutex(turnId);
+      try {
+        const rec = await ensureSessionTab({
+          sessionId,
+          conversationUrl: payload.conversationUrl || null,
+          newChat: Boolean(payload.newChat),
+        });
+        rec.activeTurnId = turnId;
+        rec.generating = true;
+        rec.updatedAt = Date.now();
+        ensureRotationLoop();
+        await persistPoolToSessionStorage();
+
+        // Activate tab inside unfocused managed window right before DOM paste/click
+        try {
+          await chrome.tabs.update(rec.tabId, { active: true });
+        } catch {}
+
+        const ack = await sendTabMessageWithRetry(rec.tabId, {
+          type: 'GWA_RUN_TURN',
+          payload: {
+            ...payload,
+            sessionId,
+            turnId,
+          },
+        });
+        replyOk({ accepted: true, tabId: rec.tabId, ...ack });
+      } catch (err) {
+        releaseSendMutex(turnId);
+        const rec = sessionTabs.get(sessionId);
+        if (rec && rec.activeTurnId === turnId) {
+          rec.generating = false;
+          rec.activeTurnId = null;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (command === 'CANCEL_TURN') {
+      const rec = sessionTabs.get(payload.sessionId);
+      if (!rec) {
+        replyOk({ cancelled: false, reason: 'no_bound_tab' });
+        return;
+      }
+      rec.generating = false;
+      rec.activeTurnId = null;
+      releaseSendMutex(payload.turnId);
+      await persistPoolToSessionStorage();
+      const res = await sendTabMessageWithRetry(rec.tabId, {
+        type: 'GWA_STOP_TURN',
+        turnId: payload.turnId || null,
+      }, 4000).catch(() => ({ clickedStop: false }));
+      replyOk({ cancelled: true, tabId: rec.tabId, ...res });
+      return;
+    }
+
+    if (command === 'LIST_MODELS') {
+      const sessionId = payload.sessionId || '__probe__';
+      const rec = await ensureSessionTab({
+        sessionId,
+        conversationUrl: payload.conversationUrl || null,
+        newChat: false,
+      });
+      const res = await sendTabMessageWithRetry(rec.tabId, {
+        type: 'GWA_LIST_MODELS',
+        mode: payload.mode || 'task',
+      });
+      replyOk(res);
+      return;
+    }
+
+    if (command === 'READ_QUOTA') {
+      const { windowId } = await ensureManagedWindow('https://gemini.google.com/app');
+      const quotaTab = await chrome.tabs.create({
+        windowId,
+        url: 'https://gemini.google.com/usage',
+        active: false,
+      });
+      managedTabIds.add(quotaTab.id);
+      try {
+        await waitForTabComplete(quotaTab.id, 15000);
+        const res = await sendTabMessageWithRetry(quotaTab.id, { type: 'GWA_SCRAPE_USAGE' }, 8000);
+        replyOk(res);
+      } finally {
+        managedTabIds.delete(quotaTab.id);
+        try { await chrome.tabs.remove(quotaTab.id); } catch {}
+      }
+      return;
+    }
+
+    if (command === 'SYNC_CONVERSATION') {
+      const rec = await ensureSessionTab({
+        sessionId: payload.sessionId,
+        conversationUrl: payload.conversationUrl || null,
+        newChat: false,
+      });
+      const res = await sendTabMessageWithRetry(rec.tabId, {
+        type: 'GWA_SYNC_TURNS',
+        afterMarker: payload.afterMarker || null,
+      });
+      replyOk(res);
+      return;
+    }
+
+    if (command === 'CLOSE_TAB') {
+      const rec = sessionTabs.get(payload.sessionId);
+      if (rec) {
+        sessionTabs.delete(payload.sessionId);
+        tabSessions.delete(rec.tabId);
+        managedTabIds.delete(rec.tabId);
+        await persistPoolToSessionStorage();
+        try { await chrome.tabs.remove(rec.tabId); } catch {}
+        replyOk({ closed: true, tabId: rec.tabId });
+      } else {
+        replyOk({ closed: false });
+      }
+      return;
+    }
+
+    replyErr('ERR_UNKNOWN_COMMAND', `Unsupported extension RPC command: ${command}`);
+  } catch (error) {
+    replyErr('ERR_EXTENSION_EXEC', error?.message || String(error));
+  }
+}
+
+/* ----------------------------- Content Script & Tab Lifecycle Events */
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return false;
+  const tabId = sender.tab?.id;
+  const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
+
+  if (msg.type === 'GWA_EVENT' && msg.event) {
+    const evt = {
+      ...msg.event,
+      sessionId: msg.event.sessionId || boundSessionId,
+      tabId: tabId || null,
+    };
+
+    if (evt.type === 'TURN_STAGE' && evt.stage === 'submitted') {
+      releaseSendMutex(evt.turnId);
+    }
+
+    if (evt.type === 'TURN_DONE' || evt.type === 'TURN_ERROR') {
+      releaseSendMutex(evt.turnId);
+      const rec = evt.sessionId ? sessionTabs.get(evt.sessionId) : null;
+      if (rec && (!evt.turnId || !rec.activeTurnId || rec.activeTurnId === evt.turnId)) {
+        rec.generating = false;
+        rec.activeTurnId = null;
+        if (evt.conversationUrl && parseConversationId(evt.conversationUrl)) {
+          rec.conversationUrl = evt.conversationUrl;
+        }
+        rec.updatedAt = Date.now();
+        void persistPoolToSessionStorage();
+      }
+    }
+
+    wsSend(evt);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'AA_EVENT' && boundSessionId) {
+    const rec = sessionTabs.get(boundSessionId);
+    wsSend({
+      type: 'AA_APPROVED',
+      sessionId: boundSessionId,
+      turnId: rec?.activeTurnId || null,
+      label: msg.text || 'Allow',
+      count: msg.stats?.clicks || 1,
+      ts: Date.now(),
+    });
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  return false;
+});
+
+// Track first-turn `/app` -> `/app/<conversationId>` URL migration immediately without losing turn binding
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!managedTabIds.has(tabId)) return;
+  const sessionId = tabSessions.get(tabId);
+  if (!sessionId) return;
+  const candidateUrl = changeInfo.url || tab?.url || '';
+  const convId = parseConversationId(candidateUrl);
+  if (!convId) return;
+
+  const cleanUrl = `https://gemini.google.com/app/${convId}`;
+  const rec = sessionTabs.get(sessionId);
+  if (rec && rec.conversationUrl !== cleanUrl) {
+    rec.conversationUrl = cleanUrl;
+    rec.updatedAt = Date.now();
+    void persistPoolToSessionStorage();
+    wsSend({
+      type: 'TAB_URL_MIGRATED',
+      sessionId,
+      turnId: rec.activeTurnId || null,
+      tabId,
+      conversationId: convId,
+      conversationUrl: cleanUrl,
+      title: tab?.title || null,
+    });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (!managedTabIds.has(tabId)) return;
+  managedTabIds.delete(tabId);
+  const sessionId = tabSessions.get(tabId);
+  tabSessions.delete(tabId);
+  if (!sessionId) return;
+  const rec = sessionTabs.get(sessionId);
+  sessionTabs.delete(sessionId);
+  void persistPoolToSessionStorage();
+
+  if (rec?.activeTurnId) {
+    releaseSendMutex(rec.activeTurnId);
+    wsSend({
+      type: 'TURN_ERROR',
+      sessionId,
+      turnId: rec.activeTurnId,
+      code: 'ERR_TAB_CLOSED',
+      detail: 'Managed Gemini Web tab was closed while generating.',
+    });
+  }
+});
+
+chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (!ws || ws.readyState === WebSocket.CLOSED) {
+    void connectWebSocket();
+  } else if (ws.readyState === WebSocket.OPEN) {
+    wsSend({ type: 'PONG', ts: Date.now(), managedTabs: snapshotManagedTabs() });
+  }
+});
+
+hydratePoolFromSessionStorage().finally(() => {
+  ensureRotationLoop();
+  void connectWebSocket();
+});

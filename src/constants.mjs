@@ -1,0 +1,202 @@
+import { hash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const PACKAGE_NAME = 'gemini-web-acp';
+export const PACKAGE_VERSION = '0.1.0';
+export const ORCA_COMPAT_CLI_VERSION = '0.68.0';
+export const MCP_PROTOCOL_VERSION = '2025-06-18';
+
+export const DEFAULT_PORT = 18769;
+export const DEFAULT_WEBCODEX_PORT = 3006;
+
+// Ordered timeout hierarchy invariant: toolCall < wsRpc < turnTotal
+export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 120_000;
+export const DEFAULT_WS_RPC_TIMEOUT_MS = 133_000;
+export const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+export const DEFAULT_MCP_SETTLE_GRACE_MS = 3_000;
+export const DEFAULT_MAX_REACT_STEPS = 12;
+export const TAB_ROTATE_INTERVAL_MS = 2_200;
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+export class WebAcpError extends Error {
+  constructor(code, detail, status = 400) {
+    super(detail);
+    this.name = 'WebAcpError';
+    this.code = code;
+    this.detail = detail;
+    this.status = status;
+  }
+}
+
+export function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function normalizeConversationTitle(rawTitle) {
+  if (typeof rawTitle !== 'string') return null;
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return null;
+  const stripped = trimmed
+    .replace(/^\s*Google\s+Gemini\s*[-–—·|:]\s*/i, '')
+    .replace(/\s*[-–—·|:]\s*Google\s+Gemini\s*$/i, '')
+    .replace(/^Gemini(?:\s*[-–—:]\s*|\s+$)/i, '')
+    .trim();
+  if (!stripped || /^(Gemini|Google Gemini|新对话|新建对话|New chat|Start a new chat)$/i.test(stripped)) {
+    return null;
+  }
+  return stripped;
+}
+
+export function isGenericWindowTitle(rawTitle) {
+  return normalizeConversationTitle(rawTitle) === null;
+}
+
+export function parseConversationId(urlOrId) {
+  if (typeof urlOrId !== 'string') return null;
+  const trimmed = urlOrId.trim();
+  const match = trimmed.match(/\/app\/([a-zA-Z0-9_-]{6,})/);
+  if (match && !['settings', 'usage', 'download'].includes(match[1])) {
+    return match[1];
+  }
+  return null;
+}
+
+export function normalizeConversationUrl(urlOrId) {
+  const id = parseConversationId(urlOrId);
+  const host = ['https:', '', 'gemini.google.com', 'app', id].join('/');
+  return id ? host : null;
+}
+
+export function sha256(input) {
+  return hash('sha256', String(input), 'hex');
+}
+
+export function shortSid(sessionId) {
+  return `s${sha256(sessionId).slice(0, 6)}`;
+}
+
+export function normalizeRoots(roots) {
+  const list = (Array.isArray(roots) ? roots : [roots])
+    .filter((root) => typeof root === 'string' && root.trim() && !root.includes('\0'))
+    .map((root) => resolve(root.trim()));
+  if (list.length === 0) {
+    throw new WebAcpError('ERR_NO_DIRECTORY', 'At least one valid directory path is required.');
+  }
+  return [...new Set(list)];
+}
+
+export function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolveSleep) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolveSleep();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolveSleep();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function repoRoot() {
+  return REPO_ROOT;
+}
+
+export function extensionDir() {
+  return join(REPO_ROOT, 'extension');
+}
+
+export function readUpstreamsLock() {
+  try {
+    return JSON.parse(readFileSync(join(REPO_ROOT, 'upstreams.lock.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function stateDir(env = process.env) {
+  return env.GEMINI_WEB_ACP_DIR
+    ? resolve(env.GEMINI_WEB_ACP_DIR)
+    : join(REPO_ROOT, 'runtime-data');
+}
+
+export function browserProfileDir(slotId = 'default', env = process.env) {
+  const safeId = String(slotId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_') || 'default';
+  return join(stateDir(env), 'browser-slots', safeId);
+}
+
+export function browserPidMetaPath(slotId = 'default', env = process.env) {
+  const safeId = String(slotId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_') || 'default';
+  return join(stateDir(env), 'browser-slots', `${safeId}.proc.json`);
+}
+
+export function tokenPath(env = process.env) {
+  return join(stateDir(env), 'loopback-id.txt');
+}
+
+export function dbPath(env = process.env) {
+  return join(stateDir(env), 'tasks.sqlite3');
+}
+
+export function port(env = process.env) {
+  const raw = Number(env.GEMINI_WEB_ACP_PORT || DEFAULT_PORT);
+  return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : DEFAULT_PORT;
+}
+
+export function baseUrl(env = process.env) {
+  if (env.GEMINI_WEB_ACP_URL) return env.GEMINI_WEB_ACP_URL.replace(/\/+$/, '');
+  return `http://127.0.0.1:${port(env)}`;
+}
+
+export function wsExtensionUrl(env = process.env) {
+  return `ws://127.0.0.1:${port(env)}/ws/extension`;
+}
+
+export function webcodexUrl(env = process.env) {
+  return (env.GEMINI_WEB_ACP_WEBCODEX_URL || `http://127.0.0.1:${DEFAULT_WEBCODEX_PORT}`).trim();
+}
+
+export function webcodexAuthHeader(env = process.env) {
+  return (env.GEMINI_WEB_ACP_WEBCODEX_AUTH || '').trim();
+}
+
+export function defaultToolTransport(env = process.env) {
+  const raw = (env.GEMINI_WEB_ACP_TOOL_TRANSPORT || 'loopback').trim().toLowerCase();
+  if (raw === 'native' || raw === 'none') return raw;
+  return 'loopback';
+}
+
+export function ensureStateDir(dir = stateDir()) {
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+export function ensureToken(file = tokenPath()) {
+  ensureStateDir(dirname(file));
+  if (existsSync(file)) {
+    const current = readFileSync(file, 'utf8').trim();
+    if (current.length >= 32) {
+      return current;
+    }
+  }
+  const nonce = `${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  writeFileSync(file, `${nonce}\n`);
+  return nonce;
+}
+
+export function syncExtensionBootstrapFile({
+  wsUrl = wsExtensionUrl(),
+  token = ensureToken(),
+  file = join(extensionDir(), 'bridge-config.json'),
+} = {}) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ wsUrl, token, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+  return file;
+}

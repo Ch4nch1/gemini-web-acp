@@ -1,0 +1,1141 @@
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import { PassThrough, Readable } from 'node:stream';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  DEFAULT_MAX_REACT_STEPS,
+  DEFAULT_MCP_SETTLE_GRACE_MS,
+  DEFAULT_TURN_TIMEOUT_MS,
+  PACKAGE_NAME,
+  PACKAGE_VERSION,
+  WebAcpError,
+  baseUrl,
+  dbPath,
+  defaultToolTransport,
+  ensureStateDir,
+  ensureToken,
+  isPlainObject,
+  port as resolvePort,
+  readUpstreamsLock,
+  sha256,
+  shortSid,
+  stateDir,
+  syncExtensionBootstrapFile,
+  tokenPath,
+  wsExtensionUrl,
+} from './constants.mjs';
+import { ManagedBrowserController } from './browser.mjs';
+import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
+import {
+  LoopbackWebCodexClient,
+  buildLoopbackToolSystemHeader,
+  parseLoopbackToolCalls,
+  stripLoopbackToolBlocks,
+} from './webcodex.mjs';
+import { ExtensionWsHub } from './ws-hub.mjs';
+
+const BODY_LIMIT_BYTES = 4 * 1024 * 1024;
+
+function markerFor(taskId) {
+  return `gwa:${sha256(taskId).slice(0, 12)}`;
+}
+
+export function promptWithMarker(prompt, marker) {
+  if (prompt.includes(marker)) return prompt;
+  return `[${marker}]\n${prompt}`;
+}
+
+export class WebTaskCoordinator {
+  constructor({
+    store,
+    wsHub,
+    webcodex = new LoopbackWebCodexClient(),
+    browser = new ManagedBrowserController(),
+    defaultTransport = defaultToolTransport(),
+    nativeChipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
+    timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+    mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
+    maxReactSteps = DEFAULT_MAX_REACT_STEPS,
+    now = () => Date.now(),
+    log = () => {},
+  }) {
+    this.store = store;
+    this.wsHub = wsHub;
+    this.webcodex = webcodex;
+    this.browser = browser;
+    this.defaultTransport = defaultTransport;
+    this.nativeChipAppName = nativeChipAppName;
+    this.timeoutMs = timeoutMs;
+    this.mcpSettleGraceMs = mcpSettleGraceMs;
+    this.maxReactSteps = maxReactSteps;
+    this.now = now;
+    this.log = log;
+
+    // Multi-session concurrent task execution:
+    // Distinct sessions execute concurrently in separate managed browser tabs!
+    this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
+    this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
+    this.events = new EventEmitter();
+    this.events.setMaxListeners(200);
+    this.taskEventHistory = new Map();
+    this.pumping = false;
+    this.idleWaiters = [];
+
+    this.wsHub.on('event', (evt) => this.#onExtensionEvent(evt));
+    this.wsHub.on('disconnected', () => this.#onExtensionDisconnected());
+  }
+
+  emitTaskEvent(taskId, event) {
+    if (!taskId) return;
+    const payload = { ...event, taskId, ts: event.ts ?? this.now() };
+    let list = this.taskEventHistory.get(taskId);
+    if (!list) {
+      list = [];
+      this.taskEventHistory.set(taskId, list);
+      if (this.taskEventHistory.size > 128) {
+        const oldest = this.taskEventHistory.keys().next().value;
+        this.taskEventHistory.delete(oldest);
+      }
+    }
+    list.push(payload);
+    this.events.emit(`task:${taskId}`, payload);
+  }
+
+  getTaskEvents(taskId) {
+    return this.taskEventHistory.get(taskId) ?? [];
+  }
+
+  #onExtensionEvent(evt) {
+    if (!isPlainObject(evt)) return;
+
+    if (evt.type === 'TAB_URL_MIGRATED' && evt.sessionId && evt.conversationUrl) {
+      this.store.bindSessionConversation(evt.sessionId, {
+        conversationUrl: evt.conversationUrl,
+        tabId: evt.tabId ?? null,
+        windowTitle: evt.title ?? null,
+      });
+      if (evt.turnId && this.turnWaiters.has(evt.turnId)) {
+        const { taskId } = this.turnWaiters.get(evt.turnId);
+        this.store.updateTaskMeta(taskId, {
+          conversationUrl: evt.conversationUrl,
+          windowTitle: evt.title ?? null,
+        });
+      }
+      return;
+    }
+
+    if (evt.type === 'AA_APPROVED') {
+      const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+      if (waiter) {
+        this.emitTaskEvent(waiter.taskId, {
+          type: 'approval',
+          label: evt.label || 'Allow',
+          count: evt.count || 1,
+          ts: evt.ts || this.now(),
+        });
+      }
+      return;
+    }
+
+    const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+    if (!waiter) return;
+
+    if (evt.type === 'STREAM_DELTA') {
+      waiter.onDelta(evt);
+    } else if (evt.type === 'THOUGHT_DELTA') {
+      waiter.onThought(evt);
+    } else if (evt.type === 'TURN_DONE') {
+      this.turnWaiters.delete(evt.turnId);
+      waiter.resolve(evt);
+    } else if (evt.type === 'TURN_ERROR') {
+      this.turnWaiters.delete(evt.turnId);
+      waiter.reject(new WebAcpError(
+        evt.code || 'ERR_BROWSER_TURN',
+        evt.detail || 'Browser turn failed.',
+        502,
+      ));
+    }
+  }
+
+  #onExtensionDisconnected() {
+    for (const [turnId, waiter] of this.turnWaiters) {
+      this.turnWaiters.delete(turnId);
+      waiter.reject(new WebAcpError(
+        'ERR_EXTENSION_DISCONNECTED',
+        'Browser extension disconnected while turn was active.',
+        503,
+      ));
+    }
+  }
+
+  async listModels({ sessionId = null, mode = 'task' } = {}) {
+    if (mode !== 'task' && mode !== 'chat') {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    }
+    const session = sessionId ? this.store.getSession(sessionId) : null;
+    return this.wsHub.request('LIST_MODELS', {
+      sessionId: sessionId || '__probe__',
+      conversationUrl: session?.conversation_url || null,
+      mode,
+    });
+  }
+
+  async readQuota() {
+    return this.wsHub.request('READ_QUOTA', {});
+  }
+
+  async syncSession(sessionId) {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+    if (!session.conversation_url || !session.last_marker) {
+      return {
+        ok: true,
+        syncedCount: 0,
+        turns: [],
+        windowTitle: session.window_title || null,
+      };
+    }
+    const res = await this.wsHub.request('SYNC_CONVERSATION', {
+      sessionId,
+      conversationUrl: session.conversation_url,
+      afterMarker: session.last_marker,
+    });
+    const rawTurns = Array.isArray(res?.turns) ? res.turns : [];
+    const { delta, session: updated } = this.store.recordExternalTurns(sessionId, rawTurns, {
+      windowTitle: res?.windowTitle || null,
+    });
+    return {
+      ok: true,
+      syncedCount: delta.length,
+      turns: delta,
+      windowTitle: updated?.window_title || res?.windowTitle || null,
+    };
+  }
+
+  submit({
+    taskId,
+    sessionId = null,
+    prompt,
+    mode,
+    model = null,
+    directory = null,
+    requireExistingDirectory = true,
+    continueFromTaskId = null,
+    timeoutSeconds = null,
+    marker,
+    roots = null,
+  }) {
+    const session = sessionId ? this.store.getSession(sessionId) : null;
+    const effectiveMode = mode || session?.mode || 'task';
+    const effectiveModel = model || session?.model || null;
+    const resolvedContinueFromTaskId = continueFromTaskId || (
+      session && session.turns > 0 && session.last_task_id ? session.last_task_id : null
+    );
+    const isInitialTurn = !resolvedContinueFromTaskId && (!session || session.turns === 0);
+    const effectiveDirectory = effectiveMode === 'task'
+      ? (directory ?? (isInitialTurn ? session?.attach_directory ?? null : null))
+      : null;
+    const effectiveRoots = roots || (effectiveDirectory ? [effectiveDirectory] : null) || session?.roots || null;
+    const resolvedMarker = marker || markerFor(taskId);
+    const timeoutMs = Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 3600
+      ? timeoutSeconds * 1000
+      : null;
+
+    const { task, created } = this.store.createTask({
+      taskId,
+      sessionId,
+      prompt,
+      mode: effectiveMode,
+      model: effectiveModel,
+      directory: effectiveDirectory,
+      requireExistingDirectory,
+      continueFromTaskId: resolvedContinueFromTaskId,
+      timeoutMs,
+      marker: resolvedMarker,
+      roots: effectiveRoots,
+    });
+
+    if (created) {
+      this.log({
+        event: 'task_queued',
+        taskId,
+        sessionId,
+        mode: effectiveMode,
+        model: task.model,
+        conversationUrl: task.conversation_url,
+      });
+      this.kick();
+    }
+    return { task, created };
+  }
+
+  kick() {
+    if (this.pumping) return;
+    this.pumping = true;
+    queueMicrotask(() => {
+      try {
+        // Dispatch all runnable sessions concurrently!
+        for (;;) {
+          const next = this.store.nextRunnableQueued();
+          if (!next) break;
+          this.#launchTaskFiber(next);
+        }
+      } finally {
+        this.pumping = false;
+        this.#notifyIdleIfEmpty();
+      }
+    });
+  }
+
+  #notifyIdleIfEmpty() {
+    if (this.inFlightTasks.size === 0 && !this.store.nextRunnableQueued()) {
+      const waiters = this.idleWaiters;
+      this.idleWaiters = [];
+      for (const w of waiters) w();
+    }
+  }
+
+  #launchTaskFiber(task) {
+    const { task_id: taskId, session_id: sessionId } = task;
+    try {
+      this.store.transition(taskId, 'submitting');
+    } catch {
+      return;
+    }
+
+    const abortController = new AbortController();
+    const slot = { sessionId, currentTurnId: null, abortController };
+    this.inFlightTasks.set(taskId, slot);
+
+    this.#executeTask(task, slot)
+      .catch((error) => {
+        this.log({ event: 'task_fiber_error', taskId, detail: String(error?.message || error) });
+      })
+      .finally(() => {
+        this.inFlightTasks.delete(taskId);
+        this.kick();
+      });
+  }
+
+  async #runSingleBrowserStep({
+    taskId,
+    sessionId,
+    slot,
+    text,
+    conversationUrl,
+    newChat,
+    mode,
+    model,
+    chipAppName = '',
+    stripToolBlocks = false,
+    timeoutMs,
+    onCleanDelta,
+  }) {
+    const turnId = `turn_${taskId}_${randomUUID().slice(0, 8)}`;
+    slot.currentTurnId = turnId;
+    let emittedCleanPrefix = '';
+
+    const turnDonePromise = new Promise((resolveTurn, rejectTurn) => {
+      const timer = setTimeout(() => {
+        this.turnWaiters.delete(turnId);
+        rejectTurn(new WebAcpError('ERR_TASK_TIMEOUT', `Browser step timed out after ${timeoutMs} ms.`, 504));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.turnWaiters.set(turnId, {
+        taskId,
+        sessionId,
+        onDelta: (evt) => {
+          const fullRaw = typeof evt.fullText === 'string' ? evt.fullText : '';
+          const visibleText = stripToolBlocks
+            ? stripLoopbackToolBlocks(fullRaw, { streaming: true })
+            : fullRaw;
+          if (visibleText.length > emittedCleanPrefix.length && visibleText.startsWith(emittedCleanPrefix)) {
+            const delta = visibleText.slice(emittedCleanPrefix.length);
+            emittedCleanPrefix = visibleText;
+            onCleanDelta(delta);
+          }
+        },
+        onThought: (evt) => {
+          if (typeof evt.delta === 'string' && evt.delta) {
+            this.emitTaskEvent(taskId, { type: 'thought_delta', delta: evt.delta });
+          }
+        },
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolveTurn({ ...val, emittedCleanPrefix });
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          rejectTurn(err);
+        },
+      });
+    });
+
+    await this.wsHub.request('SEND_TURN', {
+      turnId,
+      sessionId: sessionId || taskId,
+      conversationUrl,
+      newChat,
+      text,
+      mode,
+      model: model || 'default',
+      chipAppName,
+      timeoutMs,
+    }, { signal: slot.abortController.signal });
+
+    return turnDonePromise;
+  }
+
+  async #executeTask(initialTask, slot) {
+    const { task_id: taskId, session_id: sessionId } = initialTask;
+    const session = sessionId ? this.store.getSession(sessionId) : null;
+    const transport = initialTask.mode === 'chat'
+      ? 'none'
+      : (session?.tool_transport || this.defaultTransport);
+    const taskBudgetMs = initialTask.timeout_ms || this.timeoutMs;
+    const isFollowUp = Boolean(
+      initialTask.continue_from_task_id ||
+      session?.conversation_url ||
+      (session?.turns ?? 0) > 0,
+    );
+
+    try {
+      // Piggyback manual web turns sync before submitting follow-up turn
+      if (sessionId && isFollowUp && session?.conversation_url && session?.last_marker) {
+        try {
+          const synced = await this.syncSession(sessionId);
+          if (synced.turns.length > 0) {
+            this.emitTaskEvent(taskId, {
+              type: 'external_sync',
+              turns: synced.turns,
+              windowTitle: synced.windowTitle || null,
+            });
+          }
+        } catch {}
+      }
+
+      let outboundPrompt = promptWithMarker(initialTask.prompt, initialTask.marker);
+      let loopbackToolsEnabled = false;
+
+      if (transport === 'loopback' && initialTask.mode === 'task') {
+        try {
+          const tools = await this.webcodex.listTools({ signal: slot.abortController.signal });
+          if (tools.length > 0) {
+            loopbackToolsEnabled = true;
+            if (!isFollowUp) {
+              const cwd = initialTask.directory || session?.cwd || process.cwd();
+              const header = buildLoopbackToolSystemHeader({
+                cwd,
+                sid: shortSid(sessionId || taskId),
+                tools,
+                projectRef: this.webcodex.projectRef,
+              });
+              outboundPrompt = `${promptWithMarker(header, initialTask.marker)}\n\n${initialTask.prompt}`;
+            }
+          }
+        } catch (err) {
+          this.log({
+            event: 'webcodex_loopback_unavailable_fallback',
+            taskId,
+            detail: String(err?.message || err),
+          });
+        }
+      }
+
+      this.store.transition(taskId, 'running');
+      if (sessionId) {
+        this.store.recordSessionSubmission(sessionId, {
+          taskId,
+          marker: initialTask.marker,
+        });
+      }
+
+      let activeConvUrl = session?.conversation_url || initialTask.conversation_url || null;
+      let stepPrompt = outboundPrompt;
+      let stepNewChat = !isFollowUp && !activeConvUrl;
+      let accumulatedCleanReply = '';
+      let reactStep = 0;
+
+      for (;;) {
+        if (slot.abortController.signal.aborted) {
+          return;
+        }
+
+        const stepResult = await this.#runSingleBrowserStep({
+          taskId,
+          sessionId: sessionId || taskId,
+          slot,
+          text: stepPrompt,
+          conversationUrl: activeConvUrl,
+          newChat: stepNewChat,
+          mode: initialTask.mode,
+          model: initialTask.model || session?.model || 'default',
+          chipAppName: (!isFollowUp && reactStep === 0 && transport === 'native') ? this.nativeChipAppName : '',
+          stripToolBlocks: loopbackToolsEnabled,
+          timeoutMs: taskBudgetMs,
+          onCleanDelta: (delta) => {
+            const prefix = reactStep > 0 && accumulatedCleanReply && !accumulatedCleanReply.endsWith('\n\n')
+              ? '\n\n'
+              : '';
+            if (prefix) {
+              accumulatedCleanReply += prefix;
+              this.emitTaskEvent(taskId, { type: 'reply_delta', delta: prefix, totalChars: accumulatedCleanReply.length });
+            }
+            accumulatedCleanReply += delta;
+            this.emitTaskEvent(taskId, { type: 'reply_delta', delta, totalChars: accumulatedCleanReply.length });
+          },
+        });
+
+        if (stepResult.conversationUrl) {
+          activeConvUrl = stepResult.conversationUrl;
+          if (sessionId) {
+            this.store.bindSessionConversation(sessionId, {
+              conversationUrl: stepResult.conversationUrl,
+              windowTitle: stepResult.title || null,
+            });
+          }
+        }
+
+        const rawFinal = String(stepResult.finalText || '');
+        const cleanStepText = loopbackToolsEnabled
+          ? stripLoopbackToolBlocks(rawFinal, { streaming: false })
+          : rawFinal;
+
+        if (cleanStepText.length > stepResult.emittedCleanPrefix.length && cleanStepText.startsWith(stepResult.emittedCleanPrefix)) {
+          const remainder = cleanStepText.slice(stepResult.emittedCleanPrefix.length);
+          accumulatedCleanReply += remainder;
+          this.emitTaskEvent(taskId, { type: 'reply_delta', delta: remainder, totalChars: accumulatedCleanReply.length });
+        } else if (!stepResult.emittedCleanPrefix && cleanStepText) {
+          const sep = accumulatedCleanReply ? '\n\n' : '';
+          accumulatedCleanReply += `${sep}${cleanStepText}`;
+          this.emitTaskEvent(taskId, { type: 'reply_delta', delta: `${sep}${cleanStepText}`, totalChars: accumulatedCleanReply.length });
+        }
+
+        const toolCalls = loopbackToolsEnabled ? parseLoopbackToolCalls(rawFinal) : [];
+        if (toolCalls.length === 0 || reactStep >= this.maxReactSteps) {
+          const finalReply = accumulatedCleanReply.trim() || cleanStepText.trim();
+          const completed = this.store.transition(taskId, 'completed', {
+            reply: finalReply,
+            conversationUrl: activeConvUrl,
+            windowTitle: stepResult.title || null,
+          });
+          this.emitTaskEvent(taskId, { type: 'terminal', status: 'completed', task: completed });
+          return;
+        }
+
+        // Execute Loopback WebCodex MCP tools on 127.0.0.1 (zero public exposure, zero Tailnet!)
+        reactStep += 1;
+        this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
+
+        const resultBlocks = [];
+        for (const call of toolCalls) {
+          const callId = `wc_${randomUUID().slice(0, 8)}`;
+          this.emitTaskEvent(taskId, {
+            type: 'tool_start',
+            source: 'webcodex_loopback',
+            callId,
+            name: call.name,
+            args: call.arguments,
+          });
+
+          let isError = false;
+          let output = '';
+          try {
+            const res = await this.webcodex.callTool(call.name, call.arguments, {
+              signal: slot.abortController.signal,
+            });
+            isError = res.isError;
+            output = res.output;
+          } catch (err) {
+            isError = true;
+            output = `Tool execution failed: ${err?.message || String(err)}`;
+          }
+
+          this.emitTaskEvent(taskId, {
+            type: 'tool_end',
+            source: 'webcodex_loopback',
+            callId,
+            name: call.name,
+            isError,
+            summary: output.slice(0, 600),
+          });
+          resultBlocks.push(`[Tool: ${call.name} | status=${isError ? 'error' : 'ok'}]\n${output}`);
+        }
+
+        stepNewChat = false;
+        stepPrompt = [
+          '[Local WebCodex Tool Results]',
+          resultBlocks.join('\n\n'),
+          'Continue based on the tool outputs above. Emit another `mcp-call` block if further local inspection/edits are required, or provide your final answer directly.',
+        ].join('\n\n');
+      }
+    } catch (error) {
+      const current = this.store.get(taskId);
+      if (!current || TERMINAL_STATUSES.has(current.status)) return;
+      const code = error instanceof WebAcpError ? error.code : 'ERR_TASK_FAILED';
+      const detail = error instanceof WebAcpError ? error.detail : String(error?.message || error);
+      const failed = this.store.transition(taskId, 'failed', { errorCode: code, errorDetail: detail });
+      this.emitTaskEvent(taskId, { type: 'terminal', status: 'failed', task: failed });
+    }
+  }
+
+  async cancel(taskId) {
+    const current = this.store.get(taskId);
+    if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
+    if (TERMINAL_STATUSES.has(current.status)) return current;
+
+    const cancelled = this.store.cancel(taskId);
+    const slot = this.inFlightTasks.get(taskId);
+    if (slot) {
+      slot.abortController.abort();
+      if (slot.currentTurnId) {
+        this.turnWaiters.delete(slot.currentTurnId);
+      }
+      if (this.wsHub.isOnline()) {
+        await this.wsHub.request('CANCEL_TURN', {
+          sessionId: slot.sessionId || taskId,
+          turnId: slot.currentTurnId,
+        }, { timeoutMs: 4_000 }).catch(() => {});
+      }
+    }
+    this.emitTaskEvent(taskId, { type: 'terminal', status: 'cancelled', task: cancelled });
+    return cancelled;
+  }
+
+  async deleteSessionAndTab(sessionId) {
+    const active = this.store.activeTaskForSession(sessionId);
+    if (active) await this.cancel(active.task_id);
+    this.store.deleteSession(sessionId);
+    if (this.wsHub.isOnline()) {
+      await this.wsHub.request('CLOSE_TAB', { sessionId }, { timeoutMs: 3_000 }).catch(() => {});
+    }
+  }
+
+  releaseTask(taskId, { confirmed = true } = {}) {
+    const released = this.store.releaseTask(taskId, { confirmed });
+    this.emitTaskEvent(taskId, { type: 'terminal', status: released.status, task: released });
+    this.kick();
+    return released;
+  }
+
+  waitForIdle() {
+    if (this.inFlightTasks.size === 0 && !this.store.nextRunnableQueued()) {
+      return Promise.resolve();
+    }
+    return new Promise((resolveIdle) => this.idleWaiters.push(resolveIdle));
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > BODY_LIMIT_BYTES) {
+        rejectBody(new WebAcpError('ERR_BODY_TOO_LARGE', 'Request body exceeds 4 MiB.', 413));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', rejectBody);
+  });
+}
+
+function sendJson(res, status, payload, headers = {}) {
+  if (res.writableEnded) return;
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers });
+  res.end(JSON.stringify(payload));
+}
+
+function sendError(res, error) {
+  const isSyntax = error instanceof SyntaxError;
+  const status = error instanceof WebAcpError ? error.status : (isSyntax ? 400 : 500);
+  const code = error instanceof WebAcpError ? error.code : (isSyntax ? 'ERR_INVALID_JSON' : 'ERR_INTERNAL');
+  const detail = error instanceof WebAcpError ? error.detail : String(error?.message || error);
+  sendJson(res, status, { ok: false, code, detail });
+}
+
+export function createDaemonServer({
+  host = '127.0.0.1',
+  port = 0,
+  token,
+  store,
+  wsHub = new ExtensionWsHub({ token }),
+  webcodex = new LoopbackWebCodexClient(),
+  browser = new ManagedBrowserController(),
+  coordinator,
+  upstreams = readUpstreamsLock(),
+  log = () => {},
+  now = () => Date.now(),
+}) {
+  const effectiveCoordinator = coordinator || new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex,
+    browser,
+    now,
+    log,
+  });
+
+  function authorized(req) {
+    const header = req.headers.authorization;
+    if (typeof header !== 'string') return false;
+    const expected = Buffer.from(`Bearer ${token}`);
+    const actual = Buffer.from(header);
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  }
+
+  function openSse(req, res) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(': connected\n\n');
+    const keepalive = setInterval(() => {
+      if (res.writableEnded) {
+        clearInterval(keepalive);
+        return;
+      }
+      try { res.write(': keepalive\n\n'); } catch { clearInterval(keepalive); }
+    }, 20_000);
+    keepalive.unref?.();
+    req.on('close', () => clearInterval(keepalive));
+    return () => {
+      clearInterval(keepalive);
+      if (!res.writableEnded) res.end();
+    };
+  }
+
+  async function handleInternal(req, res, url) {
+    const { pathname, searchParams } = url;
+
+    if (pathname === '/internal/health' && req.method === 'GET') {
+      const wcStatus = await webcodex.probeStatus();
+      sendJson(res, 200, {
+        ok: true,
+        service: PACKAGE_NAME,
+        version: PACKAGE_VERSION,
+        node: process.version,
+        now: now(),
+        ws: wsHub.status(),
+        browser: browser.status(),
+        webcodex: wcStatus,
+        tasks: store.counts(),
+        activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
+        upstreams,
+      });
+      return;
+    }
+
+    if (pathname === '/internal/browser/launch' && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      const launched = browser.launch({ hidden: input.hidden !== false });
+      sendJson(res, 200, { ok: true, browser: launched });
+      return;
+    }
+
+    if (pathname === '/internal/models' && (req.method === 'GET' || req.method === 'POST')) {
+      const mode = searchParams.get('mode') || 'task';
+      const sessionId = searchParams.get('sessionId') || null;
+      const models = await effectiveCoordinator.listModels({ sessionId, mode });
+      sendJson(res, 200, models);
+      return;
+    }
+
+    if (pathname === '/internal/quota' && (req.method === 'GET' || req.method === 'POST')) {
+      const quota = await effectiveCoordinator.readQuota();
+      sendJson(res, 200, quota);
+      return;
+    }
+
+    if (pathname === '/internal/sessions' && req.method === 'GET') {
+      const cwd = searchParams.get('cwd') || null;
+      sendJson(res, 200, { ok: true, sessions: store.listSessions({ cwd }) });
+      return;
+    }
+
+    if (pathname === '/internal/session' && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      const session = store.upsertSession({
+        sessionId: input.sessionId || randomUUID(),
+        cwd: input.cwd,
+        additionalDirectories: input.additionalDirectories || [],
+        mode: input.mode || 'task',
+        model: input.model || 'default',
+        toolTransport: input.toolTransport || effectiveCoordinator.defaultTransport,
+        attachDirectory: input.attachDirectory,
+      });
+      sendJson(res, 200, { ok: true, session });
+      return;
+    }
+
+    const sessionSyncMatch = pathname.match(/^\/internal\/session\/([^/]+)\/sync$/);
+    if (sessionSyncMatch && req.method === 'POST') {
+      const result = await effectiveCoordinator.syncSession(decodeURIComponent(sessionSyncMatch[1]));
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const sessionCloseMatch = pathname.match(/^\/internal\/session\/([^/]+)\/close$/);
+    if (sessionCloseMatch && req.method === 'POST') {
+      const sessionId = decodeURIComponent(sessionCloseMatch[1]);
+      const active = store.activeTaskForSession(sessionId);
+      if (active) await effectiveCoordinator.cancel(active.task_id);
+      // Non-destructive close: keeps SQLite session & conversation_url intact for instant URL re-entry!
+      sendJson(res, 200, { ok: true, closed: sessionId, session: store.getSession(sessionId) });
+      return;
+    }
+
+    const sessionMatch = pathname.match(/^\/internal\/session\/([^/]+)$/);
+    if (sessionMatch && req.method === 'GET') {
+      const sessionId = decodeURIComponent(sessionMatch[1]);
+      const session = store.getSession(sessionId);
+      if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+      const tasks = store.listSessionTasks(sessionId);
+      sendJson(res, 200, { ok: true, session, tasks });
+      return;
+    }
+
+    if (sessionMatch && req.method === 'PATCH') {
+      const sessionId = decodeURIComponent(sessionMatch[1]);
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (store.activeTaskForSession(sessionId)) {
+        throw new WebAcpError('ERR_SESSION_BUSY', 'Cannot change session options while a turn is active.', 409);
+      }
+      const session = store.updateSessionOptions(sessionId, {
+        mode: input.mode,
+        model: input.model,
+        toolTransport: input.toolTransport,
+        attachDirectory: input.attachDirectory,
+      });
+      sendJson(res, 200, { ok: true, session });
+      return;
+    }
+
+    if (sessionMatch && req.method === 'DELETE') {
+      const sessionId = decodeURIComponent(sessionMatch[1]);
+      await effectiveCoordinator.deleteSessionAndTab(sessionId);
+      sendJson(res, 200, { ok: true, deleted: sessionId });
+      return;
+    }
+
+    if (pathname === '/internal/task/submit' && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      const taskId = input.taskId || input.task_id;
+      const prompt = input.prompt ?? input.message;
+      if (typeof taskId !== 'string' || !taskId.trim()) {
+        throw new WebAcpError('ERR_INVALID_ARGUMENT', 'taskId is required.');
+      }
+      const { task, created } = effectiveCoordinator.submit({
+        taskId,
+        sessionId: input.sessionId || null,
+        prompt,
+        mode: input.mode,
+        model: input.model || null,
+        directory: input.directory,
+        requireExistingDirectory: input.requireExistingDirectory !== false,
+        continueFromTaskId: input.continueFromTaskId || input.continue_from_task_id || null,
+        timeoutSeconds: input.timeoutSeconds ?? input.timeout_seconds ?? null,
+        marker: input.marker,
+        roots: input.roots || null,
+      });
+      sendJson(res, created ? 202 : 200, { ok: true, created, task });
+      return;
+    }
+
+    const eventsMatch = pathname.match(/^\/internal\/task\/([^/]+)\/events$/);
+    if (eventsMatch && req.method === 'GET') {
+      const taskId = decodeURIComponent(eventsMatch[1]);
+      const current = store.get(taskId);
+      if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
+
+      const closeSse = openSse(req, res);
+      const writeEvent = (evt) => {
+        if (!res.writableEnded) res.write(`data: ${JSON.stringify(evt)}\n\n`);
+      };
+
+      for (const past of effectiveCoordinator.getTaskEvents(taskId)) {
+        writeEvent(past);
+      }
+
+      const fresh = store.get(taskId);
+      if (fresh && (TERMINAL_STATUSES.has(fresh.status) || fresh.status === 'attention_required')) {
+        writeEvent({ type: 'terminal', status: fresh.status, task: fresh, taskId, ts: now() });
+        closeSse();
+        return;
+      }
+
+      const channel = `task:${taskId}`;
+      const listener = (evt) => {
+        writeEvent(evt);
+        if (evt.type === 'terminal') {
+          effectiveCoordinator.events.off(channel, listener);
+          closeSse();
+        }
+      };
+      effectiveCoordinator.events.on(channel, listener);
+      req.on('close', () => effectiveCoordinator.events.off(channel, listener));
+      return;
+    }
+
+    const cancelMatch = pathname.match(/^\/internal\/task\/([^/]+)\/cancel$/);
+    if (cancelMatch && req.method === 'POST') {
+      const task = await effectiveCoordinator.cancel(decodeURIComponent(cancelMatch[1]));
+      sendJson(res, 200, { ok: true, task });
+      return;
+    }
+
+    const releaseMatch = pathname.match(/^\/internal\/task\/([^/]+)\/release$/);
+    if (releaseMatch && req.method === 'POST') {
+      const raw = await readBody(req);
+      const input = raw.trim() ? JSON.parse(raw) : {};
+      const task = effectiveCoordinator.releaseTask(decodeURIComponent(releaseMatch[1]), {
+        confirmed: input.confirmed ?? true,
+      });
+      sendJson(res, 200, { ok: true, task });
+      return;
+    }
+
+    const taskMatch = pathname.match(/^\/internal\/task\/([^/]+)$/);
+    if (taskMatch && req.method === 'GET') {
+      const taskId = decodeURIComponent(taskMatch[1]);
+      const task = store.get(taskId);
+      if (!task) throw new WebAcpError('ERR_TASK_NOT_FOUND', 'Task not found.', 404);
+      sendJson(res, 200, { ok: true, task, events: effectiveCoordinator.getTaskEvents(taskId) });
+      return;
+    }
+
+    throw new WebAcpError('ERR_NOT_FOUND', `Unknown internal route: ${pathname}`, 404);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://${host}:${port || 80}`);
+    const { pathname } = url;
+
+    try {
+      if (pathname === '/health' && req.method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          service: PACKAGE_NAME,
+          version: PACKAGE_VERSION,
+          wsOnline: wsHub.isOnline(),
+          now: now(),
+        });
+        return;
+      }
+
+      if (!pathname.startsWith('/internal/')) {
+        throw new WebAcpError('ERR_NOT_FOUND', 'Not found.', 404);
+      }
+      if (!authorized(req)) {
+        throw new WebAcpError('ERR_UNAUTHORIZED', 'Missing or invalid bearer token.', 401);
+      }
+
+      await handleInternal(req, res, url);
+    } catch (error) {
+      log({ event: 'http_error', pathname, code: error.code, detail: error.detail || error.message });
+      sendError(res, error);
+    }
+  });
+
+  wsHub.attach(server);
+
+  async function inProcessFetch(input, init = {}) {
+    const target = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+    const parsed = new URL(target, baseUrl());
+    const method = (init.method || 'GET').toUpperCase();
+    const rawHeaders = {};
+    if (init.headers) {
+      const entries = init.headers instanceof Headers
+        ? init.headers.entries()
+        : (Array.isArray(init.headers) ? init.headers : Object.entries(init.headers));
+      for (const [k, v] of entries) rawHeaders[String(k).toLowerCase()] = String(v);
+    }
+    const reqStream = new PassThrough();
+    reqStream.method = method;
+    reqStream.url = `${parsed.pathname}${parsed.search}`;
+    reqStream.headers = rawHeaders;
+
+    const resBody = new PassThrough();
+    let statusCode = 200;
+    const responseHeaders = new Headers();
+    let headResolved = false;
+    const { promise: headReady, resolve: resolveHead } = Promise.withResolvers();
+    const finishHead = () => {
+      if (!headResolved) {
+        headResolved = true;
+        resolveHead();
+      }
+    };
+    const resMock = {
+      writableEnded: false,
+      writeHead(code, hdrs = {}) {
+        statusCode = code;
+        for (const [k, v] of Object.entries(hdrs)) responseHeaders.set(k, String(v));
+        finishHead();
+        return this;
+      },
+      write(chunk) {
+        if (this.writableEnded) return false;
+        finishHead();
+        return resBody.write(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      },
+      end(chunk) {
+        if (this.writableEnded) return this;
+        this.writableEnded = true;
+        finishHead();
+        if (chunk !== undefined) resBody.end(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        else resBody.end();
+        return this;
+      },
+    };
+    if (init.signal) {
+      if (init.signal.aborted) {
+        reqStream.emit('close');
+        resBody.end();
+        throw init.signal.reason || new DOMException('Aborted', 'AbortError');
+      }
+      init.signal.addEventListener('abort', () => {
+        reqStream.emit('close');
+        resMock.writableEnded = true;
+        resBody.destroy(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }
+    server.emit('request', reqStream, resMock);
+    queueMicrotask(() => {
+      if (init.body !== undefined && init.body !== null) {
+        reqStream.end(typeof init.body === 'string' ? Buffer.from(init.body) : init.body);
+      } else {
+        reqStream.end();
+      }
+    });
+    await headReady;
+    const webStream = Readable.toWeb(resBody);
+    return {
+      status: statusCode,
+      ok: statusCode >= 200 && statusCode < 300,
+      headers: responseHeaders,
+      body: webStream,
+      async text() {
+        const chunks = [];
+        for await (const chunk of webStream) chunks.push(Buffer.from(chunk));
+        return Buffer.concat(chunks).toString('utf8');
+      },
+      async json() {
+        return JSON.parse(await this.text());
+      },
+    };
+  }
+
+  return {
+    server,
+    wsHub,
+    coordinator: effectiveCoordinator,
+    fetch: inProcessFetch,
+    async listen() {
+      await new Promise((resolveListen, rejectListen) => {
+        server.once('error', rejectListen);
+        server.listen(port, host, resolveListen);
+      });
+      return { server, port: server.address().port };
+    },
+    async close() {
+      wsHub.close();
+      if (server.listening) {
+        await new Promise((resolveClose) => server.close(resolveClose));
+      }
+    },
+  };
+}
+
+export async function listenWithSandboxFallback(daemon) {
+  try {
+    const { port: bound } = await daemon.listen();
+    const addr = daemon.server.address();
+    const boundHost = typeof addr === 'object' && addr?.address ? addr.address : '127.0.0.1';
+    return {
+      url: `http://${boundHost}:${bound}`,
+      wsUrl: `ws://${boundHost}:${bound}/ws/extension`,
+      fetchImpl: fetch,
+      transport: 'tcp',
+      close: () => daemon.close(),
+    };
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error;
+    return {
+      url: baseUrl(),
+      wsUrl: wsExtensionUrl(),
+      fetchImpl: daemon.fetch,
+      transport: 'in-process',
+      close: () => daemon.close(),
+    };
+  }
+}
+
+export async function startDaemon(env = process.env) {
+  const dir = ensureStateDir(stateDir(env));
+  const token = ensureToken(tokenPath(env));
+  const listenPort = resolvePort(env);
+
+  const log = (entry) => {
+    process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
+  };
+
+  syncExtensionBootstrapFile({
+    wsUrl: `ws://127.0.0.1:${listenPort}/ws/extension`,
+    token,
+  });
+
+  const store = new TaskStore({ dbPath: dbPath(env) });
+  const recovered = store.interruptRecovered();
+  const wsHub = new ExtensionWsHub({ token, log });
+  const webcodex = new LoopbackWebCodexClient();
+  const browser = new ManagedBrowserController({ env });
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex,
+    browser,
+    log,
+  });
+
+  const daemon = createDaemonServer({
+    host: '127.0.0.1',
+    port: listenPort,
+    token,
+    store,
+    wsHub,
+    webcodex,
+    browser,
+    coordinator,
+    log,
+  });
+
+  const { port: boundPort } = await daemon.listen();
+  log({
+    event: 'daemon_started',
+    dir,
+    port: boundPort,
+    recovered,
+    node: process.version,
+  });
+
+  const shutdown = async (signal) => {
+    log({ event: 'daemon_stopping', signal });
+    await daemon.close();
+    store.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+  return { daemon, store, coordinator, wsHub, port: boundPort };
+}
