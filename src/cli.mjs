@@ -241,7 +241,7 @@ async function waitFor(check, timeoutMs) {
   return Boolean(await check());
 }
 
-async function queryDaemonEndpoint(pathname, { method = 'GET', body } = {}) {
+async function queryDaemonEndpoint(pathname, { method = 'GET', body, timeoutMs = 2000 } = {}) {
   const tok = readFileSync(tokenPath(), 'utf8').trim();
   const response = await fetch(`${baseUrl()}${pathname}`, {
     method,
@@ -250,7 +250,7 @@ async function queryDaemonEndpoint(pathname, { method = 'GET', body } = {}) {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(2000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const payload = await response.json();
   if (!response.ok) {
@@ -387,9 +387,9 @@ if (isCliEntryPoint(process.argv[1])) {
   } else if (parsed.mode === 'models') {
     const modeIdx = parsed.args.indexOf('--mode');
     const mode = modeIdx >= 0 && parsed.args[modeIdx + 1] === 'chat' ? 'chat' : 'task';
-    console.log(JSON.stringify(await queryDaemonEndpoint(`/internal/models?mode=${mode}`), null, 2));
+    console.log(JSON.stringify(await queryDaemonEndpoint(`/internal/models?mode=${mode}`, { timeoutMs: 60_000 }), null, 2));
   } else if (parsed.mode === 'quota') {
-    console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota'), null, 2));
+    console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota', { timeoutMs: 60_000 }), null, 2));
   } else if (parsed.mode === 'unknown') {
     console.error(`Unknown argument: ${parsed.unknownArg}`);
     printHelp();
