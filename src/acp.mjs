@@ -6,6 +6,7 @@ import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
   baseUrl,
+  computeMonotonicStreamDelta,
   isPlainObject,
   normalizeConversationTitle,
   tokenPath,
@@ -790,7 +791,7 @@ export function createAcpHandler({
           const finalReply = terminalTask.reply ?? '';
           const remaining = streamedText.length === 0
             ? finalReply
-            : (finalReply.startsWith(streamedText) ? finalReply.slice(streamedText.length) : '');
+            : computeMonotonicStreamDelta(streamedText, finalReply);
           if (remaining || streamedText.length === 0) {
             sendNotification(sessionId, {
               sessionUpdate: 'agent_message_chunk',

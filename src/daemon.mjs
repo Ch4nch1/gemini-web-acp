@@ -12,6 +12,7 @@ import {
   PACKAGE_VERSION,
   WebAcpError,
   baseUrl,
+  computeMonotonicStreamDelta,
   dbPath,
   defaultToolTransport,
   ensureStateDir,
@@ -369,9 +370,11 @@ export class WebTaskCoordinator {
                 tools: loopbackTools,
               })
             : fullRaw;
-          if (visibleText.length > emittedCleanPrefix.length && visibleText.startsWith(emittedCleanPrefix)) {
-            const delta = visibleText.slice(emittedCleanPrefix.length);
-            emittedCleanPrefix = visibleText;
+          const delta = computeMonotonicStreamDelta(emittedCleanPrefix, visibleText);
+          if (delta) {
+            emittedCleanPrefix = visibleText.startsWith(emittedCleanPrefix)
+              ? visibleText
+              : `${emittedCleanPrefix}${delta}`;
             onCleanDelta(delta);
           }
         },
@@ -552,10 +555,12 @@ export class WebTaskCoordinator {
             })
           : rawFinal;
 
-        if (cleanStepText.length > stepResult.emittedCleanPrefix.length && cleanStepText.startsWith(stepResult.emittedCleanPrefix)) {
-          const remainder = cleanStepText.slice(stepResult.emittedCleanPrefix.length);
-          accumulatedCleanReply += remainder;
-          this.emitTaskEvent(taskId, { type: 'reply_delta', delta: remainder, totalChars: accumulatedCleanReply.length });
+        const stepRemainder = stepResult.emittedCleanPrefix
+          ? computeMonotonicStreamDelta(stepResult.emittedCleanPrefix, cleanStepText)
+          : '';
+        if (stepRemainder) {
+          accumulatedCleanReply += stepRemainder;
+          this.emitTaskEvent(taskId, { type: 'reply_delta', delta: stepRemainder, totalChars: accumulatedCleanReply.length });
         } else if (!stepResult.emittedCleanPrefix && cleanStepText) {
           const sep = accumulatedCleanReply ? '\n\n' : '';
           accumulatedCleanReply += `${sep}${cleanStepText}`;

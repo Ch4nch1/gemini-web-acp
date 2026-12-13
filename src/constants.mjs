@@ -108,6 +108,30 @@ export function shortSid(sessionId) {
   return `s${sha256(sessionId).slice(0, 6)}`;
 }
 
+// Computes an append-only stream delta even when Gemini Web's Angular renderer
+// retroactively wraps already-streamed words in **bold** markers mid-sentence.
+export function computeMonotonicStreamDelta(emittedText, nextText) {
+  const prev = String(emittedText || '');
+  const next = String(nextText || '');
+  if (!next || next === prev) return '';
+  if (!prev) return next;
+  if (next.startsWith(prev)) return next.slice(prev.length);
+
+  const plainPrev = prev.replace(/\*\*/g, '');
+  const plainNext = next.replace(/\*\*/g, '');
+  if (plainPrev && plainNext.startsWith(plainPrev)) {
+    let need = plainNext.length - plainPrev.length;
+    if (need <= 0) return '';
+    let cut = next.length;
+    while (cut > 0 && need > 0) {
+      cut -= 1;
+      if (next[cut] !== '*') need -= 1;
+    }
+    return next.slice(cut);
+  }
+  return '';
+}
+
 export function normalizeRoots(roots) {
   const list = (Array.isArray(roots) ? roots : [roots])
     .filter((root) => typeof root === 'string' && root.trim() && !root.includes('\0'))

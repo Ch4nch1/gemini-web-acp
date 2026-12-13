@@ -1,0 +1,634 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { computeMonotonicStreamDelta, extensionDir } from '../src/constants.mjs';
+
+/* ------------------------------------------- Minimal Zero-Dep DOM Mock */
+
+class MockTextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.nodeValue = String(text ?? '');
+    this.parentElement = null;
+  }
+  get textContent() {
+    return this.nodeValue;
+  }
+  cloneNode() {
+    return new MockTextNode(this.nodeValue);
+  }
+}
+
+function matchesSingleSelector(el, rawSel) {
+  let sel = rawSel.trim();
+  if (!sel || el.nodeType !== 1) return false;
+
+  const attrMatches = [];
+  sel = sel.replace(/\[([^\]]+)\]/g, (_m, expr) => {
+    attrMatches.push(expr.trim());
+    return '';
+  });
+
+  const classes = [];
+  sel = sel.replace(/\.([a-zA-Z0-9_-]+)/g, (_m, cls) => {
+    classes.push(cls);
+    return '';
+  });
+
+  const tag = sel.trim().toLowerCase();
+  if (tag && tag !== '*' && el.tagName.toLowerCase() !== tag) return false;
+
+  const elClasses = String(el.className || '').split(/\s+/).filter(Boolean);
+  for (const c of classes) {
+    if (!elClasses.includes(c)) return false;
+  }
+
+  for (const expr of attrMatches) {
+    const m = expr.match(/^([a-zA-Z0-9_:-]+)(?:([*^$]?=)"([^"]*)"(\s+i)?)?$/);
+    if (!m) return false;
+    const [, attrName, op, expectedRaw, caseFlag] = m;
+    const actualRaw = el.getAttribute(attrName);
+    if (!op) {
+      if (actualRaw === null) return false;
+      continue;
+    }
+    if (actualRaw === null) return false;
+    const ci = Boolean(caseFlag);
+    const actual = ci ? actualRaw.toLowerCase() : actualRaw;
+    const expected = ci ? expectedRaw.toLowerCase() : expectedRaw;
+    if (op === '=' && actual !== expected) return false;
+    if (op === '*=' && !actual.includes(expected)) return false;
+    if (op === '^=' && !actual.startsWith(expected)) return false;
+    if (op === '$=' && !actual.endsWith(expected)) return false;
+  }
+
+  return true;
+}
+
+function splitDescendantParts(selector) {
+  const parts = [];
+  let buf = '';
+  let bracketDepth = 0;
+  for (const ch of selector.trim()) {
+    if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    if (/\s/.test(ch) && bracketDepth === 0) {
+      if (buf) { parts.push(buf); buf = ''; }
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf) parts.push(buf);
+  return parts;
+}
+
+function matchesCompoundSelector(el, selector) {
+  const parts = splitDescendantParts(selector);
+  if (!matchesSingleSelector(el, parts[parts.length - 1])) return false;
+  let cur = el.parentElement;
+  for (let i = parts.length - 2; i >= 0; i -= 1) {
+    while (cur && !matchesSingleSelector(cur, parts[i])) {
+      cur = cur.parentElement;
+    }
+    if (!cur) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function matchesSelectorList(el, selectorList) {
+  return selectorList
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .some((sel) => matchesCompoundSelector(el, sel));
+}
+
+class MockElement {
+  constructor(tagName, attrs = {}, children = []) {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this.attributes = new Map();
+    this.className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.style = { display: 'block', visibility: 'visible', opacity: '1' };
+    this.parentElement = null;
+    this.childNodes = [];
+    this.onclick = null;
+
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class' || k === 'className') this.className = String(v);
+      else if (k === 'disabled') this.disabled = Boolean(v);
+      else if (k === 'hidden') this.hidden = Boolean(v);
+      else if (k === 'onclick') this.onclick = v;
+      else this.attributes.set(k.toLowerCase(), String(v));
+    }
+
+    for (const child of children) {
+      this.appendChild(typeof child === 'string' ? new MockTextNode(child) : child);
+    }
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur.parentElement) cur = cur.parentElement;
+    return cur.tagName === 'HTML';
+  }
+
+  get children() {
+    return this.childNodes.filter((n) => n.nodeType === 1);
+  }
+
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+
+  set textContent(val) {
+    this.childNodes = val ? [new MockTextNode(String(val))] : [];
+    for (const c of this.childNodes) c.parentElement = this;
+  }
+
+  get innerText() {
+    return this.textContent;
+  }
+
+  set innerHTML(val) {
+    if (!val || val === '<p><br></p>') {
+      this.childNodes = [];
+      return;
+    }
+    this.textContent = String(val);
+  }
+
+  appendChild(node) {
+    node.parentElement = this;
+    this.childNodes.push(node);
+    return node;
+  }
+
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.childNodes = this.parentElement.childNodes.filter((n) => n !== this);
+    this.parentElement = null;
+  }
+
+  getAttribute(name) {
+    const key = String(name).toLowerCase();
+    if (key === 'class') return this.className || null;
+    return this.attributes.has(key) ? this.attributes.get(key) : null;
+  }
+
+  setAttribute(name, value) {
+    const key = String(name).toLowerCase();
+    if (key === 'class') this.className = String(value);
+    else this.attributes.set(key, String(value));
+  }
+
+  contains(other) {
+    for (let cur = other; cur; cur = cur.parentElement) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
+
+  closest(selectorList) {
+    for (let cur = this; cur; cur = cur.parentElement) {
+      if (matchesSelectorList(cur, selectorList)) return cur;
+    }
+    return null;
+  }
+
+  querySelectorAll(selectorList) {
+    const results = [];
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (matchesSelectorList(child, selectorList)) results.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return results;
+  }
+
+  querySelector(selectorList) {
+    return this.querySelectorAll(selectorList)[0] || null;
+  }
+
+  cloneNode(deep = false) {
+    const attrs = Object.fromEntries(this.attributes.entries());
+    if (this.className) attrs.class = this.className;
+    if (this.disabled) attrs.disabled = true;
+    if (this.hidden) attrs.hidden = true;
+    const copy = new MockElement(this.tagName, attrs, []);
+    copy.style = { ...this.style };
+    if (deep) {
+      for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+    }
+    return copy;
+  }
+
+  getBoundingClientRect() {
+    return { left: 10, top: 10, width: 100, height: 32 };
+  }
+
+  focus() {}
+  dispatchEvent() { return true; }
+  click() {
+    if (typeof this.onclick === 'function') this.onclick(this);
+  }
+}
+
+function h(tag, attrs = {}, children = []) {
+  return new MockElement(tag, attrs, children);
+}
+
+function loadContentEngine() {
+  const html = h('html', {}, [h('body', {}, [])]);
+  const events = [];
+  const doc = {
+    documentElement: html,
+    get body() {
+      return html.children[0];
+    },
+    title: 'Google Gemini',
+    createElement: (tag) => h(tag),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    querySelector: (sel) => html.querySelector(sel),
+    dispatchEvent: () => true,
+  };
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    URL,
+    Event: class { constructor(type) { this.type = type; } },
+    InputEvent: class { constructor(type) { this.type = type; } },
+    KeyboardEvent: class { constructor(type) { this.type = type; } },
+    MouseEvent: class { constructor(type) { this.type = type; } },
+    PointerEvent: class { constructor(type) { this.type = type; } },
+    location: { href: ['https:', '', 'gemini.google.com', 'app'].join('/'), pathname: '/app' },
+    document: doc,
+    chrome: {
+      runtime: {
+        onMessage: { addListener() {} },
+        sendMessage(payload) {
+          if (payload?.type === 'GWA_EVENT') events.push(payload.event);
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+  };
+  sandbox.window = {
+    document: doc,
+    location: sandbox.location,
+    getComputedStyle: (el) => el.style || { display: 'block', visibility: 'visible', opacity: '1' },
+    dispatchEvent: () => true,
+  };
+  sandbox.globalThis = sandbox;
+
+  const code = readFileSync(join(extensionDir(), 'content.js'), 'utf8');
+  vm.runInNewContext(code, sandbox, { filename: 'content.js' });
+  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, events };
+}
+
+test('DOM engine extracts tables, blockquotes, language-* code fences, and deduplicated Google Search citations while excluding thoughts', () => {
+  const { dom, body } = loadContentEngine();
+  const citeA = ['https:', '', 'docs.example.org', 'spec'].join('/');
+  const citeB = ['https:', '', 'research.example.org', 'paper'].join('/');
+
+  const resp = h('model-response', {}, [
+    h('model-thoughts', {}, [
+      h('button', { 'aria-expanded': 'false' }, ['Show thinking']),
+      h('div', { class: 'thoughts-content' }, [
+        h('p', {}, ['Inspecting project layout and verifying table schema first.']),
+      ]),
+    ]),
+    h('message-content', {}, [
+      h('h2', {}, ['Audit Overview']),
+      h('blockquote', {}, ['Zero regression on schema contracts.']),
+      h('table', {}, [
+        h('tr', {}, [h('th', {}, ['Feature']), h('th', {}, ['Rule | Scope'])]),
+        h('tr', {}, [h('td', {}, ['Tables']), h('td', {}, ['Full Markdown'])]),
+      ]),
+      h('pre', {}, [
+        h('code', { class: 'language-typescript' }, ['const ok: boolean = true;\n']),
+      ]),
+      h('p', {}, [
+        'Inline reference ',
+        h('a', { href: citeA }, ['Spec']),
+        '.',
+      ]),
+    ]),
+    h('sources-carousel', {}, [
+      h('a', { href: citeA }, ['Duplicate Spec']),
+      h('a', { href: citeB }, ['Research Paper']),
+    ]),
+  ]);
+  body.appendChild(resp);
+
+  const expanded = new WeakSet();
+  const toggleBtn = resp.querySelector('model-thoughts button');
+  let toggleClicked = false;
+  toggleBtn.onclick = () => {
+    toggleClicked = true;
+    toggleBtn.setAttribute('aria-expanded', 'true');
+  };
+  dom.autoExpandThoughtsIfCollapsed(resp, expanded);
+  assert.equal(toggleClicked, true);
+
+  const thought = dom.extractThinkingText(resp);
+  assert.equal(thought, 'Inspecting project layout and verifying table schema first.');
+
+  const md = dom.extractResponseMarkdown(resp);
+  assert.ok(!md.includes('Inspecting project layout'));
+  assert.ok(md.includes('## Audit Overview'));
+  assert.ok(md.includes('> Zero regression on schema contracts.'));
+  assert.ok(md.includes('| Feature | Rule \\| Scope |\n| --- | --- |\n| Tables | Full Markdown |'));
+  assert.ok(md.includes('```typescript\nconst ok: boolean = true;\n```'));
+  assert.ok(md.includes(`**Sources:**\n- [Research Paper](${citeB})`));
+  assert.ok(!md.includes('Duplicate Spec'));
+});
+
+test('Streaming holdback withholds incomplete code fences & table rows, and computeMarkdownDelta reconciles bold reflow', () => {
+  const { dom } = loadContentEngine();
+
+  const partialFence = 'Reading config:\n```json\n{"a":1}\n```';
+  assert.equal(dom.holdBackStreamingMarkdown(partialFence, true), 'Reading config:\n```json\n{"a":1}');
+  assert.equal(dom.holdBackStreamingMarkdown(partialFence, false), partialFence);
+
+  const headerOnlyTable = 'Results:\n| Col A | Col B |\n| --- | --- |';
+  assert.equal(dom.holdBackStreamingMarkdown(headerOnlyTable, true), 'Results:');
+
+  const growingBodyTable = 'Results:\n| Col A | Col B |\n| --- | --- |\n| Done | 100 |\n| Typing | 4';
+  assert.equal(
+    dom.holdBackStreamingMarkdown(growingBodyTable, true),
+    'Results:\n| Col A | Col B |\n| --- | --- |\n| Done | 100 |',
+  );
+
+  // Retroactive Angular bold reflow: "Key finding" becomes "**Key finding**: verified"
+  // Emits ": verified" without stray unmatched "**" so previously streamed text concatenates cleanly.
+  const prev = 'Summary: Key finding';
+  const next = 'Summary: **Key finding**: verified';
+  assert.equal(dom.computeMarkdownDelta(prev, next), ': verified');
+  assert.equal(computeMonotonicStreamDelta(prev, next), ': verified');
+  assert.equal(
+    computeMonotonicStreamDelta('Summary: Key finding: verified', 'Summary: **Key finding**: verified.'),
+    '.',
+  );
+});
+
+test('1400ms model discovery handles non-CDK menu diff, switches periodic table to List view, and switches Thinking Level', async () => {
+  const { dom, body } = loadContentEngine();
+
+  let menuContainer = null;
+  const pickerBtn = h('button', {
+    'data-test-id': 'bard-mode-menu-button',
+    onclick: () => {
+      // Simulate delayed custom menu outside .cdk-overlay-container opening initially in Periodic Table view
+      setTimeout(() => {
+        menuContainer = h('bard-mode-switcher-menu', {}, [
+          h('button', {}, ['6 — C']),
+          h('button', {
+            onclick: () => {
+              menuContainer.childNodes = [];
+              menuContainer.appendChild(
+                h('div', {
+                  role: 'menuitemradio',
+                  'aria-checked': 'true',
+                }, [h('span', {}, ['Deeper analysis']), h('span', {}, ['4 Neon'])]),
+              );
+              menuContainer.appendChild(
+                h('div', {
+                  role: 'menuitemradio',
+                  onclick: () => { pickerBtn.textContent = '4 Carbon Medium'; },
+                }, [h('span', {}, ['Code & complex']), h('span', {}, ['4 Carbon'])]),
+              );
+              menuContainer.appendChild(
+                h('div', { role: 'menuitemradio', 'aria-disabled': 'true' }, [
+                  h('mat-icon', {}, ['lock']),
+                  h('span', {}, ['Ultra tier']),
+                ]),
+              );
+            },
+          }, ['List view']),
+        ]);
+        body.appendChild(menuContainer);
+      }, 40);
+    },
+  }, ['4 Neon Low']);
+  body.appendChild(pickerBtn);
+
+  assert.equal(dom.getActiveModelLabel(), '4 Neon');
+  assert.equal(dom.getActiveThinkingLevel(), 'Low');
+
+  const listed = await dom.listModels({ pollTimeoutMs: 400, pollStepMs: 25 });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.models.length, 2);
+  assert.equal(listed.models[0].label, 'Deeper analysis — 4 Neon');
+  assert.equal(listed.models[1].label, 'Code & complex — 4 Carbon');
+
+  // Dedicated thinking button switches thinking level cleanly
+  if (menuContainer) menuContainer.remove();
+  const thinkingBtn = h('button', {
+    'aria-label': 'Thinking level',
+    onclick: () => {
+      const panel = h('div', { class: 'mat-mdc-menu-panel' }, [
+        h('button', { role: 'menuitemradio', onclick: () => { pickerBtn.textContent = '4 Carbon High'; } }, ['High']),
+        h('button', { role: 'menuitemradio' }, ['Low']),
+      ]);
+      body.appendChild(panel);
+    },
+  }, ['Medium']);
+  body.appendChild(thinkingBtn);
+
+  const switchedTl = await dom.switchThinkingLevel('high', { pollStepMs: 20 });
+  assert.equal(switchedTl.ok, true);
+  assert.equal(switchedTl.switched, true);
+  assert.equal(dom.getActiveThinkingLevel(), 'High');
+});
+
+test('Page error detection, usage quota parser, and fast ERR_SEND_FAILED guard work deterministically', async () => {
+  const { dom, body, events } = loadContentEngine();
+
+  const quotaParsed = dom.scrapeUsageFromText(
+    'Settings Usage limits Current usage 18% used Resets at 6:00 PM Weekly limit 42% used Resets Mon, Dec 15 Upgrade',
+  );
+  assert.equal(quotaParsed.found, true);
+  assert.equal(quotaParsed.five_hour.used_percent, 18);
+  assert.equal(quotaParsed.five_hour.remaining_percent, 82);
+  assert.equal(quotaParsed.weekly.used_percent, 42);
+  assert.equal(quotaParsed.weekly.remaining_percent, 58);
+
+  const alertBanner = h('div', { role: 'alert' }, ['Conversation is too long. Context length exceeded.']);
+  body.appendChild(alertBanner);
+  assert.deepEqual({ ...dom.detectComposerOrPageError(null) }, {
+    code: 'ERR_CONTEXT_LIMIT',
+    detail: 'Conversation is too long. Context length exceeded.',
+  });
+  alertBanner.remove();
+
+  // Disabled Send button triggers fast ERR_SEND_FAILED instead of hanging
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  const disabledSend = h('button', { class: 'send-button', disabled: true }, ['Send']);
+  body.appendChild(editor);
+  body.appendChild(disabledSend);
+
+  await dom.runTurn({
+    turnId: 't_fast_fail',
+    sessionId: 's_fast_fail',
+    text: 'hello',
+    sendWaitMs: 60,
+    ackTimeoutMs: 80,
+    timeoutMs: 500,
+  });
+
+  const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_fast_fail');
+  assert.ok(errEvt);
+  assert.equal(errEvt.code, 'ERR_SEND_FAILED');
+});
+
+test('Background worker hot-reinjects content scripts, guards last-tab browser exit, and isolates stale /app SPA tabs', async () => {
+  let nextTabId = 10;
+  const tabs = new Map([[10, { id: 10, windowId: 1, url: ['https:', '', 'gemini.google.com', 'app', 'oldchat123'].join('/'), status: 'complete' }]]);
+  const injectedTabs = new Set();
+  const createdTabs = [];
+  let staleMode = false;
+
+  const chromeMock = {
+    runtime: {
+      getURL: (p) => p,
+      onMessage: { addListener() {} },
+      onInstalled: { addListener() {} },
+    },
+    storage: {
+      local: { async get() { return {}; } },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    alarms: { create() {}, onAlarm: { addListener() {} } },
+    windows: {
+      async get(id) { return { id }; },
+      async getAll() { return [{ id: 1, tabs: [...tabs.values()] }]; },
+      async create({ url }) {
+        const id = ++nextTabId;
+        const t = { id, windowId: 1, url, status: 'complete' };
+        tabs.set(id, t);
+        return { id: 1, tabs: [t] };
+      },
+    },
+    scripting: {
+      async executeScript({ target }) {
+        injectedTabs.add(target.tabId);
+      },
+    },
+    tabs: {
+      onUpdated: { addListener() {}, removeListener() {} },
+      onRemoved: { addListener() {} },
+      async get(id) {
+        if (!tabs.has(id)) throw new Error('No tab');
+        return tabs.get(id);
+      },
+      async query() {
+        return [...tabs.values()];
+      },
+      async create({ windowId = 1, url, active = true }) {
+        const id = ++nextTabId;
+        const t = { id, windowId, url, active, status: 'complete' };
+        tabs.set(id, t);
+        createdTabs.push(t);
+        injectedTabs.add(id);
+        return t;
+      },
+      async update(id, patch) {
+        const cur = tabs.get(id);
+        if (!cur) throw new Error('No tab');
+        Object.assign(cur, patch);
+        return cur;
+      },
+      async remove(id) {
+        tabs.delete(id);
+      },
+      async sendMessage(tabId, msg) {
+        if (!injectedTabs.has(tabId)) {
+          throw new Error('Could not establish connection. Receiving end does not exist.');
+        }
+        if (msg.type === 'GWA_DOM_STATUS') {
+          const isStale = staleMode && tabId === 10;
+          return {
+            ok: true,
+            url: tabs.get(tabId)?.url || '',
+            editorReady: true,
+            userTurns: isStale ? 3 : 0,
+            responseCount: isStale ? 3 : 0,
+            stopVisible: false,
+          };
+        }
+        return { ok: true, echoed: msg.type };
+      },
+    },
+  };
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    chrome: chromeMock,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const bgCode = readFileSync(join(extensionDir(), 'background.js'), 'utf8');
+  vm.runInNewContext(bgCode, sandbox, { filename: 'background.js' });
+  const bg = sandbox.GeminiWebAcpBackground;
+
+  // 1) Hot reinjection when tab 10 existed prior to extension load
+  const pingRes = await bg.sendTabMessageWithRetry(10, { type: 'GWA_PING' }, {
+    maxWaitMs: 600,
+    retryIntervalMs: 20,
+    reinjectWaitMs: 20,
+  });
+  assert.equal(pingRes.ok, true);
+  assert.equal(injectedTabs.has(10), true);
+
+  // 2) Stale /app SPA DOM on newChat: true isolates into a brand-new tab & closes stale tab 10
+  bg.sessionTabs.set('sess_1', {
+    sessionId: 'sess_1',
+    tabId: 10,
+    conversationUrl: tabs.get(10).url,
+    activeTurnId: null,
+    generating: false,
+    updatedAt: Date.now(),
+  });
+  bg.tabSessions.set(10, 'sess_1');
+  bg.managedTabIds.add(10);
+  staleMode = true;
+
+  const isolated = await bg.ensureSessionTab({
+    sessionId: 'sess_1',
+    newChat: true,
+    blankTimeoutMs: 120,
+  });
+  assert.notEqual(isolated.tabId, 10);
+  assert.equal(tabs.has(10), false);
+  assert.equal(tabs.has(isolated.tabId), true);
+
+  // 3) safeCloseTab creates chrome://newtab/ before closing the sole remaining tab in the browser
+  assert.equal(tabs.size, 1);
+  const closedLast = await bg.safeCloseTab(isolated.tabId);
+  assert.equal(closedLast, true);
+  assert.equal(tabs.size, 1);
+  assert.equal([...tabs.values()][0].url, 'chrome://newtab/');
+});
