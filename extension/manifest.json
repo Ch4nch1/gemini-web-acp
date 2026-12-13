@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Gemini Web ACP Bridge",
   "version": "0.2.0",
-  "description": "Background multi-tab WebSocket bridge & auto-approver connecting gemini.google.com to local gemini-web-acp daemon.",
+  "description": "Connects Gemini Web tabs to the local gemini-web-acp daemon through WebSocket.",
   "permissions": [
     "tabs",
     "storage",
@@ -24,7 +24,6 @@
         "https://*.gemini.google.com/*"
       ],
       "js": [
-        "auto-allow.js",
         "content.js"
       ],
       "run_at": "document_idle"

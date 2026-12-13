@@ -247,40 +247,28 @@ function inspectProcess(pid) {
   };
 }
 
-function findPidByProfileDir(profileDir) {
-  const res = spawnSync('pgrep', ['-f', `--user-data-dir=${profileDir}`], { encoding: 'utf8' });
-  if (res.status !== 0 || !res.stdout.trim()) return null;
-  const pids = res.stdout
-    .trim()
-    .split(/\r?\n/)
-    .map((n) => Number(n.trim()))
-    .filter((n) => Number.isInteger(n) && n > 1);
-  return pids[0] || null;
-}
-
-// Ported from Krittof/gemini-web-bridge-cli (MIT) mac_proc.py + SingletonLock fallback:
-// Verifies PID ownership against exact --user-data-dir so we NEVER touch the user's daily browser!
+// Based on Krittof/gemini-web-bridge-cli (MIT) mac_proc.py.
+// A lock alone does not establish process ownership.
 export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
-  const profileDir = meta?.profileDir || profileDirOverride;
-  if (!profileDir) {
+  const profileDir = profileDirOverride || meta?.profileDir;
+  if (!profileDir || (profileDirOverride && meta?.profileDir !== profileDirOverride)) {
     return { alive: false };
   }
   if (meta && Number.isInteger(meta.pid) && meta.pid > 1) {
     const info = inspectProcess(meta.pid);
     if (info) {
-      if ((!meta.pgid || info.pgid === meta.pgid) && info.command.includes(`--user-data-dir=${profileDir}`)) {
+      const flag = `--user-data-dir=${profileDir}`;
+      const pos = info.command.indexOf(flag);
+      const exactProfile = pos >= 0 && (pos === 0 || /\s/.test(info.command[pos - 1])) &&
+        (pos + flag.length === info.command.length || /\s/.test(info.command[pos + flag.length]));
+      const exactExecutable = typeof meta.executable === 'string' && meta.executable.length > 0 &&
+        info.command.startsWith(`${meta.executable} `);
+      if (exactExecutable && exactProfile && (!meta.pgid || info.pgid === meta.pgid) && !/\s--type=/.test(info.command)) {
         return { alive: true, ...info };
       }
     }
   }
-  const pgrepPid = findPidByProfileDir(profileDir);
-  if (pgrepPid) {
-    return { alive: true, pid: pgrepPid, pgid: null, command: `--user-data-dir=${profileDir}` };
-  }
-  const lockPid = readProfileSingletonLockPid(profileDir);
-  if (lockPid && (!meta?.pid || lockPid === meta.pid)) {
-    return { alive: true, pid: lockPid, pgid: meta?.pgid || null, command: `SingletonLock:${profileDir}` };
-  }
+  // A lock or a partial command match is not sufficient to signal a process.
   return { alive: false };
 }
 
@@ -426,6 +414,10 @@ export class ManagedBrowserController {
       waitForProfileUnlock(this.profileDir, 4_000);
     }
 
+    if (readProfileSingletonLockPid(this.profileDir)) {
+      throw new WebAcpError('ERR_BROWSER_OWNERSHIP', 'The browser profile is locked by an unverified process. Do not restart it.', 409);
+    }
+
     const target = this.#resolveTarget();
     if (!target) {
       throw new WebAcpError(
@@ -471,6 +463,9 @@ export class ManagedBrowserController {
   stop({ preserveExecutable = true } = {}) {
     const meta = this.readMeta();
     const verified = verifyManagedBrowserProcess(meta, this.profileDir);
+    if (!verified.alive && readProfileSingletonLockPid(this.profileDir)) {
+      throw new WebAcpError('ERR_BROWSER_OWNERSHIP', 'The browser profile is locked by an unverified process. Do not stop it.', 409);
+    }
     if (verified.alive && verified.pid) {
       try {
         process.kill(verified.pid, 'SIGTERM');

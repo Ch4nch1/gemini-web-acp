@@ -323,7 +323,7 @@
           try {
             await chrome.scripting.executeScript({
               target: { tabId },
-              files: ['auto-allow.js', 'content.js'],
+              files: ['content.js'],
             });
             await sleep(reinjectWaitMs);
             continue;
@@ -345,7 +345,7 @@
         if (!Number.isInteger(tab?.id)) continue;
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['auto-allow.js', 'content.js'],
+          files: ['content.js'],
         }).catch(() => {});
       }
     } catch {}

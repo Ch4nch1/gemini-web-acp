@@ -25,10 +25,67 @@ import {
   detectChromiumTarget,
   isExtensionInstalledInProfile,
   readProfileSingletonLockPid,
+  verifyManagedBrowserProcess,
 } from '../../src/browser.mjs';
 
 const CLI_SOURCE = fileURLToPath(new URL('../../src/cli.mjs', import.meta.url));
 const CFT_SUFFIX = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+
+test('native approval script is not automatically injected', () => {
+  const manifest = JSON.parse(readFileSync(join(extensionDir(), 'manifest.json'), 'utf8'));
+  const background = readFileSync(join(extensionDir(), 'background.js'), 'utf8');
+  assert.ok(manifest.content_scripts.every((script) => !script.js.includes('auto-allow.js')));
+  assert.ok(!background.includes("'auto-allow.js'"));
+});
+
+test('a live non-browser SingletonLock PID is never treated as a managed browser', () => {
+  const profile = mkdtempSync(join(tmpdir(), 'gwa-lock-owner-'));
+  try {
+    symlinkSync(`host-${process.pid}`, join(profile, 'SingletonLock'));
+    assert.equal(verifyManagedBrowserProcess(null, profile).alive, false);
+    assert.equal(verifyManagedBrowserProcess({ pid: process.pid, profileDir: `${profile}-other`, executable: process.execPath }, profile).alive, false);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test('process identity requires the recorded executable, profile, and process group', async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'gwa identity '));
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', `--user-data-dir=${profile}`], { stdio: 'ignore', detached: true });
+  try {
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    const meta = { pid: child.pid, pgid: child.pid, profileDir: profile, executable: process.execPath };
+    assert.equal(verifyManagedBrowserProcess(meta, profile).alive, true);
+    assert.equal(verifyManagedBrowserProcess({ ...meta, pgid: child.pid + 1 }, profile).alive, false);
+    assert.equal(verifyManagedBrowserProcess({ ...meta, executable: `${process.execPath}-other` }, profile).alive, false);
+    assert.equal(verifyManagedBrowserProcess({ ...meta, profileDir: `${profile}-other` }, profile).alive, false);
+  } finally {
+    if (child.pid) {
+      const closed = new Promise((resolve) => child.once('close', resolve));
+      child.kill();
+      await closed;
+    }
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test('stop preserves metadata when a live profile lock has an unverified owner', () => {
+  const state = mkdtempSync(join(tmpdir(), 'gwa-stop-owner-'));
+  try {
+    const profile = join(state, 'browser-slots', 'default');
+    mkdirSync(profile, { recursive: true });
+    symlinkSync(`host-${process.pid}`, join(profile, 'SingletonLock'));
+    const metaPath = join(state, 'browser-slots', 'default.proc.json');
+    const metadata = JSON.stringify({ pid: process.pid, profileDir: profile, executable: '/not-a-browser' });
+    writeFileSync(metaPath, metadata);
+    const controller = new ManagedBrowserController({ env: { GEMINI_WEB_ACP_DIR: state } });
+    assert.throws(() => controller.launch(), { code: 'ERR_BROWSER_OWNERSHIP' });
+    assert.throws(() => controller.stop(), { code: 'ERR_BROWSER_OWNERSHIP' });
+    assert.equal(readFileSync(metaPath, 'utf8'), metadata);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
 
 test('symlinked launch resolves to the CLI entry point', () => {
   const dir = mkdtempSync(join(tmpdir(), 'gwa-entry-'));
@@ -184,8 +241,8 @@ test('SingletonLock and extensionless branded Chrome upgrade flag are detected c
       },
     });
     const st = ctrl.status();
-    assert.equal(st.running, true);
-    assert.equal(st.shouldReplaceWithUnpacked, true);
+    assert.equal(st.running, false);
+    assert.equal(st.shouldReplaceWithUnpacked, false);
 
     writeFileSync(join(profileDir, 'Default', 'Preferences'), '{"name":"Gemini Web ACP Bridge"}');
     assert.equal(isExtensionInstalledInProfile(profileDir), true);
