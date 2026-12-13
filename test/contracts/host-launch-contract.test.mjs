@@ -67,7 +67,7 @@ test('syncExtensionBootstrapFile isolates bridge-config.json inside custom GEMIN
   }
 });
 
-test('stop-daemon refuses to touch a port owned by a non-gemini-web-acp process', async (t) => {
+test('stop-daemon and restart-daemon refuse to touch a port owned by a non-gemini-web-acp process', async (t) => {
   const state = mkdtempSync(join(tmpdir(), 'gwa-stop-guard-'));
   const foreignServer = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -90,22 +90,25 @@ test('stop-daemon refuses to touch a port owned by a non-gemini-web-acp process'
     const { port } = foreignServer.address();
     writeFileSync(join(state, 'loopback-id.txt'), `${'a'.repeat(64)}\n`);
 
-    const child = spawn(process.execPath, ['--no-warnings', CLI_SOURCE, 'stop-daemon'], {
-      env: {
-        ...process.env,
-        GEMINI_WEB_ACP_DIR: state,
-        GEMINI_WEB_ACP_PORT: String(port),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    for (const subcommand of ['stop-daemon', 'restart-daemon']) {
+      const child = spawn(process.execPath, ['--no-warnings', CLI_SOURCE, subcommand], {
+        env: {
+          ...process.env,
+          GEMINI_WEB_ACP_DIR: state,
+          GEMINI_WEB_ACP_PORT: String(port),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
 
-    let stderr = '';
-    child.stderr.on('data', (c) => { stderr += String(c); });
-    const exitCode = await new Promise((resolveExit) => child.on('close', resolveExit));
+      let stderr = '';
+      child.stderr.on('data', (c) => { stderr += String(c); });
+      const exitCode = await new Promise((resolveExit) => child.on('close', resolveExit));
 
-    assert.equal(exitCode, 1);
-    assert.match(stderr, /not a gemini-web-acp daemon/);
-    assert.equal(foreignServer.listening, true);
+      assert.equal(exitCode, 1);
+      assert.match(stderr, /not a gemini-web-acp daemon/);
+      assert.match(stderr, /did not stop it/);
+      assert.equal(foreignServer.listening, true);
+    }
   } finally {
     if (foreignServer.listening) {
       await new Promise((r) => foreignServer.close(r));

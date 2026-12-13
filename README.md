@@ -13,7 +13,7 @@
    - `extension/auto-allow.js`：`document.hidden` 时用 `Promise.resolve().then(...)` 微任务绕过后台定时器节流，语言无关定位 `remy-confirmation-card-v2` 最右允许按钮。
    - `extension/content.js`：兼容 Gemini 4 元素周期表模型菜单（自动切 `List view`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）—— 唯一本地文件/终端/测试工具后端（零 Tailnet 默认直连 + 按 `cwd` 自动托管）**：
-   - **默认 `loopback` 模式（零公网暴露、无需 Tailnet、无需手贴临时 Token、不挑账号地区与界面语言）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（默认绑定项目并暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离原始 ```` ```mcp-call ```` 代码块并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。
+   - **默认 `loopback` 模式（零公网暴露、无需 Tailnet、无需手贴临时 Token、不挑账号地区与界面语言）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（默认绑定项目并暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`，nonce 必须与本轮提示一致，参数由 WebCodex 校验；普通 JSON 代码块始终作为文本显示。
    - **可选 `native` 模式（Google 云端原生 Custom App）**：需要跨端云原生 Function Calling 时，不走不稳定的 Tailnet，直接用 WebCodex 官方内置的 **Cloudflare Named Tunnel（`webcodex environment configure-tunnel --oauth-dcr true`）** 或自有域名 VPS HTTPS 反代，在会话内输入 `/transport native` 即可自动注入 `@WebCodex` Chip 并由 `auto-allow.js` 自动点允许。
 3. **ZeroG + `MCP-SuperAssistant-G` 核心状态机不变量（零 GPL 代码拷入）**：
    - `sessionTabs` 多页签并发池：仅对「粘贴并点发送（约 1.5 至 2.5 秒）」加短互斥锁，`submitted` 后立即释放让多个会话页签后台并发生成，并每 `2200ms` 在并发生成中的受管页签间轮换 `active: true` 破除 Chromium 后台降频。
@@ -24,7 +24,7 @@
 
 ```text
 upstreams.lock.json          锁定 Krittof / WebCodex / T3 Code / Orca 版本与设计契约
-package.json                 Node >=24.0.0，零外部 npm 依赖，内置 node:sqlite 与 node:test
+package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
 extension/                   Chrome MV3 扩展
   manifest.json
   background.js              /ws/extension 长连接 + 短发送锁 + sessionTabs 2200ms 轮换保活

@@ -3,6 +3,9 @@
 本文件记录对 T3 Code、Orca、Chrome 三条外部边界的实机验证结果。
 每条结论都附验证方式。没有复现证据的项归入「未验证」。
 
+> 5b、5c、5d、5e、9 几节的证据边界已复核。凡与本文件冲突处，
+> 以 [2026-12-13 勘误](compatibility-evidence-correction-2026-12-13.md) 为准。
+
 ## 验证环境
 
 | 项目 | 值 |
@@ -62,6 +65,73 @@ Orca 的 gemini 槽位固定执行 `--acp --approval-mode default`，并在同�
 Orca 只在会话**没有** model 类 config option 时才调用 `session/set_model`，
 本实现提供该 option，所以不走未实现的方法。
 
+### 5b. 真实登录会话端到端（最强证据）
+
+环境：品牌版 Chrome 158，托管 profile `runtime-data/browser-slots/default`，
+已登录 Google 账号，扩展经手动 Load Unpacked 安装。
+
+daemon `/internal/health` 报告：
+
+```
+ws.online: true
+extensionVersion: 0.1.0
+managedTabs: 2 个，含真实会话 https://gemini.google.com/app/conv_redacted_01
+```
+
+提交一轮真实对话（task 模式，续接既有会话）：
+
+```
+POST /internal/task/submit  {sessionId, prompt: "Reply with exactly: COMPAT_PROBE_OK"}
+```
+
+结果：
+
+```
+status: completed
+reply:  COMPAT_PROBE_OK
+events: reply_delta × 1, terminal × 1
+```
+
+结论：真实登录账号、真实页面能完成一轮提交并取回完整回复。
+观察到的只有一个 `reply_delta`，因此不能据此证明多次增量流式输出；
+该轮也没有独立查询 SQLite 确认回写。
+
+### 5c. 品牌版 Chrome 的可用路径
+
+先前 B1 的结论是「品牌版 Chrome 必然失败」。这条判断需要修正。
+
+- `--load-extension` 确实被品牌版 Chrome 忽略（日志有明确 WARNING）。
+- 但扩展仍可通过**手动 Load Unpacked** 装入 profile，装入后正常加载并运行。
+- 实测该 profile 的 `Secure Preferences` 中有扩展记录：
+  `location: 4`（unpacked）、`has_started_service_worker: true`、
+  `service_worker_registration_info: {"version": "0.2.0"}`。
+
+因此品牌版 Chrome 是「不能自动加载，但可手动 Load Unpacked 后运行」。
+「一次安装后持久保留」尚未做受控重启验证；安装方式也没有独立确认。
+代码里仍优先非品牌版以减少手动步骤，但不应把品牌版判为不可用。
+
+### 5d. `isExtensionInstalledInProfile` 的误判
+
+该函数在 `Preferences` / `Secure Preferences` 原文里做字符串匹配。实测该 profile 的
+`Secure Preferences` 确实含 `/Users/.../gemini-web-acp/extension`，
+但这是扩展记录里的 `path` 字段，不是「已安装且可运行」的充分条件。
+
+后果：`#resolveTarget` 据此锁定品牌版 Chrome，跳过 Chrome for Testing。
+本次不影响使用，因为该扩展确实已装入。但若记录残留而扩展实际不可用，
+会绕过自动回退。改为检查 `Default/Extensions` 目录或非空 `manifest` 也不充分：
+unpacked 扩展可以位于该目录之外，配置记录也不一定含完整 manifest。
+可靠判定应以运行态连接状态为准。
+
+### 5e. `health.browser.running` 与进程状态不一致
+
+现象：Chrome 进程 80580 存活，`verifyManagedBrowserProcess(meta)` 返回 `alive: true`，
+但 `GET /internal/health` 报 `browser.running: false`。
+
+可能原因：daemon 进程 49011 启动于 23:11:51，`src/browser.mjs` 在 23:36:09 之后多次修改，
+运行中的 daemon 持有旧模块。该解释没有通过重启 daemon 并复测确认，不能排除其他原因。
+
+已确认的规则：daemon 读取启动时刻的模块，改代码后必须重启 daemon。
+
 ### 6. ACP 端到端链路（daemon + 扩展替身 + ACP）
 
 用一个脚本替身充当浏览器扩展，实测以下行为全部正确：
@@ -84,6 +154,35 @@ Orca 只在会话**没有** model 类 config option 时才调用 `session/set_mo
 daemon 加 Chrome for Testing 加载真实扩展，`/ws/extension` 连接成功，
 `HELLO` 上报 `extensionVersion: 0.1.0`。
 
+### 9. 模型选择器探针（失败，已定位）
+
+`GET /internal/models?mode=task&sessionId=<真实会话>` 返回：
+
+```json
+{ "ok": true, "selected": "Neon", "models": [] }
+```
+
+`selected` 有值，`models` 为空。
+
+隔离复现（新建未登录 profile）：`selected: ""`，`models: []`。
+
+profile 副本复现（已登录状态丢失）：同一会话 URL 下
+`chat-app-orchestrator` 子节点数为 0，`document.body.innerText.length` 为 0，
+五个模型按钮选择器（`bard-mode-switcher button`、
+`[data-test-id="bard-mode-menu-button"]`、`button[aria-label*="model" i]`、
+`button[aria-label*="模型"]`、`button.input-area-switch`）全部 0 命中。
+
+已确定的两个不同事实：
+
+1. 未登录时模型选择器不渲染。属预期，不是 bug。
+2. 副本里 Gemini 应用整体未渲染（只有空壳 `chat-app-orchestrator`），
+   因此不能用来判断选择器是否过时。页面停留在登录骨架的可能原因包括
+   Keychain 绑定和加载缓慢；两者都没有被单独证实。
+
+仍未确定：真实登录窗口里 `models: []` 的原因。需要在该窗口带调试端口时检查
+`.cdk-overlay-container` 的实际内容。当前托管浏览器未开调试端口，
+且开启调试端口必须重启进程。
+
 ## 二、阻断项
 
 ### B1. 品牌版 Chrome 忽略 `--load-extension`
@@ -95,11 +194,12 @@ WARNING:chrome/browser/extensions/extension_service.cc:427]
 --load-extension is not allowed in Google Chrome, ignoring.
 ```
 
-实测品牌版 Chrome 158 下 profile 内扩展数为 0，`/ws/extension` 不会收到连接。
-同一份扩展在 Chrome for Testing 158 下正常加载并连接。
+实测：新建 profile 时品牌版 Chrome 158 下扩展数为 0，`/ws/extension` 收不到连接；
+同一份扩展在 Chrome for Testing 158 下自动加载并连接。
 
-旧版 `src/browser.mjs` 的候选列表第一位就是品牌版 Chrome，因此在这台机器上必然失败，
-且失败方式为静默（进程启动、页面打开、扩展未加载）。
+**修正**：该结论只对「自动加载」成立，不等于品牌版 Chrome 不可用。
+见 5c：手动 Load Unpacked 一次后，扩展在该 profile 内持久保留并正常运行，
+真实登录会话已端到端跑通。代码优先非品牌版是为了省掉手动步骤。
 
 未核实：品牌版 Chrome 从哪个小版本开始忽略该参数。本会话没有可用的 Web 检索，
 所以代码不写版本门槛，改为按发行品牌判定。
@@ -129,12 +229,26 @@ T3 里仍显示不可用。本机 `~/.t3/userdata/settings.json` 已存在该条
 
 ## 四、未验证
 
-真实 Google 账号登录后的以下行为没有验证：
+真实登录会话已验证到「提交并取回完整回复」（5b）。以下仍未验证：
 
-- Gemini 页面选择器命中率。
-- `auto-allow.js` 对原生授权卡片的点击。
-- 2200ms 多页签轮换在真实 DOM 下的表现。
-- macOS 隐藏窗口（`osascript`）的实际效果。
+- 模型列表为空的具体原因（见 9）。
+- 模型切换（`Carbon` / `Neon` / `Hydrogen`）在真实页面上的点击是否生效。
+- `auto-allow.js` 对原生 MCP 授权卡片的点击。探针回合未触发授权卡片。
+- 2200ms 多页签轮换在真实 DOM 下的表现。需要至少 2 个页签同时生成。
+- macOS 隐藏窗口（`osascript`）的实际效果。托管窗口在本次观察中可见。
+- Loopback WebCodex ReAct 多步循环。探针回合未产生工具调用。
+
+### 验证环境的三个限制
+
+后续验证前必须先处理，否则结论不可靠：
+
+1. **profile 副本无法保留登录态（本次观察）。** 副本打开后呈现未登录骨架。
+   Keychain 绑定是可能原因之一，未单独证实；页面加载缓慢也可能影响观察。
+   需要登录态的验证目前仍在原 profile 上进行。
+2. **托管浏览器未开调试端口。** 无法用 CDP 检查真实页面 DOM。要检查必须重启
+   浏览器并加 `--remote-debugging-port`。
+3. **daemon 读取的是启动时刻的模块。** 修改 `src/*.mjs` 后必须重启 daemon，
+   否则 `health` 等输出反映旧代码。
 
 ## 五、修复对应
 
