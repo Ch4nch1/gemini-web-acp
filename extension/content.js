@@ -599,7 +599,7 @@
     } catch {}
   }
 
-  function insertText(editor, text) {
+  async function insertText(editor, text) {
     const str = String(text || '');
     if (!str) return;
     editor.focus?.();
@@ -612,26 +612,32 @@
       editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
     } catch {}
 
-    if (readLen() <= before) {
-      try { document.execCommand?.('insertText', false, str); } catch {}
+    // Gemini applies the paste asynchronously. Check for a while before falling back,
+    // otherwise the fallback appends a second copy of the same prompt.
+    const settleDeadline = Date.now() + 350;
+    while (readLen() <= before && Date.now() < settleDeadline) {
+      await sleep(25);
     }
 
     if (readLen() <= before) {
-      editor.innerHTML = '';
-      for (const line of str.split('\n')) {
-        const p = document.createElement('p');
-        if (line) p.textContent = line;
-        else p.innerHTML = '<br>';
-        editor.appendChild(p);
+      try { document.execCommand?.('insertText', false, str); } catch {}
+      if (readLen() <= before) {
+        editor.innerHTML = '';
+        for (const line of str.split('\n')) {
+          const p = document.createElement('p');
+          if (line) p.textContent = line;
+          else p.innerHTML = '<br>';
+          editor.appendChild(p);
+        }
+        try { editor.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
       }
-      try { editor.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
     }
   }
 
   async function injectChipIfRequested(editor, chipAppName) {
     if (!chipAppName) return;
     const shortQuery = chipAppName.split(/\s+/)[0];
-    insertText(editor, `@${shortQuery}`);
+    await insertText(editor, `@${shortQuery}`);
     const deadline = Date.now() + 700;
     while (Date.now() < deadline) {
       const opt = Array.from(document.querySelectorAll(
@@ -640,13 +646,13 @@
       if (opt) {
         dispatchRealClick(opt);
         await sleep(180);
-        insertText(editor, ' ');
+        await insertText(editor, ' ');
         return;
       }
       await sleep(50);
     }
     clearEditor(editor);
-    insertText(editor, `@${chipAppName} `);
+    await insertText(editor, `@${chipAppName} `);
   }
 
   /* -------------------------------------- Full HTML -> Markdown & Citations */
@@ -1066,7 +1072,7 @@
       if (chipAppName) {
         await injectChipIfRequested(editor, chipAppName);
       }
-      insertText(editor, text);
+      await insertText(editor, text);
       if (text && !(editor.innerText ?? editor.textContent ?? '').trim()) {
         emitEvent({
           type: 'TURN_ERROR',

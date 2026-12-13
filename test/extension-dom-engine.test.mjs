@@ -276,6 +276,12 @@ function loadContentEngine() {
     KeyboardEvent: class { constructor(type) { this.type = type; } },
     MouseEvent: class { constructor(type) { this.type = type; } },
     PointerEvent: class { constructor(type) { this.type = type; } },
+    ClipboardEvent: class { constructor(type, init = {}) { this.type = type; this.clipboardData = init.clipboardData || null; } },
+    DataTransfer: class {
+      constructor() { this._data = new Map(); }
+      setData(kind, value) { this._data.set(kind, String(value)); }
+      getData(kind) { return this._data.get(kind) ?? ''; }
+    },
     location: { href: ['https:', '', 'gemini.google.com', 'app'].join('/'), pathname: '/app' },
     document: doc,
     chrome: {
@@ -495,6 +501,54 @@ test('Page error detection, usage quota parser, and fast ERR_SEND_FAILED guard w
   const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_fast_fail');
   assert.ok(errEvt);
   assert.equal(errEvt.code, 'ERR_SEND_FAILED');
+});
+
+test('Composer injection waits for the async paste to land and never writes the prompt twice', async () => {
+  const { dom, doc, body, events } = loadContentEngine();
+
+  // Real Gemini applies a paste asynchronously; a sync length check sees nothing yet.
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  const pendingPastes = [];
+  editor.dispatchEvent = (evt) => {
+    if (evt?.type === 'paste' && evt.clipboardData) {
+      pendingPastes.push(evt.clipboardData.getData?.('text/plain') ?? '');
+    }
+    return true;
+  };
+  body.appendChild(editor);
+
+  const inserted = [];
+  doc.execCommand = (cmd, _ui, text) => {
+    if (cmd === 'insert-text') {
+      inserted.push(text);
+      editor.textContent = (editor.textContent || '') + text;
+    } else if (cmd === 'delete') {
+      editor.textContent = '';
+    }
+    return true;
+  };
+
+  const turn = dom.runTurn({
+    turnId: 't_once',
+    sessionId: 's_once',
+    text: 'PROMPT_ONCE',
+    sendWaitMs: 40,
+    ackTimeoutMs: 60,
+    timeoutMs: 400,
+  });
+
+  // Paste lands only after the composer's first check, and inserts at the caret.
+  await new Promise((r) => setTimeout(r, 40));
+  for (const text of pendingPastes) editor.textContent = (editor.textContent || '') + text;
+  await turn;
+
+  const occurrences = (editor.textContent.match(/PROMPT_ONCE/g) || []).length;
+  assert.equal(
+    occurrences,
+    1,
+    `prompt written ${occurrences} times: paste=${JSON.stringify(pendingPastes)} exec=${JSON.stringify(inserted)}`,
+  );
+  assert.ok(!events.some((e) => e.type === 'TURN_ERROR' && e.code === 'ERR_INPUT_FAILED'));
 });
 
 test('Background worker hot-reinjects content scripts, guards last-tab browser exit, and isolates stale /app SPA tabs', async () => {
