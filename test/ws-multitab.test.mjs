@@ -14,6 +14,7 @@ import {
   LoopbackWebCodexClient,
   buildLoopbackToolSystemHeader,
   discoverGitToplevel,
+  inspectInvalidToolEnvelope,
   parseLoopbackToolCalls,
   resolveWebCodexProjectTarget,
   stripLoopbackToolBlocks,
@@ -56,7 +57,14 @@ function createRpcPeer(acpInput, acpOutput) {
   };
 }
 
-test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery and nested CLI schema header', () => {
+function extractPromptNonce(text) {
+  const m1 = String(text || '').match(/Call nonce for this prompt:\s*([a-zA-Z0-9_-]+)/);
+  if (m1) return m1[1];
+  const m2 = String(text || '').match(/nonce=([a-zA-Z0-9_-]+)/);
+  return m2 ? m2[1] : null;
+}
+
+test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery, strict gwa_mcp_call nonce envelope, and zero-dep schema compatibility', () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'gwa-wc-disc-'));
   const repoDir = join(tempRoot, 'Sample-Repo');
   const stateHome = join(tempRoot, 'xdg-state');
@@ -94,43 +102,114 @@ test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery and nested CLI s
     assert.equal(resolved.authHeader, 'Bearer webcodex_testcredential');
     assert.equal(resolved.projectRef, `agent:local-12345678-abcdef01:${execProjId}`);
 
-    const header = buildLoopbackToolSystemHeader({
-      cwd: gitRoot,
-      sid: 's123456',
-      projectRef: resolved.projectRef,
-      tools: [
-        {
-          name: 'read_files',
-          description: 'Read bounded UTF-8 ranges within the Project.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              project: { type: 'string' },
+    // Real WebCodex v0.5.1 cli-surface schemas (reduced presentation copy + edit_project_files allOf if/then)
+    const sampleTools = [
+      {
+        name: 'read_files',
+        description: 'Read bounded UTF-8 ranges within the Project.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            project: { type: 'string' },
+            items: {
+              type: 'array',
               items: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: { path: { type: 'string' }, start_line: { type: 'integer' }, limit: { type: 'integer' } },
-                },
+                type: 'object',
+                additionalProperties: false,
+                properties: { path: { type: 'string' }, start_line: { type: 'integer' }, limit: { type: 'integer' } },
               },
             },
           },
         },
-      ],
+      },
+      {
+        name: 'edit_project_files',
+        description: 'Apply atomic multi-file mutations.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            operations: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  op: { type: 'string', enum: ['replace', 'create', 'delete', 'move'] },
+                  path: { type: 'string' },
+                  expected_read_revision: { type: 'string' },
+                  to_path: { type: 'string' },
+                },
+                allOf: [
+                  { if: { properties: { op: { enum: ['replace', 'delete', 'move'] } } }, then: { required: ['expected_read_revision'] } },
+                  { if: { properties: { op: { const: 'move' } } }, then: { required: ['to_path'] } },
+                ],
+              },
+            },
+          },
+        },
+      },
+    ];
+
+    const nonce = 'nonce_4f9a1c88b2e0';
+    const header = buildLoopbackToolSystemHeader({
+      cwd: gitRoot,
+      sid: 's123456',
+      projectRef: resolved.projectRef,
+      tools: sampleTools,
+      nonce,
     });
     assert.ok(header.includes('items:[{path, start_line, limit}]'));
     assert.ok(!header.includes('read_files({ project'));
+    assert.ok(header.includes(`Call nonce for this prompt: ${nonce}`));
 
-    const bareDomFence = '正在读取配置：\n```\n[{"tool":"read_files","args":{"items":[{"path":"package.json"}]}}]\n```';
-    const parsedBare = parseLoopbackToolCalls(bareDomFence);
-    assert.equal(parsedBare.length, 1);
-    assert.equal(parsedBare[0].name, 'read_files');
-    assert.deepEqual(parsedBare[0].arguments, { items: [{ path: 'package.json' }] });
-    assert.equal(stripLoopbackToolBlocks(bareDomFence), '正在读取配置：');
+    // Accepts edit_project_files + projected advanced read_files fields (owned by Rust WebCodex ToolCall)
+    const validFence = [
+      '正在执行本地读取与修改：',
+      '```json',
+      JSON.stringify({
+        gwa_mcp_call: {
+          nonce,
+          calls: [
+            { tool: 'read_files', arguments: { items: [{ path: 'package.json', include_line_numbers: true }] } },
+            { tool: 'edit_project_files', arguments: { operations: [{ op: 'replace', path: 'package.json', expected_read_revision: 'sha256:abc' }] } },
+          ],
+        },
+      }),
+      '```',
+    ].join('\n');
+
+    const parsedValid = parseLoopbackToolCalls(validFence, { nonce, tools: sampleTools });
+    assert.equal(parsedValid.length, 2);
+    assert.equal(parsedValid[0].name, 'read_files');
+    assert.equal(parsedValid[1].name, 'edit_project_files');
+    assert.equal(stripLoopbackToolBlocks(validFence, { nonce, tools: sampleTools }), '正在执行本地读取与修改：');
+
+    // Unfenced standalone envelope is stripped cleanly too
+    const unfenced = JSON.stringify({
+      gwa_mcp_call: {
+        nonce,
+        calls: [{ tool: 'read_files', arguments: { items: [{ path: 'README.md' }] } }],
+      },
+    });
+    assert.equal(parseLoopbackToolCalls(unfenced, { nonce, tools: sampleTools }).length, 1);
+    assert.equal(stripLoopbackToolBlocks(unfenced, { nonce, tools: sampleTools }), '');
+
+    // Rejects wrong nonce and unknown tools while leaving normal JSON examples and prose untouched
+    const wrongNonce = `\`\`\`json\n${JSON.stringify({
+      gwa_mcp_call: { nonce: 'stale', calls: [{ tool: 'read_files', arguments: { items: [] } }] },
+    })}\n\`\`\``;
+    assert.equal(parseLoopbackToolCalls(wrongNonce, { nonce, tools: sampleTools }).length, 0);
+    assert.match(inspectInvalidToolEnvelope(wrongNonce, { nonce, tools: sampleTools }) || '', /nonce/);
 
     const normalJsonExample = '示例配置：\n```json\n{"name":"demo","version":"1.0.0"}\n```';
-    assert.equal(parseLoopbackToolCalls(normalJsonExample).length, 0);
-    assert.equal(stripLoopbackToolBlocks(normalJsonExample), normalJsonExample);
+    assert.equal(parseLoopbackToolCalls(normalJsonExample, { nonce, tools: sampleTools }).length, 0);
+    assert.equal(inspectInvalidToolEnvelope(normalJsonExample, { nonce, tools: sampleTools }), null);
+    assert.equal(stripLoopbackToolBlocks(normalJsonExample, { nonce, tools: sampleTools }), normalJsonExample);
+
+    const proseMentioningKey = '在协议中我们使用 `gwa_mcp_call` 作为顶层键名，不会误触发报错。';
+    assert.equal(inspectInvalidToolEnvelope(proseMentioningKey, { nonce, tools: sampleTools }), null);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -271,12 +350,32 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
 
       setTimeout(() => {
         if (text.includes('Inspect demo-repo') && !text.includes('[Local WebCodex Tool Results]')) {
-          const step1Out = 'Let me check `package.json` first.\n```mcp-call\n[{"tool":"read_files","args":{"items":[{"path":"package.json"}]}}]\n```';
+          const promptNonce = extractPromptNonce(text);
+          const step1Out = [
+            'Let me check `package.json` first.',
+            '```json',
+            JSON.stringify({
+              gwa_mcp_call: {
+                nonce: promptNonce,
+                calls: [{ tool: 'read_files', arguments: { items: [{ path: 'package.json' }] } }],
+              },
+            }),
+            '```',
+          ].join('\n');
+          // Stream partial fence first to test streaming holdback & monotonicity
+          const partial = step1Out.slice(0, step1Out.indexOf('"calls"') + 12);
           extWs.send(JSON.stringify({
             type: 'STREAM_DELTA',
             sessionId,
             turnId,
-            delta: step1Out,
+            delta: partial,
+            fullText: partial,
+          }));
+          extWs.send(JSON.stringify({
+            type: 'STREAM_DELTA',
+            sessionId,
+            turnId,
+            delta: step1Out.slice(partial.length),
             fullText: step1Out,
           }));
           extWs.send(JSON.stringify({
@@ -352,7 +451,7 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
       .filter((n) => n.params.update.sessionUpdate === 'agent_message_chunk')
       .map((n) => n.params.update.content.text)
       .join('');
-    assert.ok(!sAText.includes('mcp-call'));
+    assert.ok(!sAText.includes('gwa_mcp_call'));
     assert.ok(sAText.includes('Let me check `package.json` first.'));
     assert.ok(sAText.includes(`Verified reply for ${sA.slice(0, 6)} (step 2).`));
 

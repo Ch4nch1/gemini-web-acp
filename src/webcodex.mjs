@@ -176,120 +176,185 @@ export function neutralizeRuleOutputForWeb(rawText) {
     .replace(/必须遵循/g, '遵循');
 }
 
-const DEFAULT_KNOWN_WEBCODEX_TOOLS = new Set([
-  'read_files',
-  'search_project_texts',
-  'edit_project_files',
-  'run_shell',
-  'observe_jobs',
-  'stop_job',
-  'read_tool_manifest',
-  'call_runtime_tool',
-  'list_projects',
-]);
+export const TOOL_CALL_ENVELOPE_KEY = 'gwa_mcp_call';
+const MAX_TOOL_CALLS_PER_TURN = 8;
+const FENCED_BLOCK_RE = /```[a-zA-Z0-9_+:-]*[ \t]*\r?\n([\s\S]*?)```/g;
 
-function extractToolCandidate(obj, { requireKnownTool = false, allowedToolNames = null } = {}) {
-  if (!isPlainObject(obj)) return null;
-  const hasExplicitArgs = isPlainObject(obj.args) || isPlainObject(obj.arguments);
-  const name = typeof obj.tool === 'string'
-    ? obj.tool.trim()
-    : (typeof obj.name === 'string' && hasExplicitArgs ? obj.name.trim() : '');
-  if (!name) return null;
-  if (requireKnownTool) {
-    const allowed = allowedToolNames instanceof Set && allowedToolNames.size > 0
-      ? allowedToolNames
-      : DEFAULT_KNOWN_WEBCODEX_TOOLS;
-    if (!allowed.has(name)) return null;
-    if (!hasExplicitArgs && typeof obj.tool !== 'string') return null;
+// Strict shape check for the tool-call envelope. Accepts no other keys.
+function readToolCallEnvelope(value) {
+  if (!isPlainObject(value)) return null;
+  const topKeys = Object.keys(value);
+  if (topKeys.length !== 1 || topKeys[0] !== TOOL_CALL_ENVELOPE_KEY) return null;
+  const body = value[TOOL_CALL_ENVELOPE_KEY];
+  if (!isPlainObject(body)) return null;
+  const bodyKeys = Object.keys(body).sort();
+  if (bodyKeys.length !== 2 || bodyKeys[0] !== 'calls' || bodyKeys[1] !== 'nonce') return null;
+  if (typeof body.nonce !== 'string' || !body.nonce.trim()) return null;
+  if (!Array.isArray(body.calls) || body.calls.length === 0 || body.calls.length > MAX_TOOL_CALLS_PER_TURN) {
+    return null;
   }
-  const args = isPlainObject(obj.arguments)
-    ? obj.arguments
-    : (isPlainObject(obj.args) ? obj.args : {});
-  return { name, arguments: args };
+  const calls = [];
+  for (const item of body.calls) {
+    if (!isPlainObject(item)) return null;
+    const itemKeys = Object.keys(item).sort();
+    if (itemKeys.length !== 2 || itemKeys[0] !== 'arguments' || itemKeys[1] !== 'tool') return null;
+    if (typeof item.tool !== 'string' || !item.tool.trim()) return null;
+    if (!isPlainObject(item.arguments)) return null;
+    calls.push({ name: item.tool.trim(), arguments: item.arguments });
+  }
+  return { nonce: body.nonce.trim(), calls };
 }
 
-function parseToolBlockBody(body, { requireKnownTool = false, allowedToolNames = null } = {}) {
-  const trimmed = String(body || '').trim();
-  if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) return [];
-  const parsedCalls = [];
+function parseToolCallEnvelope(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  return readToolCallEnvelope(parsed);
+}
 
+function parseRawJsonObject(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
   try {
     const parsed = JSON.parse(trimmed);
-    const items = Array.isArray(parsed) ? parsed : [parsed];
-    if (items.length === 0) return [];
-    for (const item of items) {
-      const candidate = extractToolCandidate(item, { requireKnownTool, allowedToolNames });
-      if (!candidate) return [];
-      parsedCalls.push(candidate);
-    }
-    return parsedCalls;
-  } catch {}
-
-  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return [];
-  for (const ln of lines) {
-    if (!ln.startsWith('{')) return [];
-    try {
-      const candidate = extractToolCandidate(JSON.parse(ln), { requireKnownTool, allowedToolNames });
-      if (!candidate) return [];
-      parsedCalls.push(candidate);
-    } catch {
-      return [];
-    }
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
-  return parsedCalls;
 }
 
-// Extracts structured tool calls emitted by Gemini Web in Loopback ReAct mode.
-// Supports ```mcp-call ... ```, bare ``` / ```json blocks (Gemini Web DOM strips unknown fence labels!),
-// as well as <mcp_call>{...}</mcp_call>.
-export function parseLoopbackToolCalls(markdownText, { allowedToolNames = null } = {}) {
+function collectCandidateJsonBlocks(markdownText) {
   const text = String(markdownText || '');
+  const blocks = [];
+  FENCED_BLOCK_RE.lastIndex = 0;
+  let match;
+  while ((match = FENCED_BLOCK_RE.exec(text)) !== null) {
+    blocks.push({ body: match[1], fenced: true });
+  }
+  if (blocks.length === 0) {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      blocks.push({ body: trimmed, fenced: false });
+    }
+  }
+  return blocks;
+}
+
+// Extracts tool calls emitted by Gemini Web in Loopback ReAct mode.
+// Accepts only the strict `gwa_mcp_call` envelope with a matching prompt nonce and admitted tool name.
+// Argument field semantics remain owned by WebCodex's canonical Rust ToolCall parser on 127.0.0.1
+// (WebCodex cli.rs tools/list schemas are reduced presentation subsets, not argument validators).
+export function parseLoopbackToolCalls(markdownText, { nonce, tools = [] } = {}) {
+  const allowedNonces = new Set(
+    (Array.isArray(nonce) ? nonce : [nonce])
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim()),
+  );
+  if (allowedNonces.size === 0 || !Array.isArray(tools) || tools.length === 0) return [];
+  const knownTools = new Set(
+    tools
+      .filter((tool) => isPlainObject(tool) && typeof tool.name === 'string' && tool.name.trim())
+      .map((tool) => tool.name.trim()),
+  );
+  if (knownTools.size === 0) return [];
+
+  const blocks = collectCandidateJsonBlocks(markdownText);
+  let rejected = false;
   const calls = [];
 
-  const anyFenceRe = /```([a-zA-Z0-9_:-]*)\s*\n([\s\S]*?)```/g;
-  let match;
-  while ((match = anyFenceRe.exec(text)) !== null) {
-    const lang = (match[1] || '').trim().toLowerCase();
-    const isExplicitTag = lang === 'mcp-call' || lang === 'json:mcp-call' || lang === 'tool-call';
-    const isGenericFence = lang === '' || lang === 'json' || lang === 'jsonl';
-    if (!isExplicitTag && !isGenericFence) continue;
-    const blockCalls = parseToolBlockBody(match[2], {
-      requireKnownTool: !isExplicitTag,
-      allowedToolNames,
-    });
-    calls.push(...blockCalls);
+  for (const { body } of blocks) {
+    const envelope = parseToolCallEnvelope(body);
+    if (!envelope) {
+      const rawObj = parseRawJsonObject(body);
+      if (rawObj && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) {
+        rejected = true;
+      }
+      continue;
+    }
+    if (!allowedNonces.has(envelope.nonce)) {
+      rejected = true;
+      continue;
+    }
+    if (envelope.calls.some((call) => !knownTools.has(call.name))) {
+      rejected = true;
+      continue;
+    }
+    calls.push(...envelope.calls);
   }
 
-  const xmlRe = /<mcp_call>\s*([\s\S]*?)\s*<\/mcp_call>/gi;
-  while ((match = xmlRe.exec(text)) !== null) {
-    calls.push(...parseToolBlockBody(match[1], { requireKnownTool: false, allowedToolNames }));
-  }
-
-  return calls;
+  return rejected ? [] : calls;
 }
 
-// Strips raw ```mcp-call (and bare ``` / ```json tool-call) blocks, including incomplete trailing blocks while streaming,
-// so ACP clients only see clean human prose + native ACP tool_call cards.
-export function stripLoopbackToolBlocks(markdownText, { streaming = false, allowedToolNames = null } = {}) {
-  let out = String(markdownText || '')
-    .replace(/```([a-zA-Z0-9_:-]*)\s*\n([\s\S]*?)```/g, (full, rawLang, body) => {
-      const lang = String(rawLang || '').trim().toLowerCase();
-      const isExplicitTag = lang === 'mcp-call' || lang === 'json:mcp-call' || lang === 'tool-call';
-      if (isExplicitTag) return '';
-      const isGenericFence = lang === '' || lang === 'json' || lang === 'jsonl';
-      if (isGenericFence && parseToolBlockBody(body, { requireKnownTool: true, allowedToolNames }).length > 0) {
-        return '';
-      }
-      return full;
-    })
-    .replace(/<mcp_call>[\s\S]*?<\/mcp_call>/gi, '');
+// Returns a diagnostic reason ONLY when an actual JSON object with top-level key `gwa_mcp_call`
+// was emitted and rejected (never triggers on normal prose mentioning `gwa_mcp_call`).
+export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } = {}) {
+  const allowedNonces = new Set(
+    (Array.isArray(nonce) ? nonce : [nonce])
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim()),
+  );
+  const knownTools = new Set(
+    (Array.isArray(tools) ? tools : [])
+      .filter((tool) => isPlainObject(tool) && typeof tool.name === 'string' && tool.name.trim())
+      .map((tool) => tool.name.trim()),
+  );
+
+  for (const { body } of collectCandidateJsonBlocks(markdownText)) {
+    const rawObj = parseRawJsonObject(body);
+    if (!rawObj || !Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) continue;
+    const envelope = readToolCallEnvelope(rawObj);
+    if (!envelope) {
+      return `Invalid "${TOOL_CALL_ENVELOPE_KEY}" envelope shape: expected {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"...","calls":[{"tool":"<name>","arguments":{...}}]}} with 1..${MAX_TOOL_CALLS_PER_TURN} calls and no extra keys.`;
+    }
+    if (allowedNonces.size > 0 && !allowedNonces.has(envelope.nonce)) {
+      return `Invalid "${TOOL_CALL_ENVELOPE_KEY}" nonce "${envelope.nonce}": must echo the current prompt nonce.`;
+    }
+    const unknown = envelope.calls.find((call) => knownTools.size > 0 && !knownTools.has(call.name));
+    if (unknown) {
+      return `Unknown WebCodex tool "${unknown.name}". Admitted tools: ${[...knownTools].join(', ')}.`;
+    }
+  }
+  return null;
+}
+
+function hasSingleEnvelopeRootKey(text) {
+  const rawObj = parseRawJsonObject(text);
+  return Boolean(rawObj && Object.keys(rawObj).length === 1 && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY));
+}
+
+// Strips tool-call envelopes and holds back unfinished fences while streaming,
+// so ACP clients see clean prose and visible prefixes never shrink.
+export function stripLoopbackToolBlocks(markdownText, { streaming = false, nonce, tools = [] } = {}) {
+  const hasValidationCtx = nonce !== undefined && Array.isArray(tools) && tools.length > 0;
+  const raw = String(markdownText || '');
+  let out = raw.replace(/```[a-zA-Z0-9_+:-]*[ \t]*\r?\n([\s\S]*?)```/g, (full, body) => {
+    const isEnvelope = hasValidationCtx
+      ? parseLoopbackToolCalls(full, { nonce, tools }).length > 0 ||
+        Boolean(parseToolCallEnvelope(body)) ||
+        hasSingleEnvelopeRootKey(body)
+      : Boolean(parseToolCallEnvelope(body)) || hasSingleEnvelopeRootKey(body);
+    return isEnvelope ? '' : full;
+  });
+
+  const trimmedOut = out.trim();
+  if (
+    trimmedOut.startsWith('{') &&
+    trimmedOut.endsWith('}') &&
+    (parseToolCallEnvelope(trimmedOut) || hasSingleEnvelopeRootKey(trimmedOut))
+  ) {
+    out = '';
+  }
 
   if (streaming) {
-    out = out
-      .replace(/```(?:mcp-call|json:mcp-call|tool-call)[\s\S]*$/i, '')
-      .replace(/```(?:json|jsonl)?\s*\n\s*(?:\[\s*)?\{\s*"(?:tool|name)"\s*:[\s\S]*$/i, '')
-      .replace(/<mcp_call[\s\S]*$/i, '');
+    const fenceCount = out.split('```').length - 1;
+    const lastFence = out.lastIndexOf('```');
+    if (fenceCount % 2 === 1 && lastFence !== -1) out = out.slice(0, lastFence);
+    out = out.replace(/`{1,2}$/, '');
   }
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -303,26 +368,42 @@ function summarizeSchemaProp(key, propSchema) {
   return key;
 }
 
-export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '' }) {
+function formatCompactToolSignature(tool, projectRef = '') {
+  const propEntries = isPlainObject(tool.inputSchema?.properties)
+    ? Object.entries(tool.inputSchema.properties)
+        .filter(([p]) => !(projectRef && p === 'project'))
+        .slice(0, 8)
+        .map(([k, v]) => summarizeSchemaProp(k, v))
+        .join(', ')
+    : '';
+  return `${tool.name}({ ${propEntries} })`;
+}
+
+export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '' } = {}) {
+  const sigs = tools.slice(0, 16).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
+  return [
+    `[Local tool protocol | nonce=${nonce || '(missing)'}]`,
+    `To call local tools, emit one fenced \`\`\`json object and stop: {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`,
+    `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Do not use any other format.`,
+    ...(sigs ? [`Tools: ${sigs}`] : []),
+  ].join('\n');
+}
+
+export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '' }) {
   const compactTools = tools.slice(0, 16).map((t) => {
-    const propEntries = isPlainObject(t.inputSchema?.properties)
-      ? Object.entries(t.inputSchema.properties)
-          .filter(([p]) => !(projectRef && p === 'project'))
-          .slice(0, 8)
-          .map(([k, v]) => summarizeSchemaProp(k, v))
-          .join(', ')
-      : '';
+    const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
-    return `- \`${t.name}({ ${propEntries} })\`${desc ? `: ${desc}` : ''}`;
+    return `- \`${sig}\`${desc ? `: ${desc}` : ''}`;
   });
 
   return [
     `[gemini-web-acp workspace: sid=${sid} | cwd=${cwd}${projectRef ? ` | project=${projectRef}` : ''}]`,
     'Local execution tools are connected on 127.0.0.1 via WebCodex MCP (`cli` surface). Default `project` is pre-bound via header and may be omitted.',
-    'To call one or more local tools, emit a single fenced `mcp-call` JSON block and stop so the daemon can execute and return results:',
-    '```mcp-call',
-    '[{"tool":"read_files","args":{"items":[{"path":"package.json"}]}}]',
-    '```',
+    'To call one or more local tools, emit one strict JSON object with this exact shape and stop so the daemon can execute the calls:',
+    `Call nonce for this prompt: ${nonce || '(missing)'}`,
+    `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"read_files","arguments":{"items":[{"path":"package.json"}]}}]}}`,
+    `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Echo the nonce exactly. Do not add keys. Do not use any other tool-call format.`,
+    'Put the object in a fenced ```json block. A fenced JSON example without a valid envelope is ordinary text.',
     'Available tools:',
     ...compactTools,
     'When citing local files in your final answer, write inline backticks like `src/index.ts:42` (never Markdown links).',

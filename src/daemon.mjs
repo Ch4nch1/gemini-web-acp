@@ -30,7 +30,9 @@ import { ManagedBrowserController } from './browser.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
   LoopbackWebCodexClient,
+  buildLoopbackToolReminder,
   buildLoopbackToolSystemHeader,
+  inspectInvalidToolEnvelope,
   parseLoopbackToolCalls,
   stripLoopbackToolBlocks,
 } from './webcodex.mjs';
@@ -330,16 +332,27 @@ export class WebTaskCoordinator {
     model,
     chipAppName = '',
     stripToolBlocks = false,
+    toolNonce = null,
+    loopbackTools = [],
     timeoutMs,
     onCleanDelta,
   }) {
     const turnId = `turn_${taskId}_${randomUUID().slice(0, 8)}`;
     slot.currentTurnId = turnId;
     let emittedCleanPrefix = '';
+    let timer;
+
+    const cleanupWaiter = () => {
+      clearTimeout(timer);
+      this.turnWaiters.delete(turnId);
+      if (slot.currentTurnId === turnId) {
+        slot.currentTurnId = null;
+      }
+    };
 
     const turnDonePromise = new Promise((resolveTurn, rejectTurn) => {
-      const timer = setTimeout(() => {
-        this.turnWaiters.delete(turnId);
+      timer = setTimeout(() => {
+        cleanupWaiter();
         rejectTurn(new WebAcpError('ERR_TASK_TIMEOUT', `Browser step timed out after ${timeoutMs} ms.`, 504));
       }, timeoutMs);
       timer.unref?.();
@@ -350,7 +363,11 @@ export class WebTaskCoordinator {
         onDelta: (evt) => {
           const fullRaw = typeof evt.fullText === 'string' ? evt.fullText : '';
           const visibleText = stripToolBlocks
-            ? stripLoopbackToolBlocks(fullRaw, { streaming: true })
+            ? stripLoopbackToolBlocks(fullRaw, {
+                streaming: true,
+                nonce: toolNonce,
+                tools: loopbackTools,
+              })
             : fullRaw;
           if (visibleText.length > emittedCleanPrefix.length && visibleText.startsWith(emittedCleanPrefix)) {
             const delta = visibleText.slice(emittedCleanPrefix.length);
@@ -364,29 +381,34 @@ export class WebTaskCoordinator {
           }
         },
         resolve: (val) => {
-          clearTimeout(timer);
+          cleanupWaiter();
           resolveTurn({ ...val, emittedCleanPrefix });
         },
         reject: (err) => {
-          clearTimeout(timer);
+          cleanupWaiter();
           rejectTurn(err);
         },
       });
     });
 
-    await this.wsHub.request('SEND_TURN', {
-      turnId,
-      sessionId: sessionId || taskId,
-      conversationUrl,
-      newChat,
-      text,
-      mode,
-      model: model || 'default',
-      chipAppName,
-      timeoutMs,
-    }, { signal: slot.abortController.signal });
+    try {
+      const sendPromise = this.wsHub.request('SEND_TURN', {
+        turnId,
+        sessionId: sessionId || taskId,
+        conversationUrl,
+        newChat,
+        text,
+        mode,
+        model: model || 'default',
+        chipAppName,
+        timeoutMs,
+      }, { signal: slot.abortController.signal });
 
-    return turnDonePromise;
+      const [, done] = await Promise.all([sendPromise, turnDonePromise]);
+      return done;
+    } finally {
+      cleanupWaiter();
+    }
   }
 
   async #executeTask(initialTask, slot) {
@@ -419,6 +441,9 @@ export class WebTaskCoordinator {
 
       let outboundPrompt = promptWithMarker(initialTask.prompt, initialTask.marker);
       let loopbackToolsEnabled = false;
+      let loopbackTools = [];
+      let loopbackProjectRef = '';
+      let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
 
       if (transport === 'loopback' && initialTask.mode === 'task') {
@@ -429,14 +454,25 @@ export class WebTaskCoordinator {
           });
           if (wcCtx.tools.length > 0) {
             loopbackToolsEnabled = true;
+            loopbackTools = wcCtx.tools;
+            loopbackProjectRef = wcCtx.projectRef || '';
+            toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
             if (!isFollowUp) {
               const header = buildLoopbackToolSystemHeader({
                 cwd: taskCwd,
                 sid: shortSid(sessionId || taskId),
-                tools: wcCtx.tools,
-                projectRef: wcCtx.projectRef,
+                tools: loopbackTools,
+                projectRef: loopbackProjectRef,
+                nonce: toolNonce,
               });
               outboundPrompt = `${promptWithMarker(header, initialTask.marker)}\n\n${initialTask.prompt}`;
+            } else {
+              const reminder = buildLoopbackToolReminder({
+                tools: loopbackTools,
+                projectRef: loopbackProjectRef,
+                nonce: toolNonce,
+              });
+              outboundPrompt = `${promptWithMarker(reminder, initialTask.marker)}\n\n${initialTask.prompt}`;
             }
           }
         } catch (err) {
@@ -461,6 +497,7 @@ export class WebTaskCoordinator {
       let stepNewChat = !isFollowUp && !activeConvUrl;
       let accumulatedCleanReply = '';
       let reactStep = 0;
+      let invalidEnvelopeRetries = 0;
 
       for (;;) {
         if (slot.abortController.signal.aborted) {
@@ -479,6 +516,8 @@ export class WebTaskCoordinator {
           model: initialTask.model || session?.model || 'default',
           chipAppName: (!isFollowUp && reactStep === 0 && transport === 'native') ? this.nativeChipAppName : '',
           stripToolBlocks: loopbackToolsEnabled,
+          toolNonce,
+          loopbackTools,
           timeoutMs: taskBudgetMs,
           onCleanDelta: (delta) => {
             const prefix = !stepEmittedAnyDelta && reactStep > 0 && accumulatedCleanReply && !accumulatedCleanReply.endsWith('\n\n')
@@ -506,7 +545,11 @@ export class WebTaskCoordinator {
 
         const rawFinal = String(stepResult.finalText || '');
         const cleanStepText = loopbackToolsEnabled
-          ? stripLoopbackToolBlocks(rawFinal, { streaming: false })
+          ? stripLoopbackToolBlocks(rawFinal, {
+              streaming: false,
+              nonce: toolNonce,
+              tools: loopbackTools,
+            })
           : rawFinal;
 
         if (cleanStepText.length > stepResult.emittedCleanPrefix.length && cleanStepText.startsWith(stepResult.emittedCleanPrefix)) {
@@ -519,7 +562,36 @@ export class WebTaskCoordinator {
           this.emitTaskEvent(taskId, { type: 'reply_delta', delta: `${sep}${cleanStepText}`, totalChars: accumulatedCleanReply.length });
         }
 
-        const toolCalls = loopbackToolsEnabled ? parseLoopbackToolCalls(rawFinal) : [];
+        const toolCalls = loopbackToolsEnabled
+          ? parseLoopbackToolCalls(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+          : [];
+
+        if (toolCalls.length === 0) {
+          const invalidEnvelopeReason = loopbackToolsEnabled
+            ? inspectInvalidToolEnvelope(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+            : null;
+          if (invalidEnvelopeReason) {
+            if (invalidEnvelopeRetries < 1 && reactStep < this.maxReactSteps) {
+              invalidEnvelopeRetries += 1;
+              reactStep += 1;
+              this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
+              toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+              stepNewChat = false;
+              stepPrompt = [
+                `[Local Tool Protocol Error] ${invalidEnvelopeReason}`,
+                buildLoopbackToolReminder({
+                  tools: loopbackTools,
+                  projectRef: loopbackProjectRef,
+                  nonce: toolNonce,
+                }),
+                'Re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.',
+              ].join('\n\n');
+              continue;
+            }
+            throw new WebAcpError('ERR_INVALID_TOOL_CALL', invalidEnvelopeReason, 502);
+          }
+        }
+
         if (toolCalls.length === 0 || reactStep >= this.maxReactSteps) {
           const finalReply = accumulatedCleanReply.trim() || cleanStepText.trim();
           const completed = this.store.transition(taskId, 'completed', {
@@ -571,11 +643,17 @@ export class WebTaskCoordinator {
           resultBlocks.push(`[Tool: ${call.name} | status=${isError ? 'error' : 'ok'}]\n${output}`);
         }
 
+        toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
         stepNewChat = false;
         stepPrompt = [
           '[Local WebCodex Tool Results]',
           resultBlocks.join('\n\n'),
-          'Continue based on the tool outputs above. Emit another `mcp-call` block if further local inspection/edits are required, or provide your final answer directly.',
+          buildLoopbackToolReminder({
+            tools: loopbackTools,
+            projectRef: loopbackProjectRef,
+            nonce: toolNonce,
+          }),
+          'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
         ].join('\n\n');
       }
     } catch (error) {
@@ -596,14 +674,17 @@ export class WebTaskCoordinator {
     const cancelled = this.store.cancel(taskId);
     const slot = this.inFlightTasks.get(taskId);
     if (slot) {
+      const cancelledTurnId = slot.currentTurnId;
       slot.abortController.abort();
-      if (slot.currentTurnId) {
-        this.turnWaiters.delete(slot.currentTurnId);
+      if (cancelledTurnId) {
+        const waiter = this.turnWaiters.get(cancelledTurnId);
+        this.turnWaiters.delete(cancelledTurnId);
+        waiter?.reject(new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499));
       }
       if (this.wsHub.isOnline()) {
         await this.wsHub.request('CANCEL_TURN', {
           sessionId: slot.sessionId || taskId,
-          turnId: slot.currentTurnId,
+          turnId: cancelledTurnId,
         }, { timeoutMs: 4_000 }).catch(() => {});
       }
     }
@@ -1110,6 +1191,7 @@ export async function startDaemon(env = process.env) {
   };
 
   syncExtensionBootstrapFile({
+    env,
     wsUrl: `ws://127.0.0.1:${listenPort}/ws/extension`,
     token,
   });
@@ -1117,7 +1199,7 @@ export async function startDaemon(env = process.env) {
   const store = new TaskStore({ dbPath: dbPath(env) });
   const recovered = store.interruptRecovered();
   const wsHub = new ExtensionWsHub({ token, log });
-  const webcodex = new LoopbackWebCodexClient();
+  const webcodex = new LoopbackWebCodexClient({ env });
   const browser = new ManagedBrowserController({ env });
   const coordinator = new WebTaskCoordinator({
     store,

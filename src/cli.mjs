@@ -12,6 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import net from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -202,6 +203,44 @@ export function configureT3Settings({
   };
 }
 
+function sleep(ms) {
+  return new Promise((resolveSleep) => { setTimeout(resolveSleep, ms); });
+}
+
+function probeTcp(portNumber, timeoutMs = 400) {
+  return new Promise((resolveProbe) => {
+    const socket = net.connect({ host: '127.0.0.1', port: portNumber });
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolveProbe(value);
+    };
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function readOwnedDaemonHealth() {
+  try {
+    const payload = await queryDaemonEndpoint('/internal/health');
+    return payload?.service === PACKAGE_NAME ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitFor(check, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return true;
+    await sleep(150);
+  }
+  return Boolean(await check());
+}
+
 async function queryDaemonEndpoint(pathname, { method = 'GET', body } = {}) {
   const tok = readFileSync(tokenPath(), 'utf8').trim();
   const response = await fetch(`${baseUrl()}${pathname}`, {
@@ -211,6 +250,7 @@ async function queryDaemonEndpoint(pathname, { method = 'GET', body } = {}) {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(2000),
   });
   const payload = await response.json();
   if (!response.ok) {
@@ -264,29 +304,47 @@ if (isCliEntryPoint(process.argv[1])) {
     await startDaemon();
   } else if (parsed.mode === 'stop-daemon' || parsed.mode === 'restart-daemon') {
     const dir = ensureStateDir();
-    try { await queryDaemonEndpoint('/internal/shutdown', { method: 'POST' }); } catch {}
-    const lsof = spawnSync('/usr/sbin/lsof', [`-tiTCP:${port()}`, '-sTCP:LISTEN'], { encoding: 'utf8' });
-    for (const rawPid of (lsof.stdout || '').trim().split(/\r?\n/)) {
-      const pid = Number(rawPid.trim());
-      if (Number.isInteger(pid) && pid > 1) {
-        try { process.kill(pid, 'SIGKILL'); } catch {}
-      }
-    }
-    spawnSync('sleep', ['0.4']);
-    if (parsed.mode === 'stop-daemon') {
-      console.log(JSON.stringify({ ok: true, stoppedPort: port() }, null, 2));
+    const portNumber = port();
+    const current = await readOwnedDaemonHealth();
+    const listening = await probeTcp(portNumber);
+    if (!current && listening) {
+      console.error(`Port ${portNumber} is in use by a process that is not a ${PACKAGE_NAME} daemon. This command did not stop it.`);
+      process.exitCode = 1;
     } else {
-      const token = ensureToken();
-      syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${port()}/ws/extension`, token });
-      const logFd = openSync(join(dir, 'daemon.log'), 'a');
-      const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'daemon'], {
-        detached: true,
-        stdio: ['ignore', logFd, logFd],
-      });
-      child.unref();
-      spawnSync('sleep', ['0.8']);
-      const status = await queryDaemonEndpoint('/internal/health');
-      console.log(JSON.stringify({ ok: true, restartedPid: child.pid, status }, null, 2));
+      if (current) {
+        try {
+          await queryDaemonEndpoint('/internal/shutdown', { method: 'POST' });
+        } catch (error) {
+          console.error(`Shutdown request failed: ${String(error?.message || error)}`);
+        }
+        const closed = await waitFor(async () => !(await probeTcp(portNumber)), 6000);
+        if (!closed) {
+          console.error(`Port ${portNumber} is still in use. This command did not kill the process.`);
+          process.exitCode = 1;
+        }
+      }
+      if (process.exitCode !== 1) {
+        if (parsed.mode === 'stop-daemon') {
+          console.log(JSON.stringify({ ok: true, wasRunning: Boolean(current), stoppedPort: portNumber }, null, 2));
+        } else {
+          const token = ensureToken();
+          syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${portNumber}/ws/extension`, token });
+          const logFd = openSync(join(dir, 'daemon.log'), 'a');
+          const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'daemon'], {
+            detached: true,
+            stdio: ['ignore', logFd, logFd],
+          });
+          child.unref();
+          const up = await waitFor(async () => Boolean(await readOwnedDaemonHealth()), 10_000);
+          if (!up) {
+            console.error(`The daemon did not answer on port ${portNumber}. Read ${join(dir, 'daemon.log')} for details.`);
+            process.exitCode = 1;
+          } else {
+            const status = await readOwnedDaemonHealth();
+            console.log(JSON.stringify({ ok: true, restartedPid: child.pid, status }, null, 2));
+          }
+        }
+      }
     }
   } else if (parsed.mode === 'launch-browser') {
     const dir = ensureStateDir();

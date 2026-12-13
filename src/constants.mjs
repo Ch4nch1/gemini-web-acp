@@ -226,10 +226,21 @@ export function ensureToken(file = tokenPath()) {
   return nonce;
 }
 
+export function defaultBridgeConfigPath(env = process.env) {
+  if (env.GEMINI_WEB_ACP_BRIDGE_CONFIG && env.GEMINI_WEB_ACP_BRIDGE_CONFIG.trim()) {
+    return resolve(env.GEMINI_WEB_ACP_BRIDGE_CONFIG.trim());
+  }
+  if (env.GEMINI_WEB_ACP_DIR && resolve(env.GEMINI_WEB_ACP_DIR) !== join(REPO_ROOT, 'runtime-data')) {
+    return join(resolve(env.GEMINI_WEB_ACP_DIR), 'bridge-config.json');
+  }
+  return join(extensionDir(), 'bridge-config.json');
+}
+
 export function syncExtensionBootstrapFile({
-  wsUrl = wsExtensionUrl(),
-  token = ensureToken(),
-  file = join(extensionDir(), 'bridge-config.json'),
+  env = process.env,
+  wsUrl = wsExtensionUrl(env),
+  token = ensureToken(tokenPath(env)),
+  file = defaultBridgeConfigPath(env),
 } = {}) {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify({ wsUrl, token, updatedAt: new Date().toISOString() }, null, 2)}\n`);

@@ -31,12 +31,24 @@ async function waitFor(predicate, timeoutMs = 2000) {
   assert.fail(`condition not met within ${timeoutMs} ms`);
 }
 
-async function withHub(fn) {
+async function withHub(t, fn) {
   const logs = [];
   const hub = new ExtensionWsHub({ token: 't0ken', heartbeatIntervalMs: 0, log: (e) => logs.push(e) });
   const server = createServer();
   hub.attach(server);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    await new Promise((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(0, '127.0.0.1', resolveListen);
+    });
+  } catch (err) {
+    hub.close();
+    if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+      t.skip('TCP loopback listen blocked by sandbox');
+      return;
+    }
+    throw err;
+  }
   const { port } = server.address();
   try {
     await fn({ hub, logs, port });
@@ -47,8 +59,8 @@ async function withHub(fn) {
   }
 }
 
-test('extension socket reset logs the error and disconnects instead of crashing', async () => {
-  await withHub(async ({ hub, logs, port }) => {
+test('extension socket reset logs the error and disconnects instead of crashing', async (t) => {
+  await withHub(t, async ({ hub, logs, port }) => {
     const client = wsUpgrade(port);
     await once(client, 'connect');
     await waitFor(() => hub.isOnline());
@@ -65,8 +77,8 @@ test('extension socket reset logs the error and disconnects instead of crashing'
   });
 });
 
-test('hub accepts a new extension connection after the previous one was reset', async () => {
-  await withHub(async ({ hub, port }) => {
+test('hub accepts a new extension connection after the previous one was reset', async (t) => {
+  await withHub(t, async ({ hub, port }) => {
     const first = wsUpgrade(port);
     await once(first, 'connect');
     await waitFor(() => hub.isOnline());

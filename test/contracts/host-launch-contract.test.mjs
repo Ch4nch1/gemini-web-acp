@@ -1,10 +1,24 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { ensureCliExecutable, isCliEntryPoint } from '../../src/cli.mjs';
+import { classifyCliInvocation, ensureCliExecutable, isCliEntryPoint } from '../../src/cli.mjs';
+import { defaultBridgeConfigPath, extensionDir, syncExtensionBootstrapFile } from '../../src/constants.mjs';
 import {
   ManagedBrowserController,
   detectChromiumTarget,
@@ -26,6 +40,77 @@ test('symlinked launch resolves to the CLI entry point', () => {
     assert.equal(isCliEntryPoint(undefined), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('classifyCliInvocation recognizes stop-daemon and restart-daemon', () => {
+  assert.equal(classifyCliInvocation(['stop-daemon']).mode, 'stop-daemon');
+  assert.equal(classifyCliInvocation(['restart-daemon']).mode, 'restart-daemon');
+});
+
+test('syncExtensionBootstrapFile isolates bridge-config.json inside custom GEMINI_WEB_ACP_DIR', () => {
+  const state = mkdtempSync(join(tmpdir(), 'gwa-bcfg-'));
+  const repoBridgePath = join(extensionDir(), 'bridge-config.json');
+  const beforeRepoBridge = existsSync(repoBridgePath) ? readFileSync(repoBridgePath, 'utf8') : null;
+  try {
+    const env = { GEMINI_WEB_ACP_DIR: state, GEMINI_WEB_ACP_PORT: '19991' };
+    assert.equal(defaultBridgeConfigPath(env), join(state, 'bridge-config.json'));
+    const written = syncExtensionBootstrapFile({ env, token: 't'.repeat(64) });
+    assert.equal(written, join(state, 'bridge-config.json'));
+    const parsed = JSON.parse(readFileSync(written, 'utf8'));
+    assert.equal(parsed.wsUrl, 'ws://127.0.0.1:19991/ws/extension');
+
+    const afterRepoBridge = existsSync(repoBridgePath) ? readFileSync(repoBridgePath, 'utf8') : null;
+    assert.equal(afterRepoBridge, beforeRepoBridge);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('stop-daemon refuses to touch a port owned by a non-gemini-web-acp process', async (t) => {
+  const state = mkdtempSync(join(tmpdir(), 'gwa-stop-guard-'));
+  const foreignServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'unrelated-local-service' }));
+  });
+  try {
+    try {
+      await new Promise((resolveListen, rejectListen) => {
+        foreignServer.once('error', rejectListen);
+        foreignServer.listen(0, '127.0.0.1', resolveListen);
+      });
+    } catch (err) {
+      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+        t.skip('TCP loopback listen blocked by sandbox');
+        return;
+      }
+      throw err;
+    }
+
+    const { port } = foreignServer.address();
+    writeFileSync(join(state, 'loopback-id.txt'), `${'a'.repeat(64)}\n`);
+
+    const child = spawn(process.execPath, ['--no-warnings', CLI_SOURCE, 'stop-daemon'], {
+      env: {
+        ...process.env,
+        GEMINI_WEB_ACP_DIR: state,
+        GEMINI_WEB_ACP_PORT: String(port),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += String(c); });
+    const exitCode = await new Promise((resolveExit) => child.on('close', resolveExit));
+
+    assert.equal(exitCode, 1);
+    assert.match(stderr, /not a gemini-web-acp daemon/);
+    assert.equal(foreignServer.listening, true);
+  } finally {
+    if (foreignServer.listening) {
+      await new Promise((r) => foreignServer.close(r));
+    }
+    rmSync(state, { recursive: true, force: true });
   }
 });
 
