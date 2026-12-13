@@ -1020,7 +1020,7 @@
     if (!container) return '';
     const parts = [];
     const seen = new Set();
-    const ignoreLabelRe = /^(show\s*thinking|hide\s*thinking|thinking|thinking\s*it\s*through\.{0,3}|thought\s*for\s*\d+.*|显示思考过程|隐藏思考过程|思考过程|已思考.*|gemini\s*said)$/i;
+    const ignoreLabelRe = /^(show\s*thinking|hide\s*thinking|thinking|thinking\s*it\s*through\.{0,3}|thought\s*for\s*\d+.*|显示思考过程|隐藏思考过程|思考过程|已思考.*|gemini\s*(?:said|说)\s*[:：]?)$/i;
 
     const pushLine = (raw) => {
       const txt = normText(raw);
@@ -1035,6 +1035,7 @@
     );
     for (const el of bodyNodes) {
       if (el.closest?.('button') || el.closest?.('message-content')) continue;
+      if (el.querySelector?.('p')) continue;
       pushLine(el.textContent);
     }
 

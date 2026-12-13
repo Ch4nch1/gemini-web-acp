@@ -334,6 +334,7 @@ test('DOM engine extracts tables, blockquotes, language-* code fences, and dedup
       h('button', { 'aria-expanded': 'false' }, ['Show thinking']),
       h('div', { class: 'thoughts-content' }, [
         h('p', {}, ['Inspecting project layout and verifying table schema first.']),
+        h('p', {}, ['Gemini 说']),
       ]),
     ]),
     h('message-content', {}, [
