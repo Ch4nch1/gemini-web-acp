@@ -31,15 +31,20 @@ import {
 } from './constants.mjs';
 import { ManagedBrowserController } from './browser.mjs';
 import {
+  DEFAULT_MAX_CONTEXT_ROLLOVERS,
+  DEFAULT_PROACTIVE_ROLLOVER_CHARS,
+  DEFAULT_PROACTIVE_ROLLOVER_STEPS,
   VALID_MODES,
   buildContextRolloverPrompt,
   createLoopGuardState,
   evaluateLoopGuard,
   executeLoopbackToolBatch,
+  extractTouchedFilesFromBatch,
   isAgenticMode,
   isCannedRefusalReply,
   isCompleteLongAnswerForRescue,
   isTransientErrorReply,
+  shouldProactiveRollover,
 } from './harness.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
@@ -75,6 +80,9 @@ export class WebTaskCoordinator {
     mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
     reconnectGraceMs = DEFAULT_WS_RECONNECT_GRACE_MS,
     maxReactSteps = DEFAULT_MAX_REACT_STEPS,
+    proactiveRolloverSteps = DEFAULT_PROACTIVE_ROLLOVER_STEPS,
+    proactiveRolloverChars = DEFAULT_PROACTIVE_ROLLOVER_CHARS,
+    maxRollovers = DEFAULT_MAX_CONTEXT_ROLLOVERS,
     retryDelayMs = 250,
     toolBatchConcurrency = 4,
     toolBatchBudgetChars = 24_000,
@@ -91,6 +99,9 @@ export class WebTaskCoordinator {
     this.mcpSettleGraceMs = mcpSettleGraceMs;
     this.reconnectGraceMs = Math.max(0, Number(reconnectGraceMs ?? DEFAULT_WS_RECONNECT_GRACE_MS));
     this.maxReactSteps = maxReactSteps;
+    this.proactiveRolloverSteps = proactiveRolloverSteps;
+    this.proactiveRolloverChars = proactiveRolloverChars;
+    this.maxRollovers = maxRollovers;
     this.retryDelayMs = retryDelayMs;
     this.toolBatchConcurrency = toolBatchConcurrency;
     this.toolBatchBudgetChars = toolBatchBudgetChars;
@@ -617,8 +628,11 @@ export class WebTaskCoordinator {
       let invalidEnvelopeRetries = 0;
       let transientRetries = 0;
       let rolloverCount = 0;
+      let tabSteps = 0;
+      let tabApproxChars = 0;
       const loopGuard = createLoopGuardState();
       const executedToolsHistory = [];
+      const touchedFiles = [];
 
       for (;;) {
         if (slot.abortController.signal.aborted) {
@@ -676,8 +690,10 @@ export class WebTaskCoordinator {
             } else {
               throw stepErr;
             }
-          } else if (stepErr?.code === 'ERR_CONTEXT_LIMIT' && rolloverCount < 1) {
+          } else if (stepErr?.code === 'ERR_CONTEXT_LIMIT' && rolloverCount < this.maxRollovers) {
             rolloverCount += 1;
+            tabSteps = 0;
+            tabApproxChars = 0;
             accumulatedCleanReply = replySnapshotBeforeStep;
             this.emitTaskEvent(taskId, {
               type: 'thought_delta',
@@ -699,7 +715,9 @@ export class WebTaskCoordinator {
             stepPrompt = promptWithMarker(
               buildContextRolloverPrompt({
                 systemHeader: rolloverHeader,
+                reason: 'ERR_CONTEXT_LIMIT',
                 originalPrompt: initialTask.prompt,
+                touchedFiles,
                 executedTools: executedToolsHistory,
                 accumulatedReply: accumulatedCleanReply,
               }),
@@ -724,6 +742,8 @@ export class WebTaskCoordinator {
         }
 
         const rawFinal = String(stepResult.finalText || '');
+        tabSteps += 1;
+        tabApproxChars += stepPrompt.length + rawFinal.length;
         const toolCalls = loopbackToolsEnabled
           ? parseLoopbackToolCalls(rawFinal, { nonce: toolNonce, tools: loopbackTools })
           : [];
@@ -854,6 +874,13 @@ export class WebTaskCoordinator {
             this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal }),
         });
 
+        for (const fp of extractTouchedFilesFromBatch(batchRes.entries)) {
+          if (!touchedFiles.includes(fp) && touchedFiles.length < 40) {
+            touchedFiles.push(fp);
+          }
+        }
+        tabApproxChars += batchRes.formattedBatch.length;
+
         const guard = evaluateLoopGuard(loopGuard, batchRes.entries);
         if (guard.triggered) {
           this.emitTaskEvent(taskId, {
@@ -864,19 +891,66 @@ export class WebTaskCoordinator {
         }
 
         toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
-        stepNewChat = false;
-        stepPrompt = [
-          '[Local WebCodex Tool Results]',
-          batchRes.formattedBatch,
-          ...(guard.triggered ? [guard.directive] : []),
-          buildLoopbackToolReminder({
+        const proactive = (rolloverCount < this.maxRollovers && reactStep < this.maxReactSteps)
+          ? shouldProactiveRollover({
+              tabSteps,
+              tabApproxChars,
+              stepThreshold: this.proactiveRolloverSteps,
+              charThreshold: this.proactiveRolloverChars,
+            })
+          : { needed: false, reason: '' };
+
+        if (proactive.needed) {
+          rolloverCount += 1;
+          tabSteps = 0;
+          tabApproxChars = 0;
+          this.emitTaskEvent(taskId, {
+            type: 'proactive_rollover',
+            reason: proactive.reason,
+            rolloverCount,
+          });
+          this.emitTaskEvent(taskId, {
+            type: 'thought_delta',
+            delta: `\n[Proactive context rollover (${proactive.reason}); opening clean tab with state handoff...]\n`,
+          });
+          const rolloverHeader = buildLoopbackToolSystemHeader({
+            cwd: taskCwd,
+            sid: shortSid(sessionId || taskId),
             tools: loopbackTools,
             projectRef: loopbackProjectRef,
             nonce: toolNonce,
             mode: initialTask.mode,
-          }),
-          'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
-        ].join('\n\n');
+          });
+          stepPrompt = promptWithMarker(
+            buildContextRolloverPrompt({
+              systemHeader: rolloverHeader,
+              reason: proactive.reason,
+              originalPrompt: initialTask.prompt,
+              touchedFiles,
+              executedTools: executedToolsHistory,
+              accumulatedReply: accumulatedCleanReply,
+              pendingToolBatch: batchRes.formattedBatch,
+              loopDirective: guard.triggered ? guard.directive : '',
+            }),
+            initialTask.marker,
+          );
+          activeConvUrl = null;
+          stepNewChat = true;
+        } else {
+          stepNewChat = false;
+          stepPrompt = [
+            '[Local WebCodex Tool Results]',
+            batchRes.formattedBatch,
+            ...(guard.triggered ? [guard.directive] : []),
+            buildLoopbackToolReminder({
+              tools: loopbackTools,
+              projectRef: loopbackProjectRef,
+              nonce: toolNonce,
+              mode: initialTask.mode,
+            }),
+            'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
+          ].join('\n\n');
+        }
       }
     } catch (error) {
       const current = this.store.get(taskId);

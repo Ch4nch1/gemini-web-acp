@@ -37,11 +37,48 @@ export function canonicalToolSignature(toolName, args) {
   return `${String(toolName || '').trim()}:${stableStringify(isPlainObject(args) ? args : {})}`;
 }
 
+export const DEFAULT_PROACTIVE_ROLLOVER_STEPS = 8;
+export const DEFAULT_PROACTIVE_ROLLOVER_CHARS = 60_000;
+export const DEFAULT_MAX_CONTEXT_ROLLOVERS = 3;
+
+function extractReadTargetKeys(toolName, args) {
+  const t = String(toolName || '').trim();
+  if (t === 'read_files' && Array.isArray(args?.items) && args.items.length > 0) {
+    return args.items.map((item) => {
+      if (isPlainObject(item)) {
+        const p = String(item.path ?? item.file_path ?? '').replace(/\\/g, '/').trim().toLowerCase();
+        const s = item.start_line ?? item.startLine ?? '';
+        const e = item.end_line ?? item.endLine ?? '';
+        return `read_files:${p}:${s}-${e}`;
+      }
+      return `read_files:${String(item).replace(/\\/g, '/').trim().toLowerCase()}:-`;
+    });
+  }
+  if (t === 'search_project_texts' && isPlainObject(args)) {
+    const q = String(args.query ?? args.pattern ?? '').trim().toLowerCase();
+    const scope = String(args.path ?? args.glob ?? args.include ?? '').replace(/\\/g, '/').trim().toLowerCase();
+    return [`search_project_texts:${q}:${scope}`];
+  }
+  return [canonicalToolSignature(t, args)];
+}
+
+function isNoMatchReadOutput(rawOutput) {
+  if (typeof rawOutput !== 'string') return false;
+  const trimmed = rawOutput.trim();
+  if (!trimmed || trimmed === '(empty tool output)' || trimmed === '[]' || trimmed === '{}') return true;
+  if (trimmed.length < 240 && /(?:^|\b)(?:no\s+matches?\s+found|0\s+matches\b|matched\s+0\s+files|未找到匹配|无匹配文件)(?:\b|$)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 export function createLoopGuardState() {
   return {
     lastFailedSig: '',
     consecutiveFailureCount: 0,
     callCounts: new Map(),
+    seenReadTargets: new Set(),
+    stalledReadBatches: 0,
   };
 }
 
@@ -49,6 +86,9 @@ export function evaluateLoopGuard(state, outcomes) {
   if (!state || !Array.isArray(outcomes) || outcomes.length === 0) {
     return { triggered: false, code: null, directive: '' };
   }
+
+  if (!(state.seenReadTargets instanceof Set)) state.seenReadTargets = new Set();
+  if (typeof state.stalledReadBatches !== 'number') state.stalledReadBatches = 0;
 
   let triggeredCode = null;
   let triggeredTool = '';
@@ -83,13 +123,44 @@ export function evaluateLoopGuard(state, outcomes) {
     }
   }
 
+  const isPureReadBatch = outcomes.every((item) => isReadOnlyWebCodexTool(item?.name));
+  if (isPureReadBatch) {
+    let yieldedNewClue = false;
+    for (const item of outcomes) {
+      if (!item || item.isError || isNoMatchReadOutput(item.output)) continue;
+      for (const key of extractReadTargetKeys(item.name, item.arguments)) {
+        if (!state.seenReadTargets.has(key)) {
+          state.seenReadTargets.add(key);
+          yieldedNewClue = true;
+        }
+      }
+    }
+    if (yieldedNewClue) {
+      state.stalledReadBatches = 0;
+    } else {
+      state.stalledReadBatches += 1;
+    }
+  } else {
+    state.stalledReadBatches = 0;
+  }
+
+  if (!triggeredCode && state.stalledReadBatches >= 3) {
+    triggeredCode = 'STALLED_READ_LOOP';
+    state.stalledReadBatches = 0;
+  }
+
   if (!triggeredCode) {
     return { triggered: false, code: null, directive: '' };
   }
 
-  const directive = triggeredCode === 'CONSECUTIVE_IDENTICAL_FAILURE'
-    ? `[Harness Loop Guard: ${triggeredCode}] Tool "${triggeredTool}" failed ${triggeredCount} times in a row with identical arguments. Do NOT retry the exact same failing call; inspect the error, adjust arguments/paths, or explain the blocker to the user.`
-    : `[Harness Loop Guard: ${triggeredCode}] Tool "${triggeredTool}" was called ${triggeredCount} times with identical arguments in this turn. Reuse the output already above instead of repeating the same call, and proceed to the next step or final answer.`;
+  let directive;
+  if (triggeredCode === 'CONSECUTIVE_IDENTICAL_FAILURE') {
+    directive = `[Harness Loop Guard: ${triggeredCode}] Tool "${triggeredTool}" failed ${triggeredCount} times in a row with identical arguments. Do NOT retry the exact same failing call; inspect the error, adjust arguments/paths, or explain the blocker to the user.`;
+  } else if (triggeredCode === 'REPEATED_IDENTICAL_CALL') {
+    directive = `[Harness Loop Guard: ${triggeredCode}] Tool "${triggeredTool}" was called ${triggeredCount} times with identical arguments in this turn. Reuse the output already above instead of repeating the same call, and proceed to the next step or final answer.`;
+  } else {
+    directive = `[Harness Loop Guard: ${triggeredCode}] 3 consecutive read-only tool batches yielded no new files or search matches. Stop repeating narrow queries; broaden your search scope or synthesize an answer directly from the evidence already gathered.`;
+  }
 
   return {
     triggered: true,
@@ -289,20 +360,67 @@ export function isCompleteLongAnswerForRescue(text) {
   return fenceCount % 2 === 0;
 }
 
+export function extractTouchedFilesFromBatch(entries) {
+  const paths = [];
+  const seen = new Set();
+  const addPath = (raw) => {
+    const norm = String(raw || '').replace(/\\/g, '/').trim();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    paths.push(norm);
+  };
+  for (const item of Array.isArray(entries) ? entries : []) {
+    if (!item || item.isError || item.blockedByPlanMode) continue;
+    if (item.name === 'edit_project_files' && isPlainObject(item.arguments)) {
+      const args = item.arguments;
+      addPath(args.path ?? args.file_path ?? args.target_path);
+      for (const list of [args.operations, args.files, args.edits, args.changes]) {
+        if (!Array.isArray(list)) continue;
+        for (const op of list) {
+          if (isPlainObject(op)) addPath(op.path ?? op.file_path ?? op.target_path);
+        }
+      }
+    }
+  }
+  return paths;
+}
+
+export function shouldProactiveRollover({
+  tabSteps = 0,
+  tabApproxChars = 0,
+  stepThreshold = DEFAULT_PROACTIVE_ROLLOVER_STEPS,
+  charThreshold = DEFAULT_PROACTIVE_ROLLOVER_CHARS,
+} = {}) {
+  if (Number.isFinite(stepThreshold) && stepThreshold > 0 && tabSteps >= stepThreshold) {
+    return { needed: true, reason: `tabSteps=${tabSteps} >= ${stepThreshold}` };
+  }
+  if (Number.isFinite(charThreshold) && charThreshold > 0 && tabApproxChars >= charThreshold) {
+    return { needed: true, reason: `tabApproxChars=${tabApproxChars} >= ${charThreshold}` };
+  }
+  return { needed: false, reason: '' };
+}
+
 export function buildContextRolloverPrompt({
   systemHeader = '',
+  reason = 'ERR_CONTEXT_LIMIT',
   originalPrompt = '',
+  touchedFiles = [],
   executedTools = [],
   accumulatedReply = '',
+  pendingToolBatch = '',
+  loopDirective = '',
 }) {
   const parts = [];
   if (systemHeader) parts.push(systemHeader);
   parts.push(
     '[Context Window Rollover Handoff]',
-    'The previous Gemini Web conversation tab reached its context length limit, so this session automatically rolled over into a clean tab. Continue seamlessly from the state below without repeating completed work:',
+    `The previous Gemini Web conversation tab rotated cleanly (${reason}) to prevent context window overflow or attention degradation. Continue seamlessly from the state below without repeating completed work:`,
   );
   if (originalPrompt) {
     parts.push(`Original user request:\n${String(originalPrompt).trim().slice(0, 1_800)}`);
+  }
+  if (Array.isArray(touchedFiles) && touchedFiles.length > 0) {
+    parts.push(`Touched files (${touchedFiles.length}): ${touchedFiles.slice(-30).map((f) => `\`${f}\``).join(', ')}`);
   }
   if (Array.isArray(executedTools) && executedTools.length > 0) {
     const lines = executedTools
@@ -312,6 +430,12 @@ export function buildContextRolloverPrompt({
   }
   if (accumulatedReply && accumulatedReply.trim()) {
     parts.push(`Findings accumulated before rollover:\n${accumulatedReply.trim().slice(-2_200)}`);
+  }
+  if (pendingToolBatch && pendingToolBatch.trim()) {
+    parts.push('[Latest Local WebCodex Tool Results]', pendingToolBatch.trim());
+  }
+  if (loopDirective && loopDirective.trim()) {
+    parts.push(loopDirective.trim());
   }
   parts.push('Proceed directly with the remaining inspection/edits or provide the final answer.');
   return parts.join('\n\n');

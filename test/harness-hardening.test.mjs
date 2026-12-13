@@ -14,9 +14,11 @@ import {
   createLoopGuardState,
   evaluateLoopGuard,
   executeLoopbackToolBatch,
+  extractTouchedFilesFromBatch,
   isCannedRefusalReply,
   isCompleteLongAnswerForRescue,
   isTransientErrorReply,
+  shouldProactiveRollover,
 } from '../src/harness.mjs';
 import { TaskStore } from '../src/store.mjs';
 import { sanitizeToolOutputForWeb } from '../src/webcodex.mjs';
@@ -421,5 +423,130 @@ test('SQLite legacy schema migrates cleanly to support plan mode, blocks mutatin
     await endpoint.close();
     store.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('STALLED_READ_LOOP fires after 3 fruitless read batches and proactive context rollover hands off touchedFiles & tool outputs cleanly', async () => {
+  const guard = createLoopGuardState();
+  assert.equal(
+    evaluateLoopGuard(guard, [{ name: 'search_project_texts', arguments: { query: 'missing_a' }, isError: false, output: 'No matches found' }]).triggered,
+    false,
+  );
+  assert.equal(
+    evaluateLoopGuard(guard, [{ name: 'search_project_texts', arguments: { query: 'missing_b' }, isError: false, output: '(empty tool output)' }]).triggered,
+    false,
+  );
+  const stalled = evaluateLoopGuard(guard, [
+    { name: 'search_project_texts', arguments: { query: 'missing_c' }, isError: false, output: '0 matches in workspace' },
+  ]);
+  assert.equal(stalled.triggered, true);
+  assert.equal(stalled.code, 'STALLED_READ_LOOP');
+
+  assert.deepEqual(
+    extractTouchedFilesFromBatch([
+      { name: 'edit_project_files', isError: false, arguments: { operations: [{ op: 'edit', path: 'src/daemon.mjs' }, { op: 'create', path: 'src/harness.mjs' }] } },
+    ]),
+    ['src/daemon.mjs', 'src/harness.mjs'],
+  );
+  assert.equal(shouldProactiveRollover({ tabSteps: 8, tabApproxChars: 1000 }).needed, true);
+  assert.equal(shouldProactiveRollover({ tabSteps: 2, tabApproxChars: 62_000 }).needed, true);
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+
+  const sentTurns = [];
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [
+          { name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: {} } },
+          { name: 'edit_project_files', description: 'Edit files', inputSchema: { type: 'object', properties: {} } },
+        ],
+        url: '',
+        projectRef: 'agent:local:proactive-test',
+      };
+    },
+    async callTool(name) {
+      if (name === 'edit_project_files') {
+        return { isError: false, output: 'Applied edit to src/feature.ts' };
+      }
+      return { isError: false, output: 'export const feature = 42;' };
+    },
+  };
+
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    sentTurns.push(payload);
+    const nonce = extractPromptNonce(payload.text);
+    queueMicrotask(() => {
+      const tab1Url = ['https:', '', 'gemini.google.com', 'app', 'conv_proactive_tab1'].join('/');
+      const tab2Url = ['https:', '', 'gemini.google.com', 'app', 'conv_proactive_tab2'].join('/');
+      if (sentTurns.length === 1) {
+        const step1 = [
+          'Inspecting and editing src/feature.ts first.',
+          '```json',
+          JSON.stringify({
+            gwa_mcp_call: {
+              nonce,
+              calls: [{ tool: 'edit_project_files', arguments: { operations: [{ op: 'edit', path: 'src/feature.ts' }] } }],
+            },
+          }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: step1, conversationUrl: tab1Url });
+      } else if (sentTurns.length === 2) {
+        // Step 2 reaches proactiveRolloverSteps=2 -> triggers proactive clean-tab rollover AFTER executing read_files!
+        const step2 = [
+          '```json',
+          JSON.stringify({
+            gwa_mcp_call: {
+              nonce,
+              calls: [{ tool: 'read_files', arguments: { items: [{ path: 'src/feature.ts' }] } }],
+            },
+          }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: step2, conversationUrl: tab1Url });
+      } else {
+        // Turn 3 MUST open a brand-new tab (newChat: true) carrying touchedFiles AND Latest Local WebCodex Tool Results!
+        assert.equal(payload.newChat, true);
+        assert.equal(payload.conversationUrl, null);
+        assert.match(payload.text, /Context Window Rollover Handoff/);
+        assert.match(payload.text, /Touched files \(1\): `src\/feature\.ts`/);
+        assert.match(payload.text, /export const feature = 42;/);
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Verified feature = 42 in fresh rolled-over tab.',
+          conversationUrl: tab2Url,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: mockWebcodex,
+    proactiveRolloverSteps: 2,
+    timeoutMs: 800,
+  });
+
+  try {
+    coordinator.submit({
+      taskId: 't_proactive',
+      sessionId: 'sess_proactive',
+      prompt: 'Update and verify src/feature.ts',
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_proactive')?.status === 'completed');
+    const done = store.get('t_proactive');
+    assert.ok(done.reply.includes('Verified feature = 42 in fresh rolled-over tab.'));
+    assert.ok(coordinator.getTaskEvents('t_proactive').some((e) => e.type === 'proactive_rollover'));
+  } finally {
+    store.close();
   }
 });
