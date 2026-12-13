@@ -58,6 +58,7 @@ test('T3 Code contract: t3-code-provider-test discovery probe is 100% side-effec
     clientInfo: { name: 't3-code-provider-test', version: '0.0.0' },
   });
   assert.equal(init.result.protocolVersion, 1);
+  assert.notEqual(init.result.agentCapabilities?.mcpCapabilities?.acp, true);
   assert.deepEqual(init.result.authMethods, []);
 
   const sess = await peer.call('session/new', {
@@ -71,6 +72,27 @@ test('T3 Code contract: t3-code-provider-test discovery probe is 100% side-effec
   peer.close();
   await servePromise;
   assert.equal(daemonTouched, false);
+});
+
+test('host MCP descriptors cannot trigger backend operations during session setup', async () => {
+  const calls = [];
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const backend = new Proxy({}, { get: (_target, name) => (...args) => { calls.push({ name, args }); } });
+  const serving = serveAcp({ input, output, backend });
+  const peer = createRpcPeer(input, output);
+  try {
+    await peer.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const result = await peer.call('session/new', {
+      cwd: '/tmp',
+      mcpServers: [{ type: 'acp', name: 't3-code', serverId: 't3-code' }],
+    });
+    assert.ok(result.result.sessionId);
+    assert.deepEqual(calls, []);
+  } finally {
+    peer.close();
+    await serving;
+  }
 });
 
 test('T3 Code settings installer registers gemini-web-acp non-destructively with backup', () => {
