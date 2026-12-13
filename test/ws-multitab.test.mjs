@@ -203,6 +203,16 @@ test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery, strict gwa_mcp_
     assert.equal(parseLoopbackToolCalls(wrongNonce, { nonce, tools: sampleTools }).length, 0);
     assert.match(inspectInvalidToolEnvelope(wrongNonce, { nonce, tools: sampleTools }) || '', /nonce/);
 
+    const fence = (body) => `\`\`\`json\n${JSON.stringify(body)}\n\`\`\``;
+    const call = { tool: 'read_files', arguments: { items: [{ path: 42 }] } };
+    const malformed = fence({ gwa_mcp_call: { nonce, calls: [call], extra: true } });
+    const unknown = fence({ gwa_mcp_call: { nonce, calls: [{ tool: 'unknown', arguments: {} }] } });
+    const forwarded = fence({ gwa_mcp_call: { nonce, calls: [call] } });
+    assert.equal(parseLoopbackToolCalls(malformed, { nonce, tools: sampleTools }).length, 0);
+    assert.equal(parseLoopbackToolCalls(unknown, { nonce, tools: sampleTools }).length, 0);
+    assert.deepEqual(parseLoopbackToolCalls(forwarded, { nonce, tools: sampleTools })[0].arguments, call.arguments);
+    assert.equal(parseLoopbackToolCalls(`${forwarded}\n${malformed}`, { nonce, tools: sampleTools }).length, 0);
+
     const normalJsonExample = '示例配置：\n```json\n{"name":"demo","version":"1.0.0"}\n```';
     assert.equal(parseLoopbackToolCalls(normalJsonExample, { nonce, tools: sampleTools }).length, 0);
     assert.equal(inspectInvalidToolEnvelope(normalJsonExample, { nonce, tools: sampleTools }), null);
