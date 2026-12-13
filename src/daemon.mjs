@@ -8,6 +8,7 @@ import {
   DEFAULT_MAX_REACT_STEPS,
   DEFAULT_MCP_SETTLE_GRACE_MS,
   DEFAULT_TURN_TIMEOUT_MS,
+  DEFAULT_WS_RECONNECT_GRACE_MS,
   PACKAGE_NAME,
   PACKAGE_VERSION,
   WebAcpError,
@@ -72,6 +73,7 @@ export class WebTaskCoordinator {
     nativeChipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
     mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
+    reconnectGraceMs = DEFAULT_WS_RECONNECT_GRACE_MS,
     maxReactSteps = DEFAULT_MAX_REACT_STEPS,
     retryDelayMs = 250,
     toolBatchConcurrency = 4,
@@ -87,6 +89,7 @@ export class WebTaskCoordinator {
     this.nativeChipAppName = nativeChipAppName;
     this.timeoutMs = timeoutMs;
     this.mcpSettleGraceMs = mcpSettleGraceMs;
+    this.reconnectGraceMs = Math.max(0, Number(reconnectGraceMs ?? DEFAULT_WS_RECONNECT_GRACE_MS));
     this.maxReactSteps = maxReactSteps;
     this.retryDelayMs = retryDelayMs;
     this.toolBatchConcurrency = toolBatchConcurrency;
@@ -98,6 +101,7 @@ export class WebTaskCoordinator {
     // Distinct sessions execute concurrently in separate managed browser tabs!
     this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
     this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
+    this.disconnectGraceTimer = null;
     this.events = new EventEmitter();
     this.events.setMaxListeners(200);
     this.taskEventHistory = new Map();
@@ -106,6 +110,7 @@ export class WebTaskCoordinator {
 
     this.wsHub.on('event', (evt) => this.#onExtensionEvent(evt));
     this.wsHub.on('disconnected', () => this.#onExtensionDisconnected());
+    this.wsHub.on('ready', () => { void this.#onExtensionReady(); });
   }
 
   emitTaskEvent(taskId, event) {
@@ -180,15 +185,87 @@ export class WebTaskCoordinator {
     }
   }
 
-  #onExtensionDisconnected() {
+  #clearDisconnectGraceTimer() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
+  #rejectAllTurnWaiters(code, detail) {
+    this.#clearDisconnectGraceTimer();
     for (const [turnId, waiter] of this.turnWaiters) {
       this.turnWaiters.delete(turnId);
-      waiter.reject(new WebAcpError(
-        'ERR_EXTENSION_DISCONNECTED',
-        'Browser extension disconnected while turn was active.',
-        503,
-      ));
+      waiter.reject(new WebAcpError(code, detail, 503));
     }
+  }
+
+  #onExtensionDisconnected() {
+    if (this.turnWaiters.size === 0) return;
+    if (this.reconnectGraceMs <= 0) {
+      this.#rejectAllTurnWaiters('ERR_EXTENSION_DISCONNECTED', 'Browser extension disconnected while turn was active.');
+      return;
+    }
+    if (this.disconnectGraceTimer) return;
+    this.log({ event: 'extension_ws_grace_wait_started', graceMs: this.reconnectGraceMs, activeTurns: this.turnWaiters.size });
+    this.disconnectGraceTimer = setTimeout(() => {
+      this.disconnectGraceTimer = null;
+      if (!this.wsHub.isOnline()) {
+        this.#rejectAllTurnWaiters(
+          'ERR_EXTENSION_DISCONNECTED',
+          `Browser extension disconnected and did not reconnect within ${this.reconnectGraceMs} ms.`,
+        );
+      }
+    }, this.reconnectGraceMs);
+    this.disconnectGraceTimer.unref?.();
+  }
+
+  async #onExtensionReady() {
+    this.#clearDisconnectGraceTimer();
+    if (this.turnWaiters.size === 0) return;
+    const activeEntries = [...this.turnWaiters.entries()];
+    await Promise.all(activeEntries.map(async ([turnId, waiter]) => {
+      try {
+        const state = await this.wsHub.request('QUERY_TURN_STATE', {
+          sessionId: waiter.sessionId,
+          turnId,
+        }, { timeoutMs: 4_500 });
+        if (this.turnWaiters.get(turnId) !== waiter) return;
+        if (state?.status === 'completed') {
+          if (typeof state.finalText === 'string' && state.finalText) {
+            waiter.onDelta({ fullText: state.finalText });
+          }
+          this.turnWaiters.delete(turnId);
+          waiter.resolve({
+            type: 'TURN_DONE',
+            turnId,
+            finalText: state.finalText || '',
+            conversationUrl: state.conversationUrl || null,
+            title: state.title || null,
+          });
+        } else if (state?.status === 'error') {
+          this.turnWaiters.delete(turnId);
+          waiter.reject(new WebAcpError(
+            state.code || 'ERR_BROWSER_TURN',
+            state.detail || 'Browser turn failed during extension reconnect.',
+            502,
+          ));
+        } else if (state?.status === 'running') {
+          if (typeof state.currentText === 'string' && state.currentText) {
+            waiter.onDelta({ fullText: state.currentText });
+          }
+        } else {
+          this.turnWaiters.delete(turnId);
+          waiter.reject(new WebAcpError(
+            'ERR_EXTENSION_DISCONNECTED',
+            `Active browser turn ${turnId} was lost across extension reconnect (${state?.reason || 'unknown'}).`,
+            503,
+          ));
+        }
+      } catch {
+        // If WS dropped again during probe, #onExtensionDisconnected handles the next grace window
+      }
+    }));
   }
 
   async listModels({ sessionId = null, mode = 'task' } = {}) {
@@ -365,6 +442,9 @@ export class WebTaskCoordinator {
     const cleanupWaiter = () => {
       clearTimeout(timer);
       this.turnWaiters.delete(turnId);
+      if (this.turnWaiters.size === 0) {
+        this.#clearDisconnectGraceTimer();
+      }
       if (slot.currentTurnId === turnId) {
         slot.currentTurnId = null;
       }
@@ -379,7 +459,7 @@ export class WebTaskCoordinator {
 
       this.turnWaiters.set(turnId, {
         taskId,
-        sessionId,
+        sessionId: sessionId || taskId,
         onDelta: (evt) => {
           const fullRaw = typeof evt.fullText === 'string' ? evt.fullText : '';
           const visibleText = stripToolBlocks

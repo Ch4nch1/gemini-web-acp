@@ -19,9 +19,87 @@
   if (root.__GWA_CONTENT_BOOTED__) return;
   root.__GWA_CONTENT_BOOTED__ = true;
 
+  const KEEPALIVE_PORT_NAME = 'gwa-keepalive';
+  const MAX_RECENT_OUTCOMES = 16;
   let boundSessionId = null;
   let activeTurn = null;
   let lastQuotaBannerText = '';
+  let keepalivePort = null;
+  const recentTurnOutcomes = new Map();
+
+  function ensureKeepalivePort() {
+    if (keepalivePort || typeof chrome === 'undefined' || typeof chrome.runtime?.connect !== 'function') {
+      return keepalivePort;
+    }
+    try {
+      const port = chrome.runtime.connect({ name: KEEPALIVE_PORT_NAME });
+      keepalivePort = port;
+      port.onDisconnect?.addListener(() => {
+        if (keepalivePort === port) keepalivePort = null;
+      });
+    } catch {
+      keepalivePort = null;
+    }
+    return keepalivePort;
+  }
+
+  function pulseKeepalivePort() {
+    const port = ensureKeepalivePort();
+    if (!port) return;
+    try {
+      port.postMessage({
+        type: 'GWA_KEEPALIVE_PING',
+        sessionId: boundSessionId,
+        activeTurnId: activeTurn?.turnId || null,
+        ts: Date.now(),
+      });
+    } catch {
+      keepalivePort = null;
+    }
+  }
+
+  function recordTurnOutcome(turnId, outcome) {
+    if (!turnId) return;
+    recentTurnOutcomes.set(turnId, { ...outcome, ts: Date.now() });
+    if (recentTurnOutcomes.size > MAX_RECENT_OUTCOMES) {
+      const oldest = recentTurnOutcomes.keys().next().value;
+      if (oldest) recentTurnOutcomes.delete(oldest);
+    }
+  }
+
+  function getTurnState(queryTurnId = null) {
+    if (activeTurn && !activeTurn.cancelled && (!queryTurnId || activeTurn.turnId === queryTurnId)) {
+      return {
+        ok: true,
+        turnId: activeTurn.turnId,
+        status: 'running',
+        currentText: activeTurn.lastStreamed || activeTurn.lastRaw || '',
+        conversationUrl: location.href,
+        title: document.title || null,
+        stopVisible: isStopButtonVisible(),
+      };
+    }
+    if (queryTurnId && recentTurnOutcomes.has(queryTurnId)) {
+      return {
+        ok: true,
+        turnId: queryTurnId,
+        ...recentTurnOutcomes.get(queryTurnId),
+      };
+    }
+    return {
+      ok: true,
+      turnId: queryTurnId,
+      status: 'unknown',
+      reason: activeTurn ? 'different_active_turn' : 'no_matching_turn',
+      conversationUrl: location.href,
+      stopVisible: isStopButtonVisible(),
+    };
+  }
+
+  const keepaliveTimer = setInterval(() => {
+    if (boundSessionId || activeTurn) pulseKeepalivePort();
+  }, 20000);
+  keepaliveTimer.unref?.();
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -1022,9 +1100,13 @@
     } = payload;
 
     boundSessionId = sessionId || boundSessionId;
+    pulseKeepalivePort();
     if (activeTurn) activeTurn.cancel();
 
     const state = {
+      turnId,
+      lastRaw: '',
+      lastStreamed: '',
       cancelled: false,
       cleanup: null,
       cancel() {
@@ -1036,15 +1118,23 @@
     };
     activeTurn = state;
 
+    const emitTurnError = (code, detail) => {
+      recordTurnOutcome(turnId, {
+        status: 'error',
+        code,
+        detail,
+        conversationUrl: location.href,
+      });
+      emitEvent({ type: 'TURN_ERROR', turnId, code, detail });
+    };
+
     try {
       const editor = findEditor();
       if (!editor) {
-        emitEvent({
-          type: 'TURN_ERROR',
-          turnId,
-          code: 'ERR_NO_EDITOR',
-          detail: 'Gemini Web composer not found. Sign into https://gemini.google.com/app in the managed browser.',
-        });
+        emitTurnError(
+          'ERR_NO_EDITOR',
+          'Gemini Web composer not found. Sign into https://gemini.google.com/app in the managed browser.',
+        );
         return;
       }
 
@@ -1074,12 +1164,7 @@
       }
       await insertText(editor, text);
       if (text && !(editor.innerText ?? editor.textContent ?? '').trim()) {
-        emitEvent({
-          type: 'TURN_ERROR',
-          turnId,
-          code: 'ERR_INPUT_FAILED',
-          detail: 'Could not enter the prompt into the Gemini Web composer.',
-        });
+        emitTurnError('ERR_INPUT_FAILED', 'Could not enter the prompt into the Gemini Web composer.');
         return;
       }
       await sleep(60);
@@ -1111,7 +1196,7 @@
       ) {
         const earlyErr = detectComposerOrPageError(null);
         if (earlyErr) {
-          emitEvent({ type: 'TURN_ERROR', turnId, code: earlyErr.code, detail: earlyErr.detail });
+          emitTurnError(earlyErr.code, earlyErr.detail);
           return;
         }
         await sleep(150);
@@ -1124,12 +1209,10 @@
         getUserQueryNodes().length <= beforeUserCount
       ) {
         const pageErr = detectComposerOrPageError(null);
-        emitEvent({
-          type: 'TURN_ERROR',
-          turnId,
-          code: pageErr?.code || 'ERR_SEND_FAILED',
-          detail: pageErr?.detail || 'Gemini Web did not accept the submitted prompt (Send button stayed disabled or ignored).',
-        });
+        emitTurnError(
+          pageErr?.code || 'ERR_SEND_FAILED',
+          pageErr?.detail || 'Gemini Web did not accept the submitted prompt (Send button stayed disabled or ignored).',
+        );
         return;
       }
 
@@ -1221,12 +1304,14 @@
             const raw = extractResponseMarkdown(targetResp);
             if (raw && raw !== lastRaw) {
               lastRaw = raw;
+              state.lastRaw = raw;
               lastChangeAt = Date.now();
             }
             const safeMd = holdBackStreamingMarkdown(raw, stopVis);
             if (safeMd && safeMd !== lastStreamed) {
               const delta = computeMarkdownDelta(lastStreamed, safeMd);
               lastStreamed = safeMd;
+              state.lastStreamed = safeMd;
               lastChangeAt = Date.now();
               if (delta) {
                 emitEvent({ type: 'STREAM_DELTA', turnId, delta, fullText: safeMd });
@@ -1267,23 +1352,22 @@
         if (tail) emitEvent({ type: 'STREAM_DELTA', turnId, delta: tail, fullText: finalText });
       }
 
-      emitEvent({
-        type: 'TURN_DONE',
-        turnId,
+      const doneOutcome = {
         finalText,
         conversationUrl: location.href,
         title: document.title || null,
         activeModel: getActiveModelLabel(),
         thinkingLevel: getActiveThinkingLevel(),
+      };
+      recordTurnOutcome(turnId, { status: 'completed', ...doneOutcome });
+      emitEvent({
+        type: 'TURN_DONE',
+        turnId,
+        ...doneOutcome,
       });
     } catch (error) {
       if (!state.cancelled) {
-        emitEvent({
-          type: 'TURN_ERROR',
-          turnId,
-          code: error?.code || 'ERR_TURN_EXEC',
-          detail: String(error?.message || error),
-        });
+        emitTurnError(error?.code || 'ERR_TURN_EXEC', String(error?.message || error));
       }
     } finally {
       if (activeTurn === state) activeTurn = null;
@@ -1333,8 +1417,16 @@
       if (!msg || typeof msg !== 'object') return false;
 
       if (msg.type === 'GWA_BIND_SESSION' || msg.type === 'GWA_DOM_STATUS') {
-        if (msg.sessionId) boundSessionId = msg.sessionId;
+        if (msg.sessionId) {
+          boundSessionId = msg.sessionId;
+          pulseKeepalivePort();
+        }
         sendResponse(getDomStatus());
+        return false;
+      }
+
+      if (msg.type === 'GWA_TURN_STATE') {
+        sendResponse(getTurnState(msg.turnId || null));
         return false;
       }
 
@@ -1405,6 +1497,8 @@
   root.GeminiWebAcpDOM = {
     findEditor,
     getDomStatus,
+    getTurnState,
+    ensureKeepalivePort,
     getActiveModelLabel,
     getActiveThinkingLevel,
     listModels,

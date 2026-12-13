@@ -33,6 +33,7 @@
   // tabId -> sessionId
   const tabSessions = new Map();
   const managedTabIds = new Set();
+  const keepalivePorts = new Set();
 
   // Short send-phase mutex queue so two tabs never fight for clipboard/focus during paste+submit,
   // while releasing immediately upon TURN_STAGE='submitted' so multiple tabs generate concurrently!
@@ -685,6 +686,33 @@
         return;
       }
 
+      if (command === 'QUERY_TURN_STATE') {
+        const rec = payload.sessionId ? sessionTabs.get(payload.sessionId) : null;
+        if (!rec || !Number.isInteger(rec.tabId)) {
+          replyOk({ ok: true, status: 'unknown', reason: 'no_bound_tab' });
+          return;
+        }
+        const state = await sendTabMessageWithRetry(rec.tabId, {
+          type: 'GWA_TURN_STATE',
+          turnId: payload.turnId || null,
+        }, { maxWaitMs: 3500 }).catch((err) => ({
+          ok: false,
+          status: 'unknown',
+          reason: String(err?.message || err),
+        }));
+        if ((state?.status === 'completed' || state?.status === 'error') && (!payload.turnId || rec.activeTurnId === payload.turnId)) {
+          rec.generating = false;
+          rec.activeTurnId = null;
+          if (state.conversationUrl && parseConversationId(state.conversationUrl)) {
+            rec.conversationUrl = state.conversationUrl;
+          }
+          rec.updatedAt = Date.now();
+          await persistPoolToSessionStorage();
+        }
+        replyOk({ tabId: rec.tabId, ...state });
+        return;
+      }
+
       if (command === 'CLOSE_TAB') {
         const rec = sessionTabs.get(payload.sessionId);
         if (rec) {
@@ -805,6 +833,19 @@
       }
     });
 
+    chrome.runtime.onConnect?.addListener((port) => {
+      if (port?.name !== 'gwa-keepalive') return;
+      keepalivePorts.add(port);
+      port.onMessage?.addListener(() => {
+        if (!ws || ws.readyState === WebSocket.CLOSED) {
+          void connectWebSocket();
+        }
+      });
+      port.onDisconnect?.addListener(() => {
+        keepalivePorts.delete(port);
+      });
+    });
+
     chrome.runtime.onInstalled?.addListener(() => {
       void reinjectOpenGeminiTabs();
     });
@@ -833,6 +874,7 @@
     sessionTabs,
     tabSessions,
     managedTabIds,
+    keepalivePorts,
     parseConversationId,
     isBlankNewChatUrl,
     safeCloseTab,

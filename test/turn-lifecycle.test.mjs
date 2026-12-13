@@ -15,16 +15,19 @@ async function until(predicate, limit = 150) {
   throw new Error('Condition timed out.');
 }
 
-function fixture(request, { webcodex, timeoutMs = 80 } = {}) {
+function fixture(request, { webcodex, timeoutMs = 80, reconnectGraceMs = 120 } = {}) {
   const store = new TaskStore({ dbPath: ':memory:' });
   const wsHub = new EventEmitter();
+  let online = true;
   wsHub.request = request;
-  wsHub.isOnline = () => true;
+  wsHub.isOnline = () => online;
+  wsHub.setOnline = (val) => { online = Boolean(val); };
   const coordinator = new WebTaskCoordinator({
     store,
     wsHub,
     ...(webcodex ? { webcodex } : {}),
     timeoutMs,
+    reconnectGraceMs,
   });
   const submit = (taskId, extra = {}) =>
     coordinator.submit({ taskId, prompt: 'test', mode: 'chat', ...extra });
@@ -248,6 +251,121 @@ test('mismatched envelope recovers on retry without leaking raw json; prose ment
       .join('');
     assert.ok(!streamedText.includes('mismatch_id'));
     assert.ok(!streamedText.includes('"calls"'));
+  } finally {
+    f.store.close();
+  }
+});
+
+test('transient WS disconnect mid-turn survives within grace window and reconciles missed stream delta', async () => {
+  let turn;
+  const f = fixture(async (command, payload) => {
+    if (command === 'SEND_TURN') {
+      turn = payload;
+      return { accepted: true };
+    }
+    if (command === 'QUERY_TURN_STATE') {
+      return {
+        ok: true,
+        turnId: payload.turnId,
+        status: 'running',
+        currentText: 'Hello after blip',
+      };
+    }
+    return {};
+  }, { timeoutMs: 800, reconnectGraceMs: 250 });
+
+  try {
+    f.submit('ws-grace-running', { sessionId: 'sess-grace-1' });
+    await until(() => Boolean(turn));
+
+    f.wsHub.emit('event', { type: 'STREAM_DELTA', turnId: turn.turnId, fullText: 'Hello' });
+    f.wsHub.setOnline(false);
+    f.wsHub.emit('disconnected');
+    await delay(30);
+    assert.equal(f.store.get('ws-grace-running').status, 'running');
+
+    f.wsHub.setOnline(true);
+    f.wsHub.emit('ready', {});
+    await delay(30);
+    f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turn.turnId, finalText: 'Hello after blip!' });
+
+    await until(() => f.store.get('ws-grace-running')?.status === 'completed');
+    assert.equal(f.store.get('ws-grace-running').reply, 'Hello after blip!');
+    const streamed = f.coordinator
+      .getTaskEvents('ws-grace-running')
+      .filter((e) => e.type === 'reply_delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(streamed, 'Hello after blip!');
+    assert.equal(f.coordinator.turnWaiters.size, 0);
+    assert.equal(f.coordinator.disconnectGraceTimer, null);
+  } finally {
+    f.store.close();
+  }
+});
+
+test('turn finishing while WS is briefly offline resolves immediately via QUERY_TURN_STATE on reconnect', async () => {
+  let turn;
+  const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_reconnected_99'].join('/');
+  const f = fixture(async (command, payload) => {
+    if (command === 'SEND_TURN') {
+      turn = payload;
+      return { accepted: true };
+    }
+    if (command === 'QUERY_TURN_STATE') {
+      return {
+        ok: true,
+        turnId: payload.turnId,
+        status: 'completed',
+        finalText: 'Completed during SW restart',
+        conversationUrl: convUrl,
+        title: 'Recovered Chat',
+      };
+    }
+    return {};
+  }, { timeoutMs: 800, reconnectGraceMs: 250 });
+
+  try {
+    f.submit('ws-grace-done', { sessionId: 'sess-grace-2' });
+    await until(() => Boolean(turn));
+
+    f.wsHub.setOnline(false);
+    f.wsHub.emit('disconnected');
+    await delay(25);
+
+    f.wsHub.setOnline(true);
+    f.wsHub.emit('ready', {});
+
+    await until(() => f.store.get('ws-grace-done')?.status === 'completed');
+    assert.equal(f.store.get('ws-grace-done').reply, 'Completed during SW restart');
+    assert.equal(f.store.get('ws-grace-done').conversation_url, convUrl);
+    assert.equal(f.coordinator.turnWaiters.size, 0);
+  } finally {
+    f.store.close();
+  }
+});
+
+test('unrecovered WS disconnect rejects after reconnectGraceMs with ERR_EXTENSION_DISCONNECTED', async () => {
+  let turn;
+  const f = fixture(async (command, payload) => {
+    if (command === 'SEND_TURN') {
+      turn = payload;
+      return { accepted: true };
+    }
+    return {};
+  }, { timeoutMs: 800, reconnectGraceMs: 50 });
+
+  try {
+    f.submit('ws-grace-expired');
+    await until(() => Boolean(turn));
+
+    f.wsHub.setOnline(false);
+    f.wsHub.emit('disconnected');
+
+    await until(() => f.store.get('ws-grace-expired')?.status === 'failed');
+    assert.equal(f.store.get('ws-grace-expired').error_code, 'ERR_EXTENSION_DISCONNECTED');
+    assert.equal(f.coordinator.turnWaiters.size, 0);
+    assert.equal(f.coordinator.disconnectGraceTimer, null);
   } finally {
     f.store.close();
   }

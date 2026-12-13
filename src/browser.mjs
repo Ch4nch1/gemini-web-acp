@@ -51,6 +51,28 @@ const BRANDED_CHROME_APP = {
 const BRANDED_CHROME_WARNING =
   'Branded Google Chrome ignores --load-extension; install Chrome for Testing / Edge / Brave or load extension/ manually via chrome://extensions.';
 
+export function buildChromiumLaunchArgs({
+  profileDir,
+  extDir,
+  supportsUnpackedExtension = true,
+  startUrl = 'https://gemini.google.com/app',
+} = {}) {
+  return [
+    `--user-data-dir=${profileDir}`,
+    ...(supportsUnpackedExtension ? [`--disable-extensions-except=${extDir}`] : []),
+    `--load-extension=${extDir}`,
+    '--proxy-bypass-list=127.0.0.1;localhost;<-loopback>',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-fre',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--window-size=1280,900',
+    startUrl,
+  ];
+}
+
 function isExecutableFile(filePath) {
   try {
     accessSync(filePath, fsConstants.X_OK);
@@ -416,19 +438,12 @@ export class ManagedBrowserController {
     mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
     mkdirSync(dirname(this.metaPath), { recursive: true, mode: 0o700 });
 
-    const args = [
-      `--user-data-dir=${this.profileDir}`,
-      ...(target.supportsUnpackedExtension ? [`--disable-extensions-except=${this.extDir}`] : []),
-      `--load-extension=${this.extDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-fre',
-      '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      '--window-size=1280,900',
+    const args = buildChromiumLaunchArgs({
+      profileDir: this.profileDir,
+      extDir: this.extDir,
+      supportsUnpackedExtension: Boolean(target.supportsUnpackedExtension),
       startUrl,
-    ];
+    });
 
     const child = spawn(target.executable, args, {
       detached: true,

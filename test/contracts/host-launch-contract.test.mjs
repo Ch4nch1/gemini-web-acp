@@ -21,6 +21,7 @@ import { classifyCliInvocation, ensureCliExecutable, isCliEntryPoint } from '../
 import { defaultBridgeConfigPath, extensionDir, syncExtensionBootstrapFile } from '../../src/constants.mjs';
 import {
   ManagedBrowserController,
+  buildChromiumLaunchArgs,
   detectChromiumTarget,
   isExtensionInstalledInProfile,
   readProfileSingletonLockPid,
@@ -192,4 +193,22 @@ test('SingletonLock and extensionless branded Chrome upgrade flag are detected c
   } finally {
     rmSync(state, { recursive: true, force: true });
   }
+});
+
+test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSocket traffic', () => {
+  const unpackedArgs = buildChromiumLaunchArgs({
+    profileDir: '/tmp/gwa-p',
+    extDir: '/tmp/gwa-ext',
+    supportsUnpackedExtension: true,
+  });
+  assert.ok(unpackedArgs.includes('--proxy-bypass-list=127.0.0.1;localhost;<-loopback>'));
+  assert.ok(unpackedArgs.includes('--disable-extensions-except=/tmp/gwa-ext'));
+
+  const brandedArgs = buildChromiumLaunchArgs({
+    profileDir: '/tmp/gwa-p',
+    extDir: '/tmp/gwa-ext',
+    supportsUnpackedExtension: false,
+  });
+  assert.ok(brandedArgs.includes('--proxy-bypass-list=127.0.0.1;localhost;<-loopback>'));
+  assert.ok(!brandedArgs.some((a) => a.startsWith('--disable-extensions-except=')));
 });

@@ -250,6 +250,7 @@ function h(tag, attrs = {}, children = []) {
 function loadContentEngine() {
   const html = h('html', {}, [h('body', {}, [])]);
   const events = [];
+  const connectedPorts = [];
   const doc = {
     documentElement: html,
     get body() {
@@ -287,6 +288,22 @@ function loadContentEngine() {
     chrome: {
       runtime: {
         onMessage: { addListener() {} },
+        connect({ name }) {
+          const disconnectListeners = [];
+          const port = {
+            name,
+            messages: [],
+            postMessage(m) { this.messages.push(m); },
+            onDisconnect: {
+              addListener(fn) { disconnectListeners.push(fn); },
+            },
+            simulateDisconnect() {
+              for (const fn of disconnectListeners) fn();
+            },
+          };
+          connectedPorts.push(port);
+          return port;
+        },
         sendMessage(payload) {
           if (payload?.type === 'GWA_EVENT') events.push(payload.event);
           return Promise.resolve({ ok: true });
@@ -304,7 +321,7 @@ function loadContentEngine() {
 
   const code = readFileSync(join(extensionDir(), 'content.js'), 'utf8');
   vm.runInNewContext(code, sandbox, { filename: 'content.js' });
-  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, events };
+  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, events, connectedPorts, location: sandbox.location };
 }
 
 test('DOM engine extracts tables, blockquotes, language-* code fences, and deduplicated Google Search citations while excluding thoughts', () => {
@@ -685,4 +702,35 @@ test('Background worker hot-reinjects content scripts, guards last-tab browser e
   assert.equal(closedLast, true);
   assert.equal(tabs.size, 1);
   assert.equal([...tabs.values()][0].url, 'chrome://newtab/');
+});
+
+test('MV3 gwa-keepalive port reconnects after SW disconnect and getTurnState caches settled outcomes', async () => {
+  const { dom, body, connectedPorts } = loadContentEngine();
+
+  const port1 = dom.ensureKeepalivePort();
+  assert.equal(port1.name, 'gwa-keepalive');
+  assert.equal(connectedPorts.length, 1);
+  port1.simulateDisconnect();
+  const port2 = dom.ensureKeepalivePort();
+  assert.equal(connectedPorts.length, 2);
+  assert.notEqual(port2, port1);
+
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  const disabledSend = h('button', { class: 'send-button', disabled: true }, ['Send']);
+  body.appendChild(editor);
+  body.appendChild(disabledSend);
+
+  await dom.runTurn({
+    turnId: 't_cached_err',
+    sessionId: 's_cached',
+    text: 'probe',
+    sendWaitMs: 40,
+    ackTimeoutMs: 50,
+    timeoutMs: 300,
+  });
+
+  const cached = dom.getTurnState('t_cached_err');
+  assert.equal(cached.status, 'error');
+  assert.equal(cached.code, 'ERR_SEND_FAILED');
+  assert.equal(dom.getTurnState('t_nonexistent').status, 'unknown');
 });
