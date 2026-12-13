@@ -734,3 +734,260 @@ test('MV3 gwa-keepalive port reconnects after SW disconnect and getTurnState cac
   assert.equal(cached.code, 'ERR_SEND_FAILED');
   assert.equal(dom.getTurnState('t_nonexistent').status, 'unknown');
 });
+
+test('Task/Chat pill pairing ignores sidebar chat titles and skips clicking an already-active Task pill', async () => {
+  const { dom, body } = loadContentEngine();
+
+  let sidebarClicked = false;
+  const sidebar = h('conversations-list', {}, [
+    h('a', { onclick: () => { sidebarClicked = true; } }, ['Task']),
+    h('a', { onclick: () => { sidebarClicked = true; } }, ['Chat']),
+  ]);
+  body.appendChild(sidebar);
+
+  // Lone sidebar links must never pair as mode pills
+  assert.equal(dom.findChatModeButtons().task, null);
+  assert.equal(sidebarClicked, false);
+
+  let taskClicks = 0;
+  const chatBtn = h('button', { role: 'tab', 'aria-selected': 'false' }, ['Chat']);
+  const taskBtn = h('button', {
+    role: 'tab',
+    'aria-selected': 'true',
+    onclick: () => {
+      taskClicks += 1;
+      chatBtn.setAttribute('aria-selected', 'false');
+      taskBtn.setAttribute('aria-selected', 'true');
+    },
+  }, ['Task']);
+  const toggleGroup = h('div', { class: 'mode-toggle-bar' }, [chatBtn, taskBtn]);
+  body.appendChild(toggleGroup);
+
+  const alreadyActive = await dom.ensureChatOrTaskMode('task', { switchWaitMs: 10, pickerWaitMs: 0 });
+  assert.equal(alreadyActive.found, true);
+  assert.equal(alreadyActive.active, true);
+  assert.equal(alreadyActive.switched, false);
+  assert.equal(taskClicks, 0);
+
+  // When Chat is currently active, ensureChatOrTaskMode('task') clicks Task exactly once
+  chatBtn.setAttribute('aria-selected', 'true');
+  taskBtn.setAttribute('aria-selected', 'false');
+  const switched = await dom.ensureChatOrTaskMode('task', { switchWaitMs: 10, pickerWaitMs: 0 });
+  assert.equal(switched.switched, true);
+  assert.equal(taskClicks, 1);
+  assert.equal(sidebarClicked, false);
+});
+
+test('Async paste lands without double-writing and dropped first Send click auto-resends cleanly', async () => {
+  const { dom, doc, body, events } = loadContentEngine();
+
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  const pendingPastes = [];
+  editor.dispatchEvent = (evt) => {
+    if (evt?.type === 'paste' && evt.clipboardData) {
+      const txt = evt.clipboardData.getData?.('text/plain') ?? '';
+      pendingPastes.push(txt);
+      setTimeout(() => {
+        editor.textContent = (editor.textContent || '') + txt;
+      }, 35);
+    }
+    return true;
+  };
+  doc.execCommand = (cmd, _ui, txt) => {
+    if (cmd === 'insertText' || cmd === 'insert-text') {
+      editor.textContent = (editor.textContent || '') + txt;
+    } else if (cmd === 'delete') {
+      editor.textContent = '';
+    }
+    return true;
+  };
+
+  let sendClicks = 0;
+  const sendBtn = h('button', {
+    class: 'send-button',
+    onclick: () => {
+      sendClicks += 1;
+      // Drop the 1st synthetic click; accept on the automatic resend click!
+      if (sendClicks >= 2) {
+        const submittedText = editor.textContent;
+        editor.textContent = '';
+        body.appendChild(h('user-query', {}, [submittedText]));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['Delivered on auto-resend'])]),
+        ]));
+      }
+    },
+  }, ['Send']);
+  body.appendChild(editor);
+  body.appendChild(sendBtn);
+
+  await dom.runTurn({
+    turnId: 't_async_resend',
+    sessionId: 's_async_resend',
+    text: '[gwa:11223344aabb]\nASYNC_PASTE_ONCE',
+    pasteWaitMs: 110,
+    sendWaitMs: 50,
+    resendAfterMs: 70,
+    ackTimeoutMs: 400,
+    settleMs: 50,
+    timeoutMs: 1500,
+  });
+
+  assert.equal(pendingPastes.length, 1);
+  assert.equal(sendClicks, 2);
+  const userBubble = body.querySelector('user-query');
+  assert.equal((userBubble.textContent.match(/ASYNC_PASTE_ONCE/g) || []).length, 1);
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_async_resend');
+  assert.ok(doneEvt);
+  assert.equal(doneEvt.finalText, 'Delivered on auto-resend');
+});
+
+test('Foreign conversation marker and mid-stream tab navigation abort immediately to prevent crosstalk', async () => {
+  // 1) Foreign [gwa:...] bubble detected during submit acknowledgment
+  {
+    const { dom, body, events } = loadContentEngine();
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        // Tab unexpectedly hydrated a different session's bubble
+        body.appendChild(h('user-query', {}, ['[gwa:ffff9999eeee]\nOther session question']));
+      },
+    }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_foreign_guard',
+      sessionId: 's_guard_1',
+      text: '[gwa:aaaa1111bbbb]\nMy prompt',
+      pasteWaitMs: 15,
+      sendWaitMs: 40,
+      ackTimeoutMs: 250,
+      timeoutMs: 800,
+    });
+
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_foreign_guard');
+    assert.ok(errEvt);
+    assert.equal(errEvt.code, 'ERR_FOREIGN_CONVERSATION');
+  }
+
+  // 2) Mid-stream navigation to another /app/<id> aborts with ERR_TAB_NAVIGATED
+  {
+    const { dom, body, events, location } = loadContentEngine();
+    const urlA = ['https:', '', 'gemini.google.com', 'app', 'chat_alpha_001'].join('/');
+    const urlB = ['https:', '', 'gemini.google.com', 'app', 'chat_beta_002'].join('/');
+    location.href = urlA;
+
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const stopBtn = h('button', { 'aria-label': 'Stop response' }, ['Stop']);
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        body.appendChild(h('user-query', {}, ['[gwa:1234abcd5678]\nContinue']));
+        body.appendChild(stopBtn);
+        setTimeout(() => {
+          location.href = urlB;
+        }, 50);
+      },
+    }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_nav_guard',
+      sessionId: 's_guard_2',
+      conversationUrl: urlA,
+      newChat: false,
+      text: '[gwa:1234abcd5678]\nContinue',
+      pasteWaitMs: 15,
+      sendWaitMs: 40,
+      ackTimeoutMs: 300,
+      settleMs: 80,
+      timeoutMs: 1200,
+    });
+
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_nav_guard');
+    assert.ok(errEvt);
+    assert.equal(errEvt.code, 'ERR_TAB_NAVIGATED');
+  }
+});
+
+test('Mangled Google code-filename links unwrap cleanly and unclosed code fences hold completion until closed', async () => {
+  const { dom, body, events } = loadContentEngine();
+
+  const googleSearchPy = `${['https:', '', 'www.google.com', 'search'].join('/')}?q=${encodeURIComponent(['http:', '', 'server.py'].join('/'))}`;
+  const googleUrlTs = `${['https:', '', 'www.google.com', 'url'].join('/')}?q=${encodeURIComponent(['http:', '', 'src', 'daemon.mjs:191'].join('/'))}`;
+  const geminiRelCode = ['https:', '', 'gemini.google.com', 'app', 'src', 'harness.mjs#L42'].join('/');
+  const realDocsUrl = ['https:', '', 'docs.example.org', 'guide.html'].join('/');
+
+  assert.equal(dom.unwrapMangledWebCodeUrl(googleSearchPy), 'server.py');
+  assert.equal(dom.unwrapMangledWebCodeUrl(googleUrlTs), 'src/daemon.mjs:191');
+  assert.equal(dom.unwrapMangledWebCodeUrl(geminiRelCode), 'src/harness.mjs#L42');
+  assert.equal(dom.unwrapMangledWebCodeUrl(realDocsUrl), '');
+
+  const resp = h('model-response', {}, [
+    h('message-content', {}, [
+      h('p', {}, [
+        'Edited ',
+        h('a', { href: googleSearchPy }, ['server.py']),
+        ', ',
+        h('a', { href: googleUrlTs }, ['src/daemon.mjs:191']),
+        ', and ',
+        h('a', { href: geminiRelCode }, [h('code', {}, ['src/harness.mjs#L42'])]),
+        '. See ',
+        h('a', { href: realDocsUrl }, ['Guide']),
+        '.',
+      ]),
+    ]),
+    h('sources-carousel', {}, [
+      h('a', { href: googleSearchPy }, ['server.py']),
+    ]),
+  ]);
+  body.appendChild(resp);
+
+  const md = dom.extractResponseMarkdown(resp);
+  assert.ok(md.includes('[server.py](server.py)'));
+  assert.ok(md.includes('[src/daemon.mjs:191](src/daemon.mjs:191)'));
+  assert.ok(md.includes('`src/harness.mjs#L42`'));
+  assert.ok(md.includes(`[Guide](${realDocsUrl})`));
+  assert.ok(!md.includes('google.com/search'));
+  assert.ok(!md.includes('**Sources:**'));
+  resp.remove();
+
+  // Unclosed fence holds completion after Stop disappears until closing ``` arrives
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  const msgParagraph = h('p', {}, ['Here is the config:\n```json\n{"ok":true}']);
+  const sendBtn = h('button', {
+    class: 'send-button',
+    onclick: () => {
+      body.appendChild(h('user-query', {}, ['Show config']));
+      body.appendChild(h('model-response', {}, [
+        h('message-content', {}, [msgParagraph]),
+      ]));
+      // Closing fence flushes 130ms after Stop is already gone (> settleMs=50ms, < maxUnclosedFenceWaitMs=400ms)
+      setTimeout(() => {
+        msgParagraph.textContent = 'Here is the config:\n```json\n{"ok":true}\n```';
+      }, 130);
+    },
+  }, ['Send']);
+  body.appendChild(editor);
+  body.appendChild(sendBtn);
+
+  await dom.runTurn({
+    turnId: 't_fence_hold',
+    sessionId: 's_fence_hold',
+    text: 'Show config',
+    pasteWaitMs: 15,
+    sendWaitMs: 40,
+    ackTimeoutMs: 250,
+    settleMs: 50,
+    maxUnclosedFenceWaitMs: 400,
+    timeoutMs: 1500,
+  });
+
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_fence_hold');
+  assert.ok(doneEvt);
+  assert.equal(dom.hasUnclosedFence(doneEvt.finalText), false);
+  assert.ok(doneEvt.finalText.endsWith('```'));
+});

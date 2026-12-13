@@ -301,20 +301,148 @@
 
   /* -------------------------------------- Chat/Task Mode & Model/Thinking Menu */
 
-  function findChatModeButtons() {
-    const out = { chat: null, task: null };
-    for (const el of document.querySelectorAll('button, a, label, mat-button-toggle, [role="tab"], [role="radio"], [role="button"], [tabindex="0"], span')) {
-      if (!isCssVisible(el)) continue;
-      const clone = el.cloneNode(true);
-      clone.querySelectorAll?.('mat-icon, svg, .mat-icon').forEach((n) => n.remove());
-      const txt = normText(clone.textContent).toLowerCase();
-      if (!['chat', 'task', '对话', '聊天', '任务'].includes(txt)) continue;
-      const target = el.closest('button, a, mat-button-toggle, [role="tab"], [role="radio"], [role="button"], label') || el;
-      if ((txt === 'chat' || txt === '对话' || txt === '聊天') && !out.chat) out.chat = target;
-      if ((txt === 'task' || txt === '任务') && !out.task) out.task = target;
-      if (out.chat && out.task) break;
+  const MODE_PILL_EXCLUDED_ANCESTORS =
+    'conversations-list, bard-sidenav, mat-sidenav, model-response, user-query, .cdk-overlay-container';
+  const ACTIVE_PILL_CLASS_RE =
+    /\b(?:selected|active|checked|is-selected|is-active|mat-mdc-tab-active|mdc-tab--active|mat-button-toggle-checked|mdc-segmented-button__segment--selected)\b/i;
+
+  function hasSharedCloseAncestor(a, b, maxDepth = 4) {
+    if (!a || !b) return false;
+    const ancestors = new Set();
+    let cur = a.parentElement;
+    for (let i = 0; cur && i < maxDepth; i += 1, cur = cur.parentElement) {
+      ancestors.add(cur);
     }
-    return out;
+    cur = b.parentElement;
+    for (let i = 0; cur && i < maxDepth; i += 1, cur = cur.parentElement) {
+      if (ancestors.has(cur)) return true;
+    }
+    return false;
+  }
+
+  function resolvePillControl(el) {
+    if (!el) return null;
+    if (el.tagName?.toLowerCase() === 'mat-button-toggle') {
+      const innerBtn = el.querySelector('button');
+      if (innerBtn && isCssVisible(innerBtn)) return innerBtn;
+    }
+    return el;
+  }
+
+  function findChatModeButtons() {
+    const chatCandidates = [];
+    const taskCandidates = [];
+    const seen = new Set();
+    const nodes = document.querySelectorAll(
+      'button, [role="tab"], [role="radio"], [role="button"], mat-button-toggle, [role="switch"], a, label, [tabindex="0"], span',
+    );
+
+    for (const raw of nodes) {
+      if (!isCssVisible(raw) || raw.closest?.(MODE_PILL_EXCLUDED_ANCESTORS)) continue;
+      const target = resolvePillControl(
+        raw.closest?.('button, mat-button-toggle, [role="tab"], [role="radio"], [role="button"], label, a') || raw,
+      );
+      if (!target || !isCssVisible(target) || seen.has(target) || target.closest?.(MODE_PILL_EXCLUDED_ANCESTORS)) continue;
+      const clone = target.cloneNode(true);
+      clone.querySelectorAll?.('mat-icon, svg, .mat-icon').forEach((n) => n.remove());
+      const txt = normText(clone.textContent || target.getAttribute?.('aria-label') || '').toLowerCase();
+      if (!txt || txt.length > 16) continue;
+      if (['chat', '对话', '聊天'].includes(txt)) {
+        seen.add(target);
+        chatCandidates.push(target);
+      } else if (['task', 'tasks', '任务', '任务模式'].includes(txt)) {
+        seen.add(target);
+        taskCandidates.push(target);
+      }
+    }
+
+    let best = { chat: null, task: null };
+    let bestDist = Infinity;
+    for (const taskBtn of taskCandidates) {
+      const tr = typeof taskBtn.getBoundingClientRect === 'function'
+        ? taskBtn.getBoundingClientRect()
+        : { left: 0, top: 0, width: 0, height: 0 };
+      const tcy = tr.top + tr.height / 2;
+      const tcx = tr.left + tr.width / 2;
+      for (const chatBtn of chatCandidates) {
+        if (taskBtn === chatBtn || taskBtn.contains(chatBtn) || chatBtn.contains(taskBtn)) continue;
+        if (!hasSharedCloseAncestor(taskBtn, chatBtn, 4)) continue;
+        const cr = typeof chatBtn.getBoundingClientRect === 'function'
+          ? chatBtn.getBoundingClientRect()
+          : { left: 0, top: 0, width: 0, height: 0 };
+        const ccy = cr.top + cr.height / 2;
+        const ccx = cr.left + cr.width / 2;
+        if (Math.abs(tcy - ccy) > 36) continue;
+        const horizDist = Math.abs(tcx - ccx);
+        if (horizDist > 240) continue;
+        if (horizDist < bestDist) {
+          bestDist = horizDist;
+          best = { chat: chatBtn, task: taskBtn };
+        }
+      }
+    }
+    return best;
+  }
+
+  function readPillActiveAttr(el) {
+    if (!el) return null;
+    const targets = [el];
+    const wrap = el.closest?.('mat-button-toggle, [role="tab"], [role="radio"]');
+    if (wrap && wrap !== el) targets.push(wrap);
+    for (const t of targets) {
+      for (const attr of ['aria-selected', 'aria-pressed', 'aria-checked', 'aria-current', 'data-selected', 'data-active']) {
+        const v = String(t.getAttribute?.(attr) || '').trim().toLowerCase();
+        if (v === 'true' || v === 'page' || v === 'step' || v === '1') return true;
+        if (v === 'false' || v === '0') return false;
+      }
+      const st = String(t.getAttribute?.('data-state') || '').trim().toLowerCase();
+      if (['on', 'active', 'checked', 'selected'].includes(st)) return true;
+      if (['off', 'inactive', 'unchecked'].includes(st)) return false;
+    }
+    return null;
+  }
+
+  function hasActivePillClass(el) {
+    if (!el) return false;
+    const targets = [el];
+    const wrap = el.closest?.('mat-button-toggle, [role="tab"], [role="radio"]');
+    if (wrap && wrap !== el) targets.push(wrap);
+    return targets.some((t) => ACTIVE_PILL_CLASS_RE.test(String(t.className || '')));
+  }
+
+  function isModePillActive(targetEl, peerEl) {
+    if (!targetEl) return null;
+    const targetAttr = readPillActiveAttr(targetEl);
+    const peerAttr = readPillActiveAttr(peerEl);
+    if (targetAttr === true) return true;
+    if (targetAttr === false && peerAttr === true) return false;
+    if (peerAttr === true && targetAttr === null) return false;
+
+    const targetCls = hasActivePillClass(targetEl);
+    const peerCls = hasActivePillClass(peerEl);
+    if (targetCls && !peerCls) return true;
+    if (peerCls && !targetCls) return false;
+    return targetAttr;
+  }
+
+  async function ensureChatOrTaskMode(desiredMode, { switchWaitMs = 220, pickerWaitMs = 900 } = {}) {
+    const pair = findChatModeButtons();
+    if (!pair.chat || !pair.task) return { found: false, active: false, switched: false };
+    const wantChat = desiredMode === 'chat';
+    const targetEl = wantChat ? pair.chat : pair.task;
+    const peerEl = wantChat ? pair.task : pair.chat;
+    if (isModePillActive(targetEl, peerEl) === true) {
+      return { found: true, active: true, switched: false };
+    }
+    dispatchRealClick(targetEl);
+    await sleep(switchWaitMs);
+    if (!wantChat && !findModelPickerButton() && pickerWaitMs > 0) {
+      const deadline = Date.now() + pickerWaitMs;
+      while (Date.now() < deadline && !findModelPickerButton()) {
+        await sleep(100);
+      }
+    }
+    return { found: true, active: isModePillActive(targetEl, peerEl) !== false, switched: true };
   }
 
   function findModelPickerButton() {
@@ -677,7 +805,7 @@
     } catch {}
   }
 
-  async function insertText(editor, text) {
+  async function insertText(editor, text, { pasteWaitMs = 350, pastePollMs = 25 } = {}) {
     const str = String(text || '');
     if (!str) return;
     editor.focus?.();
@@ -685,16 +813,33 @@
     const before = readLen();
 
     try {
-      const dt = new DataTransfer();
+      const dt = typeof DataTransfer === 'function'
+        ? new DataTransfer()
+        : {
+            _map: new Map(),
+            setData(k, v) { this._map.set(k, String(v)); },
+            getData(k) { return this._map.get(k) ?? ''; },
+          };
       dt.setData('text/plain', str);
-      editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      const pasteEvt = typeof ClipboardEvent === 'function'
+        ? new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+        : Object.assign(new Event('paste'), { bubbles: true, cancelable: true, clipboardData: dt });
+      editor.dispatchEvent(pasteEvt);
     } catch {}
 
-    // Gemini applies the paste asynchronously. Check for a while before falling back,
-    // otherwise the fallback appends a second copy of the same prompt.
-    const settleDeadline = Date.now() + 350;
-    while (readLen() <= before && Date.now() < settleDeadline) {
-      await sleep(25);
+    // Gemini applies clipboard paste asynchronously; wait before falling back so the prompt is never written twice.
+    if (readLen() <= before && pasteWaitMs > 0) {
+      const pasteDeadline = Date.now() + pasteWaitMs;
+      while (Date.now() < pasteDeadline && readLen() <= before) {
+        await sleep(Math.min(pastePollMs, Math.max(5, pasteDeadline - Date.now())));
+      }
+    }
+
+    if (readLen() > before) {
+      editor.classList?.remove?.('ql-blank');
+      try { editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' })); } catch {}
+      try { editor.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
+      return;
     }
 
     if (readLen() <= before) {
@@ -707,9 +852,12 @@
           else p.innerHTML = '<br>';
           editor.appendChild(p);
         }
-        try { editor.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
       }
     }
+
+    editor.classList?.remove?.('ql-blank');
+    try { editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' })); } catch {}
+    try { editor.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
   }
 
   async function injectChipIfRequested(editor, chipAppName) {
@@ -817,9 +965,17 @@
       return `\n${inner.split('\n').map((l) => `> ${l}`).join('\n')}\n\n`;
     }
     if (tag === 'a') {
-      const href = node.getAttribute('href') || '';
+      const href = (node.getAttribute('href') || '').trim();
       const label = normText(childrenToMd(node, depth));
-      return /^https?:\/\//i.test(href) ? `[${label || href}](${href})` : label;
+      if (/^https?:\/\//i.test(href)) {
+        const unwrapped = unwrapMangledWebCodeUrl(href);
+        if (unwrapped) {
+          if (label && label.startsWith('`') && label.endsWith('`')) return label;
+          return `[${label || unwrapped}](${unwrapped})`;
+        }
+        return `[${label || href}](${href})`;
+      }
+      return label;
     }
     if (tag === 'ul' || tag === 'ol') {
       const items = Array.from(node.children).filter((c) => c.tagName?.toLowerCase() === 'li');
@@ -900,6 +1056,53 @@
     return parts.join('\n').trim();
   }
 
+  const CODE_HREF_EXT_RE =
+    /\.(mjs|cjs|js|ts|tsx|jsx|py|rs|go|java|kt|swift|c|cc|cpp|cxx|h|hpp|cs|rb|php|lua|sh|zsh|ps1|toml|yaml|yml|json|jsonc|jsonl|sql|proto|md|mdc|html|css|scss|vue|svelte)(?:(?:#L?|:)\d+(?:-L?\d+)?(?:C\d+)?)?$/i;
+  const STRICT_NON_TLD_CODE_HOST_RE =
+    /^[a-zA-Z0-9_-]+\.(mjs|cjs|js|ts|tsx|jsx|py|rs|go|java|kt|swift|c|cc|cpp|cxx|h|hpp|cs|rb|lua|toml|yaml|yml|json|jsonc|jsonl|sql|proto|vue|svelte)(?:(?:#L?|:)\d+(?:-L?\d+)?)?$/i;
+
+  function unwrapMangledWebCodeUrl(rawHref) {
+    const s = String(rawHref || '').trim();
+    if (!/^https?:\/\//i.test(s)) return '';
+    try {
+      const u = new URL(s);
+      const host = u.hostname.toLowerCase();
+      let cand = '';
+      if ((host === 'www.google.com' || host === 'google.com') && (u.pathname === '/search' || u.pathname === '/url')) {
+        cand = (u.searchParams.get('q') || u.searchParams.get('url') || '').trim();
+      } else if (host === 'gemini.google.com') {
+        const rawPath = `${u.pathname}${u.hash || ''}`.replace(/^\/+/, '');
+        if (!/^(?:app|usage|settings|gems|updates|download|share)(?:\/[a-zA-Z0-9_-]{6,})?\/?$/i.test(rawPath)) {
+          cand = rawPath.replace(/^app\//i, '');
+        }
+      }
+      if (!cand) return '';
+      try { cand = decodeURIComponent(cand); } catch {}
+      cand = cand.replace(/^['"`]+|['"`]+$/g, '').trim();
+      if (/^https?:\/\//i.test(cand)) {
+        const strippedScheme = cand.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        const slashIdx = strippedScheme.indexOf('/');
+        const hostPart = slashIdx === -1 ? strippedScheme : strippedScheme.slice(0, slashIdx);
+        if (!hostPart.includes('.') && slashIdx !== -1) {
+          cand = strippedScheme;
+        } else if ( slashIdx === -1 && STRICT_NON_TLD_CODE_HOST_RE.test(hostPart)) {
+          cand = strippedScheme;
+        } else {
+          return '';
+        }
+      }
+      if (!cand || /^https?:\/\//i.test(cand) || cand.startsWith('//') || /\s/.test(cand)) return '';
+      if (!CODE_HREF_EXT_RE.test(cand)) return '';
+      return cand;
+    } catch {
+      return '';
+    }
+  }
+
+  function hasUnclosedFence(md) {
+    return ((String(md || '').match(/```/g) || []).length % 2) === 1;
+  }
+
   function extractResponseMarkdown(container) {
     if (!container) return '';
     const roots = Array.from(container.querySelectorAll('message-content, .model-response-text'))
@@ -912,7 +1115,7 @@
       .filter(Boolean)
       .join('\n\n');
 
-    // Append deduplicated Google Search footnote / carousel citation links
+    // Append deduplicated Google Search footnote / carousel citation links (skipping mangled local code links)
     const linksInMd = new Set();
     const linkRe = /https?:\/\/[^\s)]+/g;
     let m;
@@ -924,7 +1127,7 @@
     );
     for (const a of sourceLinks) {
       const href = a.getAttribute('href');
-      if (!href || linksInMd.has(href)) continue;
+      if (!href || linksInMd.has(href) || unwrapMangledWebCodeUrl(href)) continue;
       linksInMd.add(href);
       const title = normText(a.textContent) || href;
       extraSources.push(`- [${title}](${href})`);
@@ -1084,6 +1287,59 @@
 
   /* -------------------------------------- Turn Execution */
 
+  function parseConvIdFromHref(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const m = rawUrl.match(/\/app\/([a-zA-Z0-9_-]{6,})/);
+    if (m && !/^(?:settings|usage|download|gems|updates|share)$/i.test(m[1])) {
+      return m[1];
+    }
+    return null;
+  }
+
+  function extractCleanUserQueryText(userNode) {
+    if (!userNode) return '';
+    const target = userNode.querySelector?.('.query-text, .user-query-text') || userNode;
+    const clone = target.cloneNode(true);
+    clone.querySelectorAll?.('button, mat-icon, svg, script, style, .visually-hidden, .cdk-visually-hidden').forEach((n) => n.remove());
+    return normText(String(clone.innerText || clone.textContent || '').replace(/^(?:你说|You said)\s*/i, ''));
+  }
+
+  function inspectPromptSubmission(beforeUserCount, promptText) {
+    const queries = getUserQueryNodes();
+    if (queries.length <= beforeUserCount) {
+      return { hasNewQuery: false, matched: false, foreign: false };
+    }
+    const latest = extractCleanUserQueryText(queries[queries.length - 1]);
+    const compactLatest = latest.replace(/\s+/g, '').toLowerCase();
+    if (!compactLatest) {
+      return { hasNewQuery: true, matched: true, foreign: false };
+    }
+    const rawPrompt = String(promptText || '');
+    const marker = (rawPrompt.match(/\[(gwa:[a-f0-9]{6,32})\]/i) || [])[1]?.toLowerCase() || '';
+    if (marker) {
+      if (compactLatest.includes(marker)) {
+        return { hasNewQuery: true, matched: true, foreign: false };
+      }
+      if (/gwa:[a-f0-9]{6,32}/i.test(compactLatest)) {
+        return { hasNewQuery: true, matched: false, foreign: true, latest };
+      }
+    }
+    const compactPrompt = rawPrompt.replace(/\s+/g, '').toLowerCase();
+    const head = compactPrompt.slice(0, 24);
+    const tail = compactPrompt.slice(-24);
+    if (
+      (head.length >= 4 && compactLatest.includes(head)) ||
+      (tail.length >= 4 && compactLatest.includes(tail)) ||
+      (compactPrompt && compactPrompt.includes(compactLatest.slice(0, 24)))
+    ) {
+      return { hasNewQuery: true, matched: true, foreign: false };
+    }
+    if (compactLatest.length >= 8) {
+      return { hasNewQuery: true, matched: false, foreign: true, latest };
+    }
+    return { hasNewQuery: true, matched: true, foreign: false };
+  }
+
   async function runTurn(payload) {
     const {
       turnId,
@@ -1093,6 +1349,11 @@
       model = 'default',
       thinkingLevel = '',
       chipAppName = '',
+      newChat = false,
+      conversationUrl = null,
+      pasteWaitMs = 350,
+      resendAfterMs,
+      maxUnclosedFenceWaitMs = 8000,
       settleMs = 950,
       ackTimeoutMs = 6000,
       sendWaitMs = 5000,
@@ -1138,19 +1399,17 @@
         return;
       }
 
+      const baselineConvId = parseConvIdFromHref(location.href);
+      let boundConvId = newChat ? null : (parseConvIdFromHref(conversationUrl || '') || baselineConvId);
+
       const beforeResps = getResponseContainers();
       const beforeRespCount = beforeResps.length;
       const lastBeforeResp = beforeRespCount ? beforeResps[beforeRespCount - 1] : null;
       const beforeUserCount = getUserQueryNodes().length;
 
-      // Switch Chat/Task mode on fresh landing page (plan mode uses task mode UI on Gemini Web)
+      // Switch Chat/Task mode on fresh landing page only when paired pills exist and target pill is inactive
       if (beforeUserCount === 0 && (mode === 'task' || mode === 'plan' || mode === 'chat')) {
-        const btns = findChatModeButtons();
-        const modeEl = (mode === 'chat') ? btns.chat : btns.task;
-        if (modeEl) {
-          dispatchRealClick(modeEl);
-          await sleep(220);
-        }
+        await ensureChatOrTaskMode(mode === 'chat' ? 'chat' : 'task');
       }
 
       if ((model && model !== 'default') || thinkingLevel) {
@@ -1162,7 +1421,7 @@
       if (chipAppName) {
         await injectChipIfRequested(editor, chipAppName);
       }
-      await insertText(editor, text);
+      await insertText(editor, text, { pasteWaitMs });
       if (text && !(editor.innerText ?? editor.textContent ?? '').trim()) {
         emitTurnError('ERR_INPUT_FAILED', 'Could not enter the prompt into the Gemini Web composer.');
         return;
@@ -1170,44 +1429,82 @@
       await sleep(60);
       if (state.cancelled) return;
 
-      let sent = false;
-      const sendDeadline = Date.now() + sendWaitMs;
-      while (Date.now() < sendDeadline && !state.cancelled) {
+      const triggerSubmit = () => {
         const sendBtn = findSendButton();
         if (sendBtn) {
           dispatchRealClick(sendBtn);
+          return true;
+        }
+        return false;
+      };
+
+      let sent = false;
+      const sendDeadline = Date.now() + sendWaitMs;
+      while (Date.now() < sendDeadline && !state.cancelled) {
+        if (triggerSubmit()) {
           sent = true;
           break;
         }
         await sleep(100);
       }
       if (!sent && !state.cancelled) {
-        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       }
 
-      // Wait for submission acknowledgment & fail fast if Gemini rejected/ignored the submit
-      const ackDeadline = Date.now() + ackTimeoutMs;
-      while (
-        Date.now() < ackDeadline &&
-        !state.cancelled &&
-        !isStopButtonVisible() &&
-        getResponseContainers().length <= beforeRespCount &&
-        getUserQueryNodes().length <= beforeUserCount
-      ) {
+      // Wait for submission acknowledgment, auto-resend once if first click was dropped, & prevent foreign chat crosstalk
+      const submitStartedAt = Date.now();
+      const effectiveResendAfterMs = resendAfterMs !== undefined
+        ? Number(resendAfterMs)
+        : (ackTimeoutMs >= 500 ? Math.min(2500, Math.floor(ackTimeoutMs * 0.5)) : Infinity);
+      let resendTried = false;
+      let acceptedSubmission = false;
+      const ackDeadline = submitStartedAt + ackTimeoutMs;
+
+      while (Date.now() < ackDeadline && !state.cancelled) {
+        const sub = inspectPromptSubmission(beforeUserCount, text);
+        if (sub.foreign) {
+          emitTurnError(
+            'ERR_FOREIGN_CONVERSATION',
+            'Detected another conversation rendered in this tab; aborted to prevent session crosstalk.',
+          );
+          return;
+        }
+        if (isStopButtonVisible() || getResponseContainers().length > beforeRespCount || sub.matched) {
+          acceptedSubmission = true;
+          break;
+        }
         const earlyErr = detectComposerOrPageError(null);
         if (earlyErr) {
           emitTurnError(earlyErr.code, earlyErr.detail);
           return;
         }
-        await sleep(150);
+        if (!resendTried && Date.now() - submitStartedAt >= effectiveResendAfterMs) {
+          resendTried = true;
+          if ((editor.innerText ?? editor.textContent ?? '').trim().length > 0) {
+            editor.focus?.();
+            editor.classList?.remove?.('ql-blank');
+            try { editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' })); } catch {}
+            if (!triggerSubmit()) {
+              editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+            }
+          }
+        }
+        await sleep(120);
       }
 
       if (state.cancelled) return;
-      if (
-        !isStopButtonVisible() &&
-        getResponseContainers().length <= beforeRespCount &&
-        getUserQueryNodes().length <= beforeUserCount
-      ) {
+      if (!acceptedSubmission) {
+        const sub = inspectPromptSubmission(beforeUserCount, text);
+        if (sub.foreign) {
+          emitTurnError(
+            'ERR_FOREIGN_CONVERSATION',
+            'Detected another conversation rendered in this tab; aborted to prevent session crosstalk.',
+          );
+          return;
+        }
+        acceptedSubmission = isStopButtonVisible() || getResponseContainers().length > beforeRespCount || sub.matched;
+      }
+      if (!acceptedSubmission) {
         const pageErr = detectComposerOrPageError(null);
         emitTurnError(
           pageErr?.code || 'ERR_SEND_FAILED',
@@ -1216,6 +1513,10 @@
         return;
       }
 
+      const postSubmitConvId = parseConvIdFromHref(location.href);
+      if (!boundConvId && postSubmitConvId && (!newChat || postSubmitConvId !== baselineConvId)) {
+        boundConvId = postSubmitConvId;
+      }
       emitEvent({ type: 'TURN_STAGE', turnId, stage: 'submitted', url: location.href });
 
       const startedAt = Date.now();
@@ -1249,6 +1550,18 @@
           if (finished || state.cancelled) return;
           if (Date.now() - startedAt > timeoutMs) {
             finish(Object.assign(new Error('Turn timed out in browser'), { code: 'ERR_TURN_TIMEOUT' }));
+            return;
+          }
+
+          const curConvId = parseConvIdFromHref(location.href);
+          if (!boundConvId && curConvId && (!newChat || curConvId !== baselineConvId)) {
+            boundConvId = curConvId;
+          }
+          if (boundConvId && curConvId && curConvId !== boundConvId) {
+            finish(Object.assign(
+              new Error(`Tab switched from conversation ${boundConvId} to ${curConvId} mid-turn; aborted to prevent crosstalk.`),
+              { code: 'ERR_TAB_NAVIGATED' },
+            ));
             return;
           }
 
@@ -1321,7 +1634,8 @@
 
           const idleMs = Date.now() - lastChangeAt;
           const elapsed = Date.now() - startedAt;
-          if (!stopVis && !pendingCards && (seenActivity || elapsed > 4000) && lastRaw && idleMs >= settleMs) {
+          const fenceHold = hasUnclosedFence(lastRaw) && idleMs < Math.max(settleMs, maxUnclosedFenceWaitMs);
+          if (!stopVis && !pendingCards && (seenActivity || elapsed > 4000) && lastRaw && idleMs >= settleMs && !fenceHold) {
             finish(null, extractResponseMarkdown(targetResp) || lastRaw);
           } else if (
             !stopVis &&
@@ -1496,6 +1810,9 @@
 
   root.GeminiWebAcpDOM = {
     findEditor,
+    findChatModeButtons,
+    isModePillActive,
+    ensureChatOrTaskMode,
     getDomStatus,
     getTurnState,
     ensureKeepalivePort,
@@ -1504,6 +1821,8 @@
     listModels,
     switchModelIfNeeded,
     switchThinkingLevel,
+    unwrapMangledWebCodeUrl,
+    hasUnclosedFence,
     extractTableMarkdown,
     domToMarkdown,
     extractResponseMarkdown,
