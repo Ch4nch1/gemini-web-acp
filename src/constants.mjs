@@ -251,8 +251,9 @@ export function ensureToken(file = tokenPath()) {
 }
 
 export function defaultBridgeConfigPath(env = process.env) {
-  if (env.GEMINI_WEB_ACP_BRIDGE_CONFIG && env.GEMINI_WEB_ACP_BRIDGE_CONFIG.trim()) {
-    return resolve(env.GEMINI_WEB_ACP_BRIDGE_CONFIG.trim());
+  const explicit = env.GEMINI_WEB_ACP_BRIDGE_CONFIG || env.GEMINI_WEB_ACP_BOOTSTRAP_FILE;
+  if (explicit && explicit.trim()) {
+    return resolve(explicit.trim());
   }
   if (env.GEMINI_WEB_ACP_DIR && resolve(env.GEMINI_WEB_ACP_DIR) !== join(REPO_ROOT, 'runtime-data')) {
     return join(resolve(env.GEMINI_WEB_ACP_DIR), 'bridge-config.json');
