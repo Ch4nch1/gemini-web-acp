@@ -50,7 +50,9 @@ class Rfc6455Connection extends EventEmitter {
     socket.on('close', () => this.#onClose());
     socket.on('end', () => this.#onClose());
     socket.on('error', (err) => {
-      this.emit('error', err);
+      // A bare EventEmitter throws when 'error' has no listener, which would take
+      // down the whole daemon on a single ECONNRESET. Emit only when observed.
+      if (this.listenerCount('error') > 0) this.emit('error', err);
       this.#onClose();
     });
   }
@@ -91,6 +93,9 @@ class Rfc6455Connection extends EventEmitter {
   #onClose() {
     if (this.closed) return;
     this.closed = true;
+    // Release the fd on half-open sockets ('end' from the peer leaves our write
+    // side open), otherwise the http server can never finish closing.
+    this.socket.destroy?.();
     this.emit('close');
   }
 
@@ -282,6 +287,15 @@ export class ExtensionWsHub extends EventEmitter {
     this.activeConn = conn;
     this.lastSeenAt = this.now();
     this.log({ event: 'extension_ws_connected', connId: conn.id });
+
+    conn.on('error', (err) => {
+      this.log({
+        event: 'extension_ws_error',
+        connId: conn.id,
+        code: err?.code ?? null,
+        message: err?.message ?? String(err),
+      });
+    });
 
     conn.on('pong', () => {
       this.lastSeenAt = this.now();
