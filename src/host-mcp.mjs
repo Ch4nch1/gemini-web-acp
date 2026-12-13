@@ -26,7 +26,7 @@ export const HOST_TOOLS = [
         timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 300 },
         model: { type: 'string' },
         continue_from_task_id: { type: 'string' },
-        mode: { type: 'string', enum: ['task', 'chat'] },
+        mode: { type: 'string', enum: ['task', 'plan', 'chat'] },
       },
       additionalProperties: false,
     },
@@ -55,7 +55,7 @@ export const HOST_TOOLS = [
     description: 'List unlocked Gemini Web models for the signed-in browser profile.',
     inputSchema: {
       type: 'object',
-      properties: { mode: { type: 'string', enum: ['chat', 'task'] } },
+      properties: { mode: { type: 'string', enum: ['chat', 'task', 'plan'] } },
       required: ['mode'],
       additionalProperties: false,
     },
@@ -151,7 +151,7 @@ export function serveHostMcp({
       const taskId = (args.task_id || args.taskId || `gwa-${randomUUID()}`).trim();
       const sessionId = args.session_id || args.sessionId || null;
       const mode = name === 'gemini_submit_chat' ? 'chat' : (args.mode || 'task');
-      const directory = mode === 'task' ? (args.directory || args.cwd || null) : null;
+      const directory = mode !== 'chat' ? (args.directory || args.cwd || null) : null;
       return callDaemon('POST', '/internal/task/submit', {
         taskId,
         ...(sessionId ? { sessionId } : {}),

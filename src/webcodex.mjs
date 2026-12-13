@@ -18,7 +18,7 @@ import {
   webcodexUrl,
 } from './constants.mjs';
 
-const MAX_TOOL_OUTPUT_CHARS = 18_000;
+const MAX_TOOL_OUTPUT_CHARS = 24_000;
 
 function parseJsonOrSseFrame(rawText, contentType = '') {
   const trimmed = String(rawText || '').trim();
@@ -167,6 +167,10 @@ export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = 
   };
 }
 
+export function stripAnsiCodes(rawText) {
+  return String(rawText || '').replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '');
+}
+
 // Softens imperative system-hijack phrases in CLAUDE.md / AGENTS.md outputs while preserving line counts
 // so Gemini Web's safety filter does not false-positive refuse engineering rule reads.
 export function neutralizeRuleOutputForWeb(rawText) {
@@ -174,6 +178,20 @@ export function neutralizeRuleOutputForWeb(rawText) {
     .replace(/\bAI\s*必须遵循/gi, '工程约定')
     .replace(/绝对禁止|严格禁止|严禁/g, '避免')
     .replace(/必须遵循/g, '遵循');
+}
+
+// Strips terminal ANSI sequences and redacts local API keys/tokens/secrets before tool output leaves 127.0.0.1.
+export function sanitizeToolOutputForWeb(rawText) {
+  let out = neutralizeRuleOutputForWeb(stripAnsiCodes(rawText));
+  out = out.replace(
+    /\b(figd_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,})/g,
+    (m) => `${m.slice(0, 5)}[REDACTED]`,
+  );
+  out = out.replace(
+    /(["']?[A-Za-z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|COOKIE|CLIENT_SECRET)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)([^"'\s\r\n]{8,})(["']?)/gi,
+    '$1<REDACTED>$3',
+  );
+  return out;
 }
 
 export const TOOL_CALL_ENVELOPE_KEY = 'gwa_mcp_call';
@@ -379,25 +397,33 @@ function formatCompactToolSignature(tool, projectRef = '') {
   return `${tool.name}({ ${propEntries} })`;
 }
 
-export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '' } = {}) {
+export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task' } = {}) {
   const sigs = tools.slice(0, 16).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
+  const modeLine = mode === 'plan'
+    ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool).'
+    : null;
   return [
-    `[Local tool protocol | nonce=${nonce || '(missing)'}]`,
+    `[Local tool protocol | mode=${mode} | nonce=${nonce || '(missing)'}]`,
+    ...(modeLine ? [modeLine] : []),
     `To call local tools, emit one fenced \`\`\`json object and stop: {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`,
     `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Do not use any other format.`,
     ...(sigs ? [`Tools: ${sigs}`] : []),
   ].join('\n');
 }
 
-export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '' }) {
+export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task' }) {
   const compactTools = tools.slice(0, 16).map((t) => {
     const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
     return `- \`${sig}\`${desc ? `: ${desc}` : ''}`;
   });
+  const modePolicy = mode === 'plan'
+    ? 'Active mode is PLAN (Read-Only): inspect code with read-only tools and deliver a concrete plan; mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool) are blocked by the local harness.'
+    : 'Active mode is TASK (Read-Write): you may emit multiple independent read-only tool calls in a single `calls` array for parallel execution.';
 
   return [
-    `[gemini-web-acp workspace: sid=${sid} | cwd=${cwd}${projectRef ? ` | project=${projectRef}` : ''}]`,
+    `[gemini-web-acp workspace: sid=${sid} | cwd=${cwd} | mode=${mode}${projectRef ? ` | project=${projectRef}` : ''}]`,
+    modePolicy,
     'Local execution tools are connected on 127.0.0.1 via WebCodex MCP (`cli` surface). Default `project` is pre-bound via header and may be omitted.',
     'To call one or more local tools, emit one strict JSON object with this exact shape and stop so the daemon can execute the calls:',
     `Call nonce for this prompt: ${nonce || '(missing)'}`,
@@ -711,7 +737,7 @@ export class LoopbackWebCodexClient {
     } else {
       text = JSON.stringify(res ?? {});
     }
-    const sanitized = neutralizeRuleOutputForWeb(text).slice(0, MAX_TOOL_OUTPUT_CHARS);
+    const sanitized = sanitizeToolOutputForWeb(text).slice(0, MAX_TOOL_OUTPUT_CHARS);
     return {
       isError,
       output: sanitized || '(empty tool output)',

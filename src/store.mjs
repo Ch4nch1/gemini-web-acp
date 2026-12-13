@@ -1,6 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { VALID_MODES, isAgenticMode } from './harness.mjs';
 import {
   WebAcpError,
   isGenericWindowTitle,
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY,
   cwd TEXT NOT NULL,
   roots_json TEXT NOT NULL,
-  mode TEXT NOT NULL CHECK (mode IN ('task', 'chat')),
+  mode TEXT NOT NULL CHECK (mode IN ('task', 'plan', 'chat')),
   model TEXT NOT NULL DEFAULT 'default',
   tool_transport TEXT NOT NULL DEFAULT 'loopback' CHECK (tool_transport IN ('loopback', 'native', 'none')),
   attach_directory TEXT,
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
   session_id TEXT,
-  mode TEXT NOT NULL CHECK (mode IN ('task', 'chat')),
+  mode TEXT NOT NULL CHECK (mode IN ('task', 'plan', 'chat')),
   model TEXT,
   directory TEXT,
   continue_from_task_id TEXT,
@@ -81,6 +82,41 @@ export class TaskStore {
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec(SCHEMA);
+    this.#migrateModeConstraintIfNeeded();
+  }
+
+  #migrateModeConstraintIfNeeded() {
+    const sessMeta = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
+    const taskMeta = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").get();
+    const needsSessions = Boolean(sessMeta?.sql && !sessMeta.sql.includes("'plan'"));
+    const needsTasks = Boolean(taskMeta?.sql && !taskMeta.sql.includes("'plan'"));
+    if (!needsSessions && !needsTasks) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (needsSessions) {
+        this.db.exec(`
+          ALTER TABLE sessions RENAME TO sessions_legacy_mode;
+          ${SCHEMA.split('CREATE TABLE IF NOT EXISTS tasks')[0]}
+          INSERT INTO sessions SELECT * FROM sessions_legacy_mode;
+          DROP TABLE sessions_legacy_mode;
+        `);
+      }
+      if (needsTasks) {
+        this.db.exec(`
+          DROP INDEX IF EXISTS tasks_status_created;
+          DROP INDEX IF EXISTS tasks_session_created;
+          ALTER TABLE tasks RENAME TO tasks_legacy_mode;
+          CREATE TABLE tasks ${SCHEMA.split('CREATE TABLE IF NOT EXISTS tasks')[1]}
+          INSERT INTO tasks SELECT * FROM tasks_legacy_mode;
+          DROP TABLE tasks_legacy_mode;
+        `);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   close() {
@@ -117,8 +153,8 @@ export class TaskStore {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'sessionId is required.');
     }
     const roots = normalizeRoots([cwd, ...(Array.isArray(additionalDirectories) ? additionalDirectories : [])]);
-    if (mode !== 'task' && mode !== 'chat') {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    if (!VALID_MODES.has(mode)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
     if (!['loopback', 'native', 'none'].includes(toolTransport)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
@@ -129,8 +165,8 @@ export class TaskStore {
     const at = this.now();
     const existing = this.getSession(sessionId);
     if (existing) {
-      if (existing.turns > 0 && mode !== existing.mode) {
-        throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task and Chat mode.', 409);
+      if (existing.turns > 0 && isAgenticMode(mode) !== isAgenticMode(existing.mode)) {
+        throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task/Plan and Chat mode.', 409);
       }
       this.db.prepare(`
         UPDATE sessions
@@ -198,14 +234,14 @@ export class TaskStore {
     const nextAttach = attachDirectory === undefined
       ? session.attach_directory
       : (attachDirectory === null ? null : this.validateDirectory(attachDirectory));
-    if (nextMode !== 'task' && nextMode !== 'chat') {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    if (!VALID_MODES.has(nextMode)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
     if (!['loopback', 'native', 'none'].includes(nextTransport)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
     }
-    if (session.turns > 0 && nextMode !== session.mode) {
-      throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task and Chat mode.', 409);
+    if (session.turns > 0 && isAgenticMode(nextMode) !== isAgenticMode(session.mode)) {
+      throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task/Plan and Chat mode.', 409);
     }
     this.db.prepare(`
       UPDATE sessions
@@ -377,8 +413,8 @@ export class TaskStore {
     if (typeof prompt !== 'string' || !prompt.trim()) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'prompt is required.');
     }
-    if (mode !== 'task' && mode !== 'chat') {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task or chat.');
+    if (!VALID_MODES.has(mode)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
     if (typeof marker !== 'string' || !marker.trim()) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'marker is required.');
@@ -417,7 +453,7 @@ export class TaskStore {
       if (!parent) {
         throw new WebAcpError('ERR_PARENT_TASK_NOT_FOUND', `continue_from_task_id not found: ${continueFromTaskId}`, 404);
       }
-      if (parent.mode !== mode) {
+      if (isAgenticMode(parent.mode) !== isAgenticMode(mode)) {
         throw new WebAcpError(
           'ERR_PARENT_MODE_MISMATCH',
           `continue_from_task_id belongs to a ${parent.mode} conversation, not ${mode}.`,

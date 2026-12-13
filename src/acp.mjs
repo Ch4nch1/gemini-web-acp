@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import readline from 'node:readline';
+import { VALID_MODES, isAgenticMode } from './harness.mjs';
 import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
@@ -21,7 +22,8 @@ export const SUPPORTED_MODELS = Object.freeze([
 ]);
 
 export const SUPPORTED_MODES = Object.freeze([
-  { value: 'task', name: 'Task (Gemini Web + Loopback WebCodex MCP)', description: 'Gemini Web Task Mode with 127.0.0.1 WebCodex MCP tools.' },
+  { value: 'task', name: 'Task (Gemini Web + Loopback WebCodex MCP)', description: 'Gemini Web Task Mode with 127.0.0.1 WebCodex MCP read/write tools.' },
+  { value: 'plan', name: 'Plan (Read-Only Inspection)', description: 'Read-only planning mode: allows WebCodex file/search inspection while blocking file edits and shell execution.' },
   { value: 'chat', name: 'Chat (Cloud Only)', description: 'Standard Gemini Web Chat Mode without local tool execution.' },
 ]);
 
@@ -70,7 +72,7 @@ export function buildConfigOptions({ model = 'default', mode = 'task', available
       name: 'Interaction mode',
       category: 'mode',
       type: 'select',
-      currentValue: mode === 'chat' ? 'chat' : 'task',
+      currentValue: VALID_MODES.has(mode) ? mode : 'task',
       options: SUPPORTED_MODES.map(({ value, name, description }) => ({ value, name, description })),
     },
   ];
@@ -78,7 +80,7 @@ export function buildConfigOptions({ model = 'default', mode = 'task', available
 
 export function buildModeState(mode = 'task') {
   return {
-    currentModeId: mode === 'chat' ? 'chat' : 'task',
+    currentModeId: VALID_MODES.has(mode) ? mode : 'task',
     availableModes: SUPPORTED_MODES.map(({ value, name, description }) => ({
       id: value,
       name,
@@ -308,7 +310,7 @@ export function createAcpHandler({
       attachDirectory: persistedRow
         ? persistedRow.attach_directory
         : (normalizedCwd !== '/' ? normalizedCwd : null),
-      mode: persistedRow?.mode === 'chat' ? 'chat' : 'task',
+      mode: VALID_MODES.has(persistedRow?.mode) ? persistedRow.mode : 'task',
       model,
       toolTransport: persistedRow?.tool_transport || 'loopback',
       availableModels,
@@ -573,11 +575,11 @@ export function createAcpHandler({
 
         if (method === 'session/set_mode') {
           const nextMode = params.modeId;
-          if (nextMode !== 'task' && nextMode !== 'chat') {
+          if (!VALID_MODES.has(nextMode)) {
             throw new AcpRpcError(-32602, `Unsupported modeId: ${String(nextMode)}`);
           }
-          if (session.turns > 0 && nextMode !== session.mode) {
-            throw new AcpRpcError(-32603, 'Start a new session to switch between Task and Chat mode.');
+          if (session.turns > 0 && isAgenticMode(nextMode) !== isAgenticMode(session.mode)) {
+            throw new AcpRpcError(-32603, 'Start a new session to switch between Task/Plan and Chat mode.');
           }
           session.mode = nextMode;
           if (session.persisted) await backend.updateSession(sessionId, { mode: session.mode });
@@ -588,11 +590,11 @@ export function createAcpHandler({
         const key = params.configId ?? params.id ?? params.optionId;
         const value = params.value;
         if (key === 'mode' || key === '_t3/session-mode') {
-          if (value !== 'task' && value !== 'chat') {
+          if (!VALID_MODES.has(value)) {
             throw new AcpRpcError(-32602, `Unsupported mode value: ${String(value)}`);
           }
-          if (session.turns > 0 && value !== session.mode) {
-            throw new AcpRpcError(-32603, 'Start a new session to switch between Task and Chat mode.');
+          if (session.turns > 0 && isAgenticMode(value) !== isAgenticMode(session.mode)) {
+            throw new AcpRpcError(-32603, 'Start a new session to switch between Task/Plan and Chat mode.');
           }
           session.mode = value;
         } else if (key === 'model') {
@@ -663,7 +665,7 @@ export function createAcpHandler({
         if (activeTurns.has(sessionId)) throw new AcpRpcError(-32603, 'This session already has an active turn.');
 
         const text = extractPromptText(params.prompt);
-        const limit = session.mode === 'task' ? 64_000 : 16_000;
+        const limit = isAgenticMode(session.mode) ? 64_000 : 16_000;
         if (text.length > limit) {
           throw new AcpRpcError(-32602, `Prompt exceeds ${limit} character limit for ${session.mode} mode.`);
         }
@@ -684,7 +686,7 @@ export function createAcpHandler({
             return respondResult({ stopReason: 'end_turn' });
           }
 
-          const firstTurnDir = session.mode === 'task' && session.turns === 0 && isRealDirectory(session.attachDirectory)
+          const firstTurnDir = isAgenticMode(session.mode) && session.turns === 0 && isRealDirectory(session.attachDirectory)
             ? session.attachDirectory
             : null;
 
