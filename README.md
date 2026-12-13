@@ -65,3 +65,24 @@ node --no-warnings src/cli.mjs status
 # 5. 注册到 T3 Code（保留已有 gemini-mac-gui-acp 并自动备份 settings.json）
 node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
 ```
+
+## 常驻与自愈（launchd）
+
+`daemon` 由 LaunchAgent `com.local.gemini-web-acp.daemon` 托管（plist 在
+`~/Library/LaunchAgents/`），登录即启动，异常退出自动拉起。`KeepAlive` 只配
+`SuccessfulExit=false`，`ThrottleInterval=20`，避免端口占用时形成密集重试。
+
+```bash
+launchctl print gui/$UID/com.local.gemini-web-acp.daemon   # 状态与最近退出码
+launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon   # 托管下的重启方式
+launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon        # 真正停掉（再次 bootstrap 才恢复）
+```
+
+托管模式下进程的事件日志在 `~/Library/Logs/gemini-web-acp/daemon.log`。不能沿用
+`runtime-data/daemon.log`：该路径在 `~/Desktop`，而 launchd 打开 `StandardOutPath`
+时没有 Desktop 的 TCC 授权，会以 `EX_CONFIG (78)` 直接启动失败。手工运行
+`daemon` / `restart-daemon` 时仍写 `runtime-data/daemon.log`。
+
+`stop-daemon` 走的是 `/internal/shutdown` 的干净退出，但 launchd 会在节流窗口后
+把它重新拉起，因此托管期间请用上面的 `bootout` 停、`kickstart` 重启；`restart-daemon`
+会与 launchd 抢同一个端口，托管期间不要使用。
