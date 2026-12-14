@@ -40,6 +40,8 @@
   const tabSessions = new Map();
   const managedTabIds = new Set();
   const keepalivePorts = new Set();
+  let hydrationPromise = null;
+  let hydrationComplete = false;
 
   // Short send-phase mutex queue so two tabs never fight for clipboard/focus during paste+submit,
   // while releasing immediately upon TURN_STAGE='submitted' so multiple tabs generate concurrently!
@@ -109,44 +111,36 @@
       conversationUrl: entry.conversationUrl || null,
       activeTurnId: entry.activeTurnId || null,
       generating: Boolean(entry.generating),
+      allowUrlMigration: Boolean(entry.allowUrlMigration),
     }));
-  }
-
-  async function persistPoolToSessionStorage() {
-    try {
-      if (!chrome.storage?.session) return;
-      await chrome.storage.session.set({
-        managedWindowId,
-        managedPool: snapshotManagedTabs(),
-      });
-    } catch {}
   }
 
   async function hydratePoolFromSessionStorage() {
     try {
       if (!chrome.storage?.session) return;
       const stored = await chrome.storage.session.get(['managedWindowId', 'managedPool']);
-      if (Number.isInteger(stored?.managedWindowId)) {
+      if (managedWindowId === null && Number.isInteger(stored?.managedWindowId)) {
         try {
           await chrome.windows.get(stored.managedWindowId);
-          managedWindowId = stored.managedWindowId;
+          if (managedWindowId === null) managedWindowId = stored.managedWindowId;
         } catch {
-          managedWindowId = null;
+          if (managedWindowId === null) managedWindowId = null;
         }
       }
       if (Array.isArray(stored?.managedPool)) {
         for (const item of stored.managedPool) {
           if (!item?.sessionId || !Number.isInteger(item.tabId)) continue;
+          if (sessionTabs.has(item.sessionId)) continue;
           try {
             const tab = await chrome.tabs.get(item.tabId);
-            if (tab?.id) {
+            if (tab?.id && !sessionTabs.has(item.sessionId)) {
               const rec = {
                 sessionId: item.sessionId,
                 tabId: tab.id,
                 conversationUrl: item.conversationUrl || null,
                 activeTurnId: item.activeTurnId || null,
                 generating: Boolean(item.generating),
-                allowUrlMigration: false,
+                allowUrlMigration: Boolean(item.allowUrlMigration),
                 updatedAt: Date.now(),
               };
               sessionTabs.set(item.sessionId, rec);
@@ -156,6 +150,29 @@
           } catch {}
         }
       }
+    } catch {}
+  }
+
+  function ensurePoolHydrated() {
+    if (!hydrationPromise) {
+      hydrationPromise = Promise.resolve()
+        .then(() => hydratePoolFromSessionStorage())
+        .catch(() => {})
+        .finally(() => {
+          hydrationComplete = true;
+        });
+    }
+    return hydrationPromise;
+  }
+
+  async function persistPoolToSessionStorage() {
+    await ensurePoolHydrated();
+    try {
+      if (!chrome.storage?.session) return;
+      await chrome.storage.session.set({
+        managedWindowId,
+        managedPool: snapshotManagedTabs(),
+      });
     } catch {}
   }
 
@@ -234,8 +251,24 @@
     };
   }
 
+  const BUFFERABLE_WS_TYPES = new Set([
+    'RPC_RESULT',
+    'TAB_URL_MIGRATED',
+    'TAB_CONVERSATION_DRIFT',
+    'TURN_DONE',
+    'TURN_ERROR',
+    'APPROVAL_REQUEST',
+  ]);
+  const pendingWsOutbox = [];
+
   function wsSend(payload) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (payload && BUFFERABLE_WS_TYPES.has(payload.type)) {
+        if (pendingWsOutbox.length >= 32) pendingWsOutbox.shift();
+        pendingWsOutbox.push(payload);
+      }
+      return false;
+    }
     try {
       ws.send(JSON.stringify(payload));
       return true;
@@ -264,6 +297,7 @@
     }
     wsConnecting = true;
     try {
+      await ensurePoolHydrated();
       const { wsUrl, token } = await loadBridgeConfig();
       const targetUrl = token
         ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
@@ -289,6 +323,10 @@
               }
             : {}),
         });
+        while (pendingWsOutbox.length > 0 && ws === socket && socket.readyState === WebSocket.OPEN) {
+          const queued = pendingWsOutbox.shift();
+          wsSend(queued);
+        }
       };
 
       socket.onmessage = (evt) => {
@@ -760,6 +798,7 @@
     const replyErr = (code, error) => wsSend({ type: 'RPC_RESULT', id: rpcId, ok: false, code, error: String(error) });
 
     try {
+      await ensurePoolHydrated();
       if (command === 'ENSURE_TAB') {
         const rec = await ensureSessionTab(payload);
         const dom = await sendTabMessageWithRetry(rec.tabId, {
@@ -982,49 +1021,65 @@
       }
 
       const tabId = sender.tab?.id;
-      const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
 
       if (msg.type === 'GWA_EVENT' && msg.event) {
-        const evt = {
-          ...msg.event,
-          sessionId: msg.event.sessionId || boundSessionId,
-          tabId: tabId || null,
-        };
+        const dispatchGwaEvent = () => {
+          const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
+          const evt = {
+            ...msg.event,
+            sessionId: msg.event.sessionId || boundSessionId,
+            tabId: tabId || null,
+          };
 
-        if (evt.type === 'TURN_STAGE' && evt.stage === 'submitted') {
-          releaseSendMutex(evt.turnId);
-        }
-
-        if (evt.type === 'TURN_DONE' || evt.type === 'TURN_ERROR') {
-          releaseSendMutex(evt.turnId);
-          const rec = evt.sessionId ? sessionTabs.get(evt.sessionId) : null;
-          if (rec && (!evt.turnId || !rec.activeTurnId || rec.activeTurnId === evt.turnId)) {
-            rec.generating = false;
-            rec.activeTurnId = null;
-            if (isExpectedConversationMigration(rec, evt.conversationUrl)) {
-              rec.conversationUrl = evt.conversationUrl;
-            }
-            rec.allowUrlMigration = false;
-            rec.updatedAt = Date.now();
-            void persistPoolToSessionStorage();
+          if (evt.type === 'TURN_STAGE' && evt.stage === 'submitted') {
+            releaseSendMutex(evt.turnId);
           }
-        }
 
-        wsSend(evt);
+          if (evt.type === 'TURN_DONE' || evt.type === 'TURN_ERROR') {
+            releaseSendMutex(evt.turnId);
+            const rec = evt.sessionId ? sessionTabs.get(evt.sessionId) : null;
+            if (rec && (!evt.turnId || !rec.activeTurnId || rec.activeTurnId === evt.turnId)) {
+              rec.generating = false;
+              rec.activeTurnId = null;
+              if (isExpectedConversationMigration(rec, evt.conversationUrl)) {
+                rec.conversationUrl = evt.conversationUrl;
+              }
+              rec.allowUrlMigration = false;
+              rec.updatedAt = Date.now();
+              void persistPoolToSessionStorage();
+            }
+          }
+
+          wsSend(evt);
+        };
+        if (hydrationComplete) {
+          dispatchGwaEvent();
+        } else {
+          void ensurePoolHydrated().then(dispatchGwaEvent);
+        }
         sendResponse({ ok: true });
         return false;
       }
 
-      if (msg.type === 'AA_EVENT' && boundSessionId) {
-        const rec = sessionTabs.get(boundSessionId);
-        wsSend({
-          type: 'AA_APPROVED',
-          sessionId: boundSessionId,
-          turnId: rec?.activeTurnId || null,
-          label: msg.text || 'Allow',
-          count: msg.stats?.clicks || 1,
-          ts: Date.now(),
-        });
+      if (msg.type === 'AA_EVENT') {
+        const dispatchAaEvent = () => {
+          const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
+          if (!boundSessionId) return;
+          const rec = sessionTabs.get(boundSessionId);
+          wsSend({
+            type: 'AA_APPROVED',
+            sessionId: boundSessionId,
+            turnId: rec?.activeTurnId || null,
+            label: msg.text || 'Allow',
+            count: msg.stats?.clicks || 1,
+            ts: Date.now(),
+          });
+        };
+        if (hydrationComplete) {
+          dispatchAaEvent();
+        } else {
+          void ensurePoolHydrated().then(dispatchAaEvent);
+        }
         sendResponse({ ok: true });
         return false;
       }
@@ -1032,7 +1087,7 @@
       return false;
     });
 
-    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const handleTabUpdated = (tabId, changeInfo, tab) => {
       if (!managedTabIds.has(tabId)) return;
       const sessionId = tabSessions.get(tabId);
       if (!sessionId) return;
@@ -1065,9 +1120,17 @@
         conversationUrl: cleanUrl,
         title: tab?.title || null,
       });
+    };
+
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (hydrationComplete) {
+        handleTabUpdated(tabId, changeInfo, tab);
+      } else {
+        void ensurePoolHydrated().then(() => handleTabUpdated(tabId, changeInfo, tab));
+      }
     });
 
-    chrome.tabs.onRemoved.addListener((tabId) => {
+    const handleTabRemoved = (tabId) => {
       if (!managedTabIds.has(tabId)) return;
       managedTabIds.delete(tabId);
       const sessionId = tabSessions.get(tabId);
@@ -1086,6 +1149,14 @@
           code: 'ERR_TAB_CLOSED',
           detail: 'Managed Gemini Web tab was closed while generating.',
         });
+      }
+    };
+
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      if (hydrationComplete) {
+        handleTabRemoved(tabId);
+      } else {
+        void ensurePoolHydrated().then(() => handleTabRemoved(tabId));
       }
     });
 
@@ -1119,7 +1190,7 @@
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
     installChromeListeners();
-    hydratePoolFromSessionStorage().finally(() => {
+    ensurePoolHydrated().finally(() => {
       ensureRotationLoop();
       void reinjectOpenGeminiTabs();
       void connectWebSocket();
@@ -1131,6 +1202,7 @@
     tabSessions,
     managedTabIds,
     keepalivePorts,
+    ensurePoolHydrated,
     parseConversationId,
     isBlankNewChatUrl,
     computeReconnectDelayMs,

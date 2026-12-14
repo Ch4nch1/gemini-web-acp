@@ -230,3 +230,183 @@ test('GWA-CE-002: Google Search/URL shells unwrap encodeURI subagent t3-thread (
     assert.equal(dom.unwrapGoogleWrappedUrl(`${gSearch}?q=${q}`), null);
   }
 });
+
+test('GWA-CE-003: MV3 Service Worker wakeup gates WebSocket, QUERY_TURN_STATE, storage writes, and Turn-1 URL migration behind hydrationPromise', async () => {
+  const appHome = ['https:', '', 'gemini.google.com', 'app'].join('/');
+  const wsLoopback = ['ws:', '', '127.0.0.1:18769', 'ws', 'extension'].join('/');
+  const urlTurn1Migrated = `${appHome}/conv_turn1_migrated`;
+  const urlTurn7Existing = `${appHome}/conv_turn7_existing`;
+
+  const tabs = new Map([
+    [21, { id: 21, windowId: 1, url: urlTurn7Existing, status: 'complete', title: 'Turn 7' }],
+    [22, { id: 22, windowId: 1, url: appHome, status: 'complete', title: 'New Chat' }],
+  ]);
+  const onConnectListeners = [];
+  const onAlarmListeners = [];
+  const onUpdatedListeners = [];
+  const sessionWrites = [];
+  const wsFrames = [];
+  let activeSocket = null;
+  let wsConstructCount = 0;
+
+  let releaseHydration;
+  const hydrationGate = new Promise((resolveGate) => {
+    releaseHydration = resolveGate;
+  });
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    constructor() {
+      wsConstructCount += 1;
+      activeSocket = this;
+      this.readyState = FakeWebSocket.OPEN;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) { wsFrames.push(JSON.parse(String(raw))); }
+    close() { this.readyState = FakeWebSocket.CLOSED; }
+  }
+
+  const persistedSessionState = {
+    managedWindowId: 1,
+    managedPool: [
+      {
+        sessionId: 'sess_turn7',
+        tabId: 21,
+        conversationUrl: urlTurn7Existing,
+        activeTurnId: 'turn_7',
+        generating: true,
+        allowUrlMigration: false,
+      },
+      {
+        sessionId: 'sess_turn1',
+        tabId: 22,
+        conversationUrl: appHome,
+        activeTurnId: 'turn_1',
+        generating: true,
+        allowUrlMigration: true,
+      },
+    ],
+  };
+
+  const chromeMock = {
+    runtime: {
+      id: 'test-ext-id',
+      getURL: (p) => p,
+      onMessage: { addListener() {} },
+      onInstalled: { addListener() {} },
+      onConnect: { addListener(fn) { onConnectListeners.push(fn); } },
+    },
+    storage: {
+      local: { async get() { return { wsUrl: wsLoopback, token: 't' }; } },
+      session: {
+        async get() {
+          await hydrationGate;
+          return persistedSessionState;
+        },
+        async set(payload) {
+          sessionWrites.push(payload);
+        },
+      },
+    },
+    alarms: {
+      create() {},
+      onAlarm: { addListener(fn) { onAlarmListeners.push(fn); } },
+    },
+    windows: {
+      async get(id) { return { id }; },
+      async getAll() { return [{ id: 1, tabs: [...tabs.values()] }]; },
+    },
+    scripting: { async executeScript() {} },
+    tabs: {
+      onUpdated: {
+        addListener(fn) { onUpdatedListeners.push(fn); },
+        removeListener() {},
+      },
+      onRemoved: { addListener() {} },
+      async get(id) { return tabs.get(id); },
+      async query() { return [...tabs.values()]; },
+      async update(id, patch) { Object.assign(tabs.get(id), patch); return tabs.get(id); },
+      async sendMessage(_tabId, msg) {
+        if (msg?.type === 'GWA_TURN_STATE') {
+          return {
+            ok: true,
+            status: 'completed',
+            finalText: 'Recovered turn 7 answer',
+            conversationUrl: urlTurn7Existing,
+            title: 'Turn 7',
+          };
+        }
+        return { ok: true };
+      },
+    },
+  };
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => ({ unref() {} }),
+    clearInterval,
+    Date,
+    Math,
+    WebSocket: FakeWebSocket,
+    fetch: async () => ({ ok: false }),
+    navigator: { userAgent: 'test' },
+    chrome: chromeMock,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(readFileSync(join(extensionDir(), 'background.js'), 'utf8'), sandbox, { filename: 'background.js' });
+  const bg = sandbox.GeminiWebAcpBackground;
+
+  // Simulate immediate MV3 wakeup triggers firing BEFORE chrome.storage.session.get resolves:
+  const portMessageListeners = [];
+  for (const fn of onConnectListeners) {
+    fn({
+      name: 'gwa-keepalive',
+      onMessage: { addListener(cb) { portMessageListeners.push(cb); } },
+      onDisconnect: { addListener() {} },
+    });
+  }
+  for (const cb of portMessageListeners) cb({ ping: true });
+  for (const fn of onAlarmListeners) fn({ name: 'gwa-ws-keepalive' });
+
+  // Also queue an early QUERY_TURN_STATE RPC and a Turn-1 tab URL migration while hydration is still blocked:
+  const earlyQueryPromise = bg.handleRpcCommand('rpc-early', 'QUERY_TURN_STATE', {
+    sessionId: 'sess_turn7',
+    turnId: 'turn_7',
+  });
+  tabs.get(22).url = urlTurn1Migrated;
+  for (const fn of onUpdatedListeners) fn(22, { url: urlTurn1Migrated }, tabs.get(22));
+
+  await new Promise((r) => setTimeout(r, 15));
+  // WebSocket must NOT open prematurely with an empty managedTabs pool, and empty state must never clobber session storage
+  assert.equal(wsConstructCount, 0);
+  assert.equal(sessionWrites.length, 0);
+
+  // Release chrome.storage.session hydration
+  releaseHydration();
+  await earlyQueryPromise;
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(wsConstructCount, 1);
+  assert.ok(activeSocket);
+  const hello = wsFrames.find((f) => f.type === 'HELLO');
+  assert.ok(hello);
+  assert.equal(hello.managedTabs.length, 2);
+
+  // Early QUERY_TURN_STATE resolved to the hydrated tab instead of `no_bound_tab`
+  const rpcReply = wsFrames.find((f) => f.type === 'RPC_RESULT' && f.id === 'rpc-early');
+  assert.ok(rpcReply);
+  assert.equal(rpcReply.ok, true);
+  assert.equal(rpcReply.result.status, 'completed');
+  assert.equal(rpcReply.result.finalText, 'Recovered turn 7 answer');
+
+  // Turn-1 allowUrlMigration survived SW restart and accepted the expected /app -> /app/<id> migration without drift
+  assert.equal(bg.sessionTabs.get('sess_turn1').conversationUrl, urlTurn1Migrated);
+  assert.equal(bg.sessionTabs.get('sess_turn1').allowUrlMigration, false);
+  assert.equal(wsFrames.some((f) => f.type === 'TAB_CONVERSATION_DRIFT'), false);
+  assert.equal(wsFrames.some((f) => f.type === 'TAB_URL_MIGRATED' && f.sessionId === 'sess_turn1'), true);
+});
