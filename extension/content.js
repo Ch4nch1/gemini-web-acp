@@ -234,6 +234,7 @@
   }
 
   const DENY_LABEL_RE = /\b(deny|decline|reject|cancel|don'?t\s*allow|never)\b|(拒绝|取消|不允许|不要允许)/i;
+  const ALLOW_ONCE_LABEL_RE = /^(?:allow once|allow this time|允许一次|仅允许一次|只允许一次|本次允许)$/i;
 
   function cardFingerprint(card) {
     return String(normText(card.innerText || card.textContent || '').slice(0, 400)).slice(0, 120);
@@ -264,7 +265,7 @@
     const cards = getVisibleConfirmationCards();
     if (cards.length === 0) return null;
     const card = cards[cards.length - 1];
-    if (expectedFingerprint && cardFingerprint(card) !== expectedFingerprint) return null;
+    if (typeof expectedFingerprint !== 'string' || !expectedFingerprint || cardFingerprint(card) !== expectedFingerprint) return null;
     return card;
   }
 
@@ -281,11 +282,11 @@
     if (!card) return { clicked: false, reason: 'card_changed' };
     const scope = card.querySelector('.button-group') || card;
     const labelled = Array.from(scope.querySelectorAll('button'))
-      .filter((b) => isCssVisible(b) && !b.disabled)
+      .filter((b) => isCssVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true')
       .map((b) => ({ button: b, label: normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '') }))
       .filter((entry) => entry.label);
     const target = allow
-      ? labelled.filter((entry) => !DENY_LABEL_RE.test(entry.label)).pop()
+      ? labelled.find((entry) => ALLOW_ONCE_LABEL_RE.test(entry.label))
       : labelled.find((entry) => DENY_LABEL_RE.test(entry.label));
     if (!target) return { clicked: false, reason: allow ? 'no_allow_button' : 'no_deny_button' };
     dispatchRealClick(target.button);
@@ -2122,6 +2123,10 @@
       }
 
       if (msg.type === 'GWA_APPROVE_CARD' || msg.type === 'GWA_REJECT_CARD') {
+        if (!activeTurn || !msg.turnId || activeTurn.turnId !== msg.turnId) {
+          sendResponse({ clicked: false, reason: 'turn_changed' });
+          return false;
+        }
         sendResponse(clickConfirmationCard({
           allow: msg.type === 'GWA_APPROVE_CARD' && msg.allow !== false,
           fingerprint: msg.fingerprint || '',

@@ -1234,6 +1234,18 @@ test('a card with only a deny button is never clicked for allow and reports noth
   assert.equal(onlyDeny.clicked, undefined);
 });
 
+test('allow once never clicks an always-allow or unrecognized button', () => {
+  const { dom, body } = loadContentEngine();
+  const always = h('button', {}, ['Always allow']);
+  always.onclick = () => { always.clicked = true; };
+  body.appendChild(h('remy-confirmation-card-v2', {}, [h('div', { class: 'button-group' }, [h('button', {}, ['Deny']), always])]));
+  const card = dom.describeConfirmationCards();
+  const result = dom.clickConfirmationCard({ allow: true, fingerprint: card.fingerprint });
+  assert.equal(result.clicked, false);
+  assert.equal(result.reason, 'no_allow_button');
+  assert.equal(always.clicked, undefined);
+});
+
 test('a rewritten thought emits only from the changed line boundary without splitting words or repeating prior lines', () => {
   const { dom } = loadContentEngine();
   const first = 'Initiated a request.\nListing your T3 projects to locate';
@@ -1270,6 +1282,7 @@ test('a stale card fingerprint never clicks, and a deny click picks a deny butto
   assert.equal(stale.clicked, false);
   assert.equal(stale.reason, 'card_changed');
   assert.equal(allow.clicked, undefined);
+  assert.equal(dom.clickConfirmationCard({ allow: true }).clicked, false);
 
   const rejected = dom.clickConfirmationCard({ allow: false, fingerprint: fp });
   assert.equal(rejected.clicked, true);
