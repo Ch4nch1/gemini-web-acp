@@ -904,6 +904,10 @@ export function createAcpHandler({
         const signal = connectionSignal ? AbortSignal.any([controller.signal, connectionSignal]) : controller.signal;
         const { promise: settled, resolve: resolveSettled } = Promise.withResolvers();
         const taskId = `acp-${sessionId.slice(0, 8)}-${randomUUID().slice(0, 8)}`;
+        // One assistant message id per turn keeps streamed chunks and the final tail in
+        // one T3 item even if a late thought chunk arrives mid-stream.
+        const assistantMessageId = `msg-${taskId}`;
+        const thoughtMessageId = `thought-${taskId}`;
         activeTurns.set(sessionId, { taskId, controller, settled });
 
         try {
@@ -965,6 +969,7 @@ export function createAcpHandler({
               } else if (evt.type === 'thought_delta' && typeof evt.delta === 'string' && evt.delta) {
                 sendNotification(sessionId, {
                   sessionUpdate: 'agent_thought_chunk',
+                  messageId: thoughtMessageId,
                   content: { type: 'text', text: evt.delta },
                 });
               } else if (evt.type === 'tool_start') {
@@ -1003,6 +1008,7 @@ export function createAcpHandler({
                 streamedText += evt.delta;
                 sendNotification(sessionId, {
                   sessionUpdate: 'agent_message_chunk',
+                  messageId: assistantMessageId,
                   content: { type: 'text', text: evt.delta },
                 });
               } else if (evt.type === 'terminal') {
@@ -1039,6 +1045,7 @@ export function createAcpHandler({
           if (remaining || streamedText.length === 0) {
             sendNotification(sessionId, {
               sessionUpdate: 'agent_message_chunk',
+              messageId: assistantMessageId,
               content: { type: 'text', text: remaining },
             });
           }
