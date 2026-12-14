@@ -1206,6 +1206,17 @@
     }
   }
 
+  // Gemini rewrites a thought line while it streams. A pure append is a delta; any other
+  // change is a replacement, so a shared prefix never splits a word (`locate|enda`).
+  function computeThoughtUpdate(previous, next) {
+    const prev = String(previous || '');
+    const cur = String(next || '');
+    if (!cur || cur === prev) return { delta: '', replace: false };
+    if (!prev) return { delta: cur, replace: false };
+    if (cur.startsWith(prev)) return { delta: cur.slice(prev.length), replace: false };
+    return { delta: cur, replace: true };
+  }
+
   function extractThinkingText(container) {
     if (!container) return '';
     const parts = [];
@@ -1814,20 +1825,17 @@
           if (targetResp) {
             const thought = extractThinkingText(targetResp);
             if (thought && thought !== lastThought) {
-              let tDelta = '';
-              if (thought.startsWith(lastThought)) {
-                tDelta = thought.slice(lastThought.length);
-              } else {
-                let p = 0;
-                const maxP = Math.min(lastThought.length, thought.length);
-                while (p < maxP && lastThought.charCodeAt(p) === thought.charCodeAt(p)) p += 1;
-                tDelta = thought.slice(p);
-                if (lastThought && tDelta && !tDelta.startsWith('\n')) tDelta = `\n${tDelta}`;
-              }
+              const update = computeThoughtUpdate(lastThought, thought);
               lastThought = thought;
               lastChangeAt = Date.now();
-              if (tDelta) {
-                emitEvent({ type: 'THOUGHT_DELTA', turnId, delta: tDelta, fullThought: thought });
+              if (update.delta) {
+                emitEvent({
+                  type: 'THOUGHT_DELTA',
+                  turnId,
+                  delta: update.delta,
+                  fullThought: thought,
+                  replace: update.replace,
+                });
               }
             }
 
@@ -2053,6 +2061,7 @@
     domToMarkdown,
     extractResponseMarkdown,
     extractThinkingText,
+    computeThoughtUpdate,
     describeConfirmationCards,
     clickConfirmationCard,
     autoExpandThoughtsIfCollapsed,

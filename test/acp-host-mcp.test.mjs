@@ -894,3 +894,51 @@ test('streamed assistant chunks and the final tail share one messageId across la
     input.end();
   }
 });
+
+test('a replaced thought starts a new thought segment; appended thoughts keep one id', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  const events = [
+    { type: 'thought_delta', delta: 'first' },
+    { type: 'thought_delta', delta: ' more' },
+    { type: 'thought_delta', delta: 'rewritten', replace: true },
+    { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'ok' } },
+  ];
+  const backend = {
+    async createSession() { return { ok: true }; },
+    async updateSession() {},
+    async closeSession() {},
+    async getSession() { return null; },
+    async submitTask() {},
+    async cancelTask() {},
+    async answerToolPermission() { return { ok: true }; },
+    async *streamTaskEvents() {
+      for (const evt of events) yield evt;
+    },
+  };
+  const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+  const inRl = pump(handle, input);
+  try {
+    await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    handle({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+    const sess = await peer.next((m) => m.id === 2);
+    await handle({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: { sessionId: sess.result.sessionId, prompt: [{ type: 'text', text: 'go' }] },
+    });
+    const thoughts = peer.lines
+      .filter((m) => m.method === 'session/update' && m.params.update.sessionUpdate === 'agent_thought_chunk')
+      .map((m) => m.params.update);
+    assert.equal(thoughts.length, 3);
+    assert.equal(thoughts[0].messageId, thoughts[1].messageId);
+    assert.notEqual(thoughts[1].messageId, thoughts[2].messageId);
+    assert.equal(thoughts[2].content.text, 'rewritten');
+  } finally {
+    inRl.close();
+    peer.close();
+    input.end();
+  }
+});

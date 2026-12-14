@@ -667,7 +667,11 @@ export class WebTaskCoordinator {
         },
         onThought: (evt) => {
           if (typeof evt.delta === 'string' && evt.delta) {
-            this.emitTaskEvent(taskId, { type: 'thought_delta', delta: evt.delta });
+            this.emitTaskEvent(taskId, {
+              type: 'thought_delta',
+              delta: evt.delta,
+              ...(evt.replace ? { replace: true } : {}),
+            });
           }
         },
         resolve: (val) => {

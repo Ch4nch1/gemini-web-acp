@@ -68,7 +68,7 @@
 
 两个从 `38e1988` 分叉的并行分支已完成逐项人工合入与全量契约校验：
 
-1. **完整保留 `feat/t3-acp-mcp` (`39348b9`) 的全部增量能力**：思考文本 `Gemini 说` 内联说话人标签剥离（`bca96fe`）、`session/load` 立即调用 `backend.updateSession(sessionId, { mcpServers })` 热重挂（`ac29fbc`）、无 WebCodex 项目目录时依然注入宿主 MCP 工具提示词、页面原生 `remy-confirmation-card-v2` 确认卡片宿主审批路由（`a9d1e5b`）、以及同轮流式文本/思考块稳定 `messageId` 与行内反引号不收缩修复（`39348b9`）。
+1. **完整保留 `feat/t3-acp-mcp` (`c5f343f`) 的全部增量能力**：思考文本 `Gemini 说` 内联说话人标签剥离（`bca96fe`）、`session/load` 立即调用 `backend.updateSession(sessionId, { mcpServers })` 热重挂（`ac29fbc`）、无 WebCodex 项目目录时依然注入宿主 MCP 工具提示词、页面原生 `remy-confirmation-card-v2` 确认卡片宿主审批路由（`a9d1e5b`）、同轮流式文本稳定 `messageId` 与行内反引号不收缩修复（`39348b9`）、以及思考流改写按 `replace` 分段不切碎英文单词（`c5f343f`）。
 2. **完整保留 `feat/thin-host-pipes` (`9a28365`) 的三条极薄管道与反假绿加固**：`matchesManagedBrowserProcessInfo` 纯谓词无条件反例单测、严格嵌套 `RequestPermissionResponse`（扁平负载一律 fail-closed）、`allow_once` / `allow_always` / `reject_once` 三选项、WebCodex `kind` + 未折叠软链 `locations` 映射、`readOnlyHint` 免审、以及 Pipe 2 多模态图片输入与 MCP 截图自动视觉回传（`f566a05`）。
 3. **清理重复 API 别名**：按交接清单删除了冗余的 `answerHostToolPermission` / `requestHostToolPermission`，统一收敛至单一的 `answerToolPermission` / `requestToolPermission`。
 
@@ -83,7 +83,7 @@
 | 宿主 Stdio MCP 挂载与恢复 | `test/mcp-stdio.test.mjs` + `test/acp-host-mcp.test.mjs` 真实子进程 JSON-RPC 握手、`readOnlyHint` 免审、密钥脱敏、`session/load` 重挂载、无 WebCodex 项目时独立注入 | 在 T3 Code 线程内调用 `t3_project_list`、`t3_worktree_status` 或 `delegate_task` |
 | 多模态图片输入与 MCP 截图回传 | `extractPromptPayload` 正反例、端到端 `preview_snapshot` 截图二次回传断言、`content.js` `DataTransfer` 粘贴 + `<input type="file">` 兜底 + Spinner 等待 + `ERR_IMAGE_UPLOAD_FAILED` 熔断 | `launchctl kickstart` 重启守护进程并刷新 Chrome 158 扩展后，在 T3 Code 发送带截图提问，确认 Gemini Web 输入框出现缩略图且回复准确描述图片内容 |
 
-宿主机非沙箱全绿回归与 `launchd` 托管重启命令（预期 `70 pass, 0 skipped, 0 fail`）：
+宿主机非沙箱全绿回归与 `launchd` 托管重启命令（预期 `72 pass, 0 skipped, 0 fail`）：
 
 ```bash
 cd /Users/example/Desktop/gemini-web-acp

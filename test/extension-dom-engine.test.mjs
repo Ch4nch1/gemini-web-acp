@@ -1199,3 +1199,18 @@ test('a card with only a deny button is never clicked and reports nothing', () =
   assert.equal(clicked.clicked, false);
   assert.equal(onlyDeny.clicked, undefined);
 });
+
+test('a rewritten thought is a replacement, not a delta split inside a word', () => {
+  const { dom } = loadContentEngine();
+  // Gemini streamed "Listing your T3 projects to locate" then rewrote the line.
+  const first = 'Initiated a request.\nListing your T3 projects to locate';
+  const second = 'Initiated a request.\nListing your T3 projects to locate benda and local test samples';
+  const appended = dom.computeThoughtUpdate(first, second);
+  assert.equal(appended.replace, false);
+  assert.equal(`${first}${appended.delta}`, second);
+
+  const rewritten = dom.computeThoughtUpdate(second, 'Initiated a request.\nListing projects in benda, .agents, and samples');
+  assert.equal(rewritten.replace, true);
+  assert.equal(rewritten.delta, 'Initiated a request.\nListing projects in benda, .agents, and samples');
+  assert.ok(!rewritten.delta.startsWith('enda'));
+});

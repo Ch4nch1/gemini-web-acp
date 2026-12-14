@@ -908,6 +908,7 @@ export function createAcpHandler({
         // one T3 item even if a late thought chunk arrives mid-stream.
         const assistantMessageId = `msg-${taskId}`;
         const thoughtMessageId = `thought-${taskId}`;
+        let thoughtSegment = 0;
         activeTurns.set(sessionId, { taskId, controller, settled });
 
         try {
@@ -967,9 +968,12 @@ export function createAcpHandler({
                   windowTitle: evt.windowTitle || null,
                 });
               } else if (evt.type === 'thought_delta' && typeof evt.delta === 'string' && evt.delta) {
+                // A rewritten thought starts a new thought item, so T3 never appends a
+                // replacement to the earlier text and a word is never split.
+                if (evt.replace) thoughtSegment += 1;
                 sendNotification(sessionId, {
                   sessionUpdate: 'agent_thought_chunk',
-                  messageId: thoughtMessageId,
+                  messageId: `${thoughtMessageId}-${thoughtSegment}`,
                   content: { type: 'text', text: evt.delta },
                 });
               } else if (evt.type === 'tool_start') {
