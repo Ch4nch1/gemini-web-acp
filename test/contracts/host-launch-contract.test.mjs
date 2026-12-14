@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -24,6 +24,7 @@ import {
   buildChromiumLaunchArgs,
   detectChromiumTarget,
   isExtensionInstalledInProfile,
+  matchesManagedBrowserProcessInfo,
   readProfileSingletonLockPid,
   verifyManagedBrowserProcess,
 } from '../../src/browser.mjs';
@@ -49,7 +50,44 @@ test('a live non-browser SingletonLock PID is never treated as a managed browser
   }
 });
 
-test('process identity requires the recorded executable, profile, and process group', async () => {
+test('matchesManagedBrowserProcessInfo enforces executable, exact user-data-dir boundary, pgid, and main-process rules', () => {
+  const exe = '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+  const profile = '/Users/test/runtime data/browser-slots/default';
+  const meta = { pid: 4242, pgid: 4242, profileDir: profile, executable: exe };
+  const mainCmd = `${exe} --user-data-dir=${profile} --no-first-run https://gemini.google.com/app`;
+
+  assert.equal(matchesManagedBrowserProcessInfo(meta, { pid: 4242, pgid: 4242, command: mainCmd }, profile), true);
+  // Prefix collision (--user-data-dir=/.../default-other) must fail closed
+  assert.equal(
+    matchesManagedBrowserProcessInfo(meta, {
+      pid: 4242,
+      pgid: 4242,
+      command: `${exe} --user-data-dir=${profile}-other --no-first-run`,
+    }, profile),
+    false,
+  );
+  // Renderer / GPU helper child process with --type= must never be mistaken for main browser process
+  assert.equal(
+    matchesManagedBrowserProcessInfo(meta, {
+      pid: 4242,
+      pgid: 4242,
+      command: `${mainCmd} --type=renderer`,
+    }, profile),
+    false,
+  );
+  // Mismatched PGID, executable, PID, or profileDirOverride must fail closed
+  assert.equal(matchesManagedBrowserProcessInfo({ ...meta, pgid: 9999 }, { pid: 4242, pgid: 4242, command: mainCmd }, profile), false);
+  assert.equal(matchesManagedBrowserProcessInfo({ ...meta, executable: `${exe}-other` }, { pid: 4242, pgid: 4242, command: mainCmd }, profile), false);
+  assert.equal(matchesManagedBrowserProcessInfo(meta, { pid: 4243, pgid: 4242, command: mainCmd }, profile), false);
+  assert.equal(matchesManagedBrowserProcessInfo(meta, { pid: 4242, pgid: 4242, command: mainCmd }, `${profile}-2`), false);
+});
+
+test('process identity requires the recorded executable, profile, and process group via live ps probe', async (t) => {
+  const psProbe = spawnSync('ps', ['-p', String(process.pid), '-o', 'pid='], { encoding: 'utf8' });
+  if (psProbe.status !== 0) {
+    t.skip('/bin/ps process table inspection blocked by OS sandbox');
+    return;
+  }
   const profile = mkdtempSync(join(tmpdir(), 'gwa identity '));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', `--user-data-dir=${profile}`], { stdio: 'ignore', detached: true });
   try {

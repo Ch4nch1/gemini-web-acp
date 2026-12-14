@@ -247,6 +247,31 @@ function inspectProcess(pid) {
   };
 }
 
+export function matchesManagedBrowserProcessInfo(meta, info, profileDirOverride = null) {
+  const profileDir = profileDirOverride || meta?.profileDir;
+  if (!profileDir || (profileDirOverride && meta?.profileDir !== profileDirOverride)) {
+    return false;
+  }
+  if (!meta || !Number.isInteger(meta.pid) || meta.pid <= 1 || !info || typeof info.command !== 'string') {
+    return false;
+  }
+  if (Number.isInteger(info.pid) && info.pid !== meta.pid) {
+    return false;
+  }
+  const flag = `--user-data-dir=${profileDir}`;
+  const pos = info.command.indexOf(flag);
+  const exactProfile = pos >= 0 && (pos === 0 || /\s/.test(info.command[pos - 1])) &&
+    (pos + flag.length === info.command.length || /\s/.test(info.command[pos + flag.length]));
+  const exactExecutable = typeof meta.executable === 'string' && meta.executable.length > 0 &&
+    info.command.startsWith(`${meta.executable} `);
+  return Boolean(
+    exactExecutable &&
+    exactProfile &&
+    (!meta.pgid || info.pgid === meta.pgid) &&
+    !/\s--type=/.test(info.command),
+  );
+}
+
 // Based on Krittof/gemini-web-bridge-cli (MIT) mac_proc.py.
 // A lock alone does not establish process ownership.
 export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
@@ -256,16 +281,8 @@ export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
   }
   if (meta && Number.isInteger(meta.pid) && meta.pid > 1) {
     const info = inspectProcess(meta.pid);
-    if (info) {
-      const flag = `--user-data-dir=${profileDir}`;
-      const pos = info.command.indexOf(flag);
-      const exactProfile = pos >= 0 && (pos === 0 || /\s/.test(info.command[pos - 1])) &&
-        (pos + flag.length === info.command.length || /\s/.test(info.command[pos + flag.length]));
-      const exactExecutable = typeof meta.executable === 'string' && meta.executable.length > 0 &&
-        info.command.startsWith(`${meta.executable} `);
-      if (exactExecutable && exactProfile && (!meta.pgid || info.pgid === meta.pgid) && !/\s--type=/.test(info.command)) {
-        return { alive: true, ...info };
-      }
+    if (info && matchesManagedBrowserProcessInfo(meta, info, profileDirOverride)) {
+      return { alive: true, ...info };
     }
   }
   // A lock or a partial command match is not sufficient to signal a process.

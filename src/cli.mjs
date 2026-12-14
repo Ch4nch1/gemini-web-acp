@@ -69,6 +69,25 @@ export function ensureCliExecutable(filePath = CLI_PATH) {
 const ORCA_VALUE_FLAGS = new Set(['--approval-mode', '--model', '-m', '--policy', '--admin-policy', '-e', '--extensions']);
 const ORCA_BOOL_FLAGS = new Set(['--yolo', '-y', '--sandbox', '-s', '--skip-trust', '--debug', '-d']);
 
+export function resolveAcpApprovalMode(passthrough = []) {
+  if (!Array.isArray(passthrough)) return 'default';
+  let mode = 'default';
+  for (let i = 0; i < passthrough.length; i += 1) {
+    const tok = String(passthrough[i] || '').trim();
+    if (tok === '--yolo' || tok === '-y') return 'yolo';
+    let rawVal = '';
+    if (tok.startsWith('--approval-mode=')) {
+      rawVal = tok.slice('--approval-mode='.length).trim().toLowerCase();
+    } else if (tok === '--approval-mode' && i + 1 < passthrough.length) {
+      rawVal = String(passthrough[i + 1] || '').trim().toLowerCase();
+      i += 1;
+    }
+    if (rawVal === 'yolo') return 'yolo';
+    if (rawVal === 'auto_edit' || rawVal === 'auto-edit') mode = 'auto-edit';
+  }
+  return mode;
+}
+
 export function classifyCliInvocation(argv) {
   if (argv.includes('--help') || argv.includes('-h')) return { mode: 'help' };
   if (argv.includes('--version') || argv.includes('-v')) {
@@ -87,7 +106,10 @@ export function classifyCliInvocation(argv) {
   if (first === 'status') return { mode: 'status', args: argv.slice(1) };
   if (first === 'quota') return { mode: 'quota', args: argv.slice(1) };
   if (first === 'models') return { mode: 'models', args: argv.slice(1) };
-  if (first === 'acp') return { mode: 'acp', hostHint: 't3code', passthrough: argv.slice(1) };
+  if (first === 'acp') {
+    const passthrough = argv.slice(1);
+    return { mode: 'acp', hostHint: 't3code', passthrough, approvalMode: resolveAcpApprovalMode(passthrough) };
+  }
 
   let hasAcpFlag = false;
   const passthrough = [];
@@ -112,7 +134,9 @@ export function classifyCliInvocation(argv) {
     return { mode: 'unknown', unknownArg: token };
   }
 
-  if (hasAcpFlag) return { mode: 'acp', hostHint: 'orca', passthrough };
+  if (hasAcpFlag) {
+    return { mode: 'acp', hostHint: 'orca', passthrough, approvalMode: resolveAcpApprovalMode(passthrough) };
+  }
   return { mode: 'help' };
 }
 
@@ -295,7 +319,7 @@ if (isCliEntryPoint(process.argv[1])) {
     }
   } else if (parsed.mode === 'acp') {
     const { serveAcp } = await import('./acp.mjs');
-    await serveAcp();
+    await serveAcp({ approvalMode: parsed.approvalMode });
   } else if (parsed.mode === 'host-mcp') {
     const { serveHostMcp } = await import('./host-mcp.mjs');
     serveHostMcp();

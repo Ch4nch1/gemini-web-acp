@@ -1,6 +1,8 @@
+import { isAbsolute, sep } from 'node:path';
 import { isPlainObject } from './constants.mjs';
 
 export const VALID_MODES = new Set(['task', 'plan', 'chat']);
+export const VALID_APPROVAL_MODES = new Set(['default', 'auto-edit', 'yolo']);
 
 export function isAgenticMode(mode) {
   return mode === 'task' || mode === 'plan';
@@ -18,6 +20,114 @@ export const READ_ONLY_WEBCODEX_TOOLS = new Set([
 
 export function isReadOnlyWebCodexTool(toolName) {
   return READ_ONLY_WEBCODEX_TOOLS.has(String(toolName || '').trim());
+}
+
+// Matches T3 Code clientPolicy.ts resolveAcpPermissionPath: joins relative paths to cwd
+// without lexical `..` collapsing so host `realpathSync.native` catches symlink escapes.
+export function resolvePermissionLocationPath(rawPath, cwd = null) {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (isAbsolute(trimmed)) return trimmed;
+  if (typeof cwd !== 'string' || !cwd.trim()) return null;
+  const cleanCwd = cwd.trim();
+  return `${cleanCwd}${cleanCwd.endsWith(sep) ? '' : sep}${trimmed}`;
+}
+
+export function describeToolCall({
+  name,
+  args,
+  cwd = null,
+  mcpServer = null,
+  mcpTool = null,
+  readOnly = false,
+} = {}) {
+  const toolName = String(name || '').trim();
+  const safeArgs = isPlainObject(args) ? args : {};
+
+  if (mcpServer && mcpTool) {
+    return {
+      kind: readOnly ? 'read' : 'other',
+      title: `${mcpTool} (${mcpServer} MCP Server)`,
+      locations: undefined,
+      _meta: { serverId: mcpServer, toolName: mcpTool },
+    };
+  }
+
+  const locations = [];
+  const seenPaths = new Set();
+  const pushLoc = (raw) => {
+    const resolved = resolvePermissionLocationPath(raw, cwd);
+    if (!resolved || seenPaths.has(resolved)) return;
+    seenPaths.add(resolved);
+    locations.push({ path: resolved });
+  };
+
+  if (toolName === 'read_files') {
+    const items = Array.isArray(safeArgs.items) ? safeArgs.items : [];
+    let firstRaw = '';
+    for (const item of items) {
+      const raw = isPlainObject(item) ? (item.path ?? item.file_path) : item;
+      if (!firstRaw && typeof raw === 'string' && raw.trim()) firstRaw = raw.trim();
+      pushLoc(raw);
+    }
+    return {
+      kind: 'read',
+      title: items.length === 1 && firstRaw ? `Read \`${firstRaw}\`` : 'WebCodex MCP: read_files',
+      locations: locations.length > 0 ? locations : undefined,
+      _meta: undefined,
+    };
+  }
+
+  if (toolName === 'search_project_texts') {
+    pushLoc(safeArgs.path);
+    return {
+      kind: 'search',
+      title: 'WebCodex MCP: search_project_texts',
+      locations: locations.length > 0 ? locations : undefined,
+      _meta: undefined,
+    };
+  }
+
+  if (toolName === 'edit_project_files') {
+    pushLoc(safeArgs.path ?? safeArgs.file_path ?? safeArgs.target_path);
+    const ops = [];
+    for (const list of [safeArgs.operations, safeArgs.files, safeArgs.edits, safeArgs.changes]) {
+      if (!Array.isArray(list)) continue;
+      for (const op of list) {
+        if (!isPlainObject(op)) continue;
+        ops.push(op);
+        pushLoc(op.path ?? op.file_path ?? op.target_path);
+        pushLoc(op.to_path ?? op.toPath);
+      }
+    }
+    let kind = 'edit';
+    if (ops.length > 0 && ops.every((op) => op.op === 'delete')) kind = 'delete';
+    else if (ops.length > 0 && ops.every((op) => op.op === 'move')) kind = 'move';
+    return {
+      kind,
+      title: `WebCodex MCP: edit_project_files`,
+      locations: locations.length > 0 ? locations : undefined,
+      _meta: undefined,
+    };
+  }
+
+  if (toolName === 'run_shell' || toolName === 'stop_job') {
+    const cmd = typeof safeArgs.command === 'string' ? safeArgs.command.trim() : '';
+    return {
+      kind: 'execute',
+      title: toolName === 'run_shell' && cmd ? `Run \`${cmd.slice(0, 120)}\`` : `WebCodex MCP: ${toolName}`,
+      locations: undefined,
+      _meta: undefined,
+    };
+  }
+
+  return {
+    kind: readOnly ? 'read' : 'other',
+    title: `WebCodex MCP: ${toolName || 'tool'}`,
+    locations: undefined,
+    _meta: undefined,
+  };
 }
 
 function stableStringify(value) {
@@ -82,7 +192,7 @@ export function createLoopGuardState() {
   };
 }
 
-export function evaluateLoopGuard(state, outcomes) {
+export function evaluateLoopGuard(state, outcomes, { isReadOnlyTool = isReadOnlyWebCodexTool } = {}) {
   if (!state || !Array.isArray(outcomes) || outcomes.length === 0) {
     return { triggered: false, code: null, directive: '' };
   }
@@ -123,7 +233,7 @@ export function evaluateLoopGuard(state, outcomes) {
     }
   }
 
-  const isPureReadBatch = outcomes.every((item) => isReadOnlyWebCodexTool(item?.name));
+  const isPureReadBatch = outcomes.every((item) => isReadOnlyTool(item?.name));
   if (isPureReadBatch) {
     let yieldedNewClue = false;
     for (const item of outcomes) {
@@ -243,13 +353,14 @@ async function runWithConcurrency(items, limit, worker) {
   await Promise.all(runners);
 }
 
-// Executes contiguous read-only WebCodex calls concurrently while treating mutating tools
+// Executes contiguous read-only calls concurrently while treating mutating tools
 // as ordered sequential barriers, and hard-blocks mutating calls when `mode === 'plan'`.
 export async function executeLoopbackToolBatch(calls, {
   mode = 'task',
   concurrency = 4,
   totalBudgetChars = 24_000,
   perToolMaxChars = 12_000,
+  isReadOnlyTool = isReadOnlyWebCodexTool,
   signal,
   createCallId,
   onToolStart,
@@ -265,17 +376,21 @@ export async function executeLoopbackToolBatch(calls, {
 
     let isError = false;
     let output = '';
+    let images = [];
     let blockedByPlanMode = false;
 
-    if (mode === 'plan' && !isReadOnlyWebCodexTool(call.name)) {
+    if (mode === 'plan' && !isReadOnlyTool(call.name)) {
       isError = true;
       blockedByPlanMode = true;
       output = `[Plan Mode Read-Only Gate] Tool "${call.name}" is blocked in plan mode. Use read-only inspection tools (${[...READ_ONLY_WEBCODEX_TOOLS].join(', ')}) to analyze the repository and present your plan without mutating files or running shell commands.`;
     } else {
       try {
-        const res = await executeCall(call.name, call.arguments, { signal, idx });
+        const res = await executeCall(call.name, call.arguments, { signal, idx, callId });
         isError = Boolean(res?.isError);
         output = String(res?.output ?? '');
+        if (Array.isArray(res?.images) && res.images.length > 0) {
+          images = res.images;
+        }
       } catch (err) {
         isError = true;
         output = `Tool execution failed: ${err?.message || String(err)}`;
@@ -289,6 +404,7 @@ export async function executeLoopbackToolBatch(calls, {
       isError,
       blockedByPlanMode,
       summary: output.slice(0, 600),
+      imagesCount: images.length,
       idx,
     });
 
@@ -299,15 +415,16 @@ export async function executeLoopbackToolBatch(calls, {
       isError,
       blockedByPlanMode,
       output,
+      images,
     };
   };
 
   let cursor = 0;
   while (cursor < list.length) {
     if (signal?.aborted) break;
-    if (isReadOnlyWebCodexTool(list[cursor].name)) {
+    if (isReadOnlyTool(list[cursor].name)) {
       const readGroup = [];
-      while (cursor < list.length && isReadOnlyWebCodexTool(list[cursor].name)) {
+      while (cursor < list.length && isReadOnlyTool(list[cursor].name)) {
         readGroup.push({ call: list[cursor], idx: cursor });
         cursor += 1;
       }
@@ -323,8 +440,18 @@ export async function executeLoopbackToolBatch(calls, {
   }
 
   const completedEntries = ordered.filter(Boolean);
+  const collectedImages = [];
+  for (const entry of completedEntries) {
+    if (Array.isArray(entry.images)) {
+      for (const img of entry.images) {
+        if (collectedImages.length >= 4) break;
+        collectedImages.push(img);
+      }
+    }
+  }
   return {
     entries: completedEntries,
+    images: collectedImages,
     formattedBatch: assembleToolBatchOutput(completedEntries, { totalBudgetChars, perToolMaxChars }),
   };
 }

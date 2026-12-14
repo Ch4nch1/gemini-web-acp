@@ -373,6 +373,14 @@ test('SQLite legacy schema migrates cleanly to support plan mode, blocks mutatin
   rl.on('line', (line) => {
     if (!line.trim()) return;
     const msg = JSON.parse(line);
+    if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+      input.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+      })}\n`);
+      return;
+    }
     if (msg.id !== undefined && pending.has(msg.id)) {
       const resolve = pending.get(msg.id);
       pending.delete(msg.id);

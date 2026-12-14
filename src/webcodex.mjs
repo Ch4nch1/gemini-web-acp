@@ -397,34 +397,42 @@ function formatCompactToolSignature(tool, projectRef = '') {
   return `${tool.name}({ ${propEntries} })`;
 }
 
-export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task' } = {}) {
-  const sigs = tools.slice(0, 16).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
+export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [] } = {}) {
+  const sigs = tools.slice(0, 32).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
   const modeLine = mode === 'plan'
-    ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool).'
+    ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, or non-read-only host MCP tools).'
+    : null;
+  const hostNote = Array.isArray(hostTools) && hostTools.length > 0
+    ? `Host orchestrator MCP tools (${hostTools.length}): ${hostTools.slice(0, 16).join(', ')}`
     : null;
   return [
     `[Local tool protocol | mode=${mode} | nonce=${nonce || '(missing)'}]`,
     ...(modeLine ? [modeLine] : []),
+    ...(hostNote ? [hostNote] : []),
     `To call local tools, emit one fenced \`\`\`json object and stop: {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`,
     `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Do not use any other format.`,
     ...(sigs ? [`Tools: ${sigs}`] : []),
   ].join('\n');
 }
 
-export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task' }) {
-  const compactTools = tools.slice(0, 16).map((t) => {
+export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task', hostTools = [] }) {
+  const compactTools = tools.slice(0, 32).map((t) => {
     const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
     return `- \`${sig}\`${desc ? `: ${desc}` : ''}`;
   });
   const modePolicy = mode === 'plan'
-    ? 'Active mode is PLAN (Read-Only): inspect code with read-only tools and deliver a concrete plan; mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool) are blocked by the local harness.'
+    ? 'Active mode is PLAN (Read-Only): inspect code with read-only tools and deliver a concrete plan; mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, and non-read-only host MCP tools) are blocked by the local harness.'
     : 'Active mode is TASK (Read-Write): you may emit multiple independent read-only tool calls in a single `calls` array for parallel execution.';
+  const hostLine = Array.isArray(hostTools) && hostTools.length > 0
+    ? 'Host orchestrator MCP tools (`<server>__<tool>`) are also bridged via stdio for subagent delegation, thread/worktree handoff, or preview inspection; mutating calls run under host approval policy.'
+    : null;
 
   return [
     `[gemini-web-acp workspace: sid=${sid} | cwd=${cwd} | mode=${mode}${projectRef ? ` | project=${projectRef}` : ''}]`,
     modePolicy,
     'Local execution tools are connected on 127.0.0.1 via WebCodex MCP (`cli` surface). Default `project` is pre-bound via header and may be omitted.',
+    ...(hostLine ? [hostLine] : []),
     'To call one or more local tools, emit one strict JSON object with this exact shape and stop so the daemon can execute the calls:',
     `Call nonce for this prompt: ${nonce || '(missing)'}`,
     `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"read_files","arguments":{"items":[{"path":"package.json"}]}}]}}`,

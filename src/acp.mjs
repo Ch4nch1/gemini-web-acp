@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import readline from 'node:readline';
-import { VALID_MODES, isAgenticMode } from './harness.mjs';
+import { VALID_APPROVAL_MODES, VALID_MODES, isAgenticMode } from './harness.mjs';
 import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
@@ -179,6 +179,10 @@ export function createDaemonBackend({
     deleteSession: (sessionId) => request('DELETE', `/internal/session/${encodeURIComponent(sessionId)}`),
     submitTask: (payload, signal) => request('POST', '/internal/task/submit', payload, signal),
     cancelTask: (taskId) => request('POST', `/internal/task/${encodeURIComponent(taskId)}/cancel`),
+    answerToolPermission: (taskId, payload) =>
+      request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
+    answerHostToolPermission: (taskId, payload) =>
+      request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
     streamTaskEvents,
   };
 }
@@ -258,14 +262,120 @@ function parseAdditionalDirectories(params) {
   return list.map((d) => resolve(d));
 }
 
+export const ACP_PERMISSION_OPTIONS = Object.freeze([
+  { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+  { optionId: 'allow-always', name: 'Allow for session', kind: 'allow_always' },
+  { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+]);
+
+// Strict ACP v1 RequestPermissionResponse decoder (schema-v1.gen.ts & T3 Code adapter.ts):
+// Real hosts respond with `{ outcome: { outcome: 'selected', optionId } | { outcome: 'cancelled' } }`.
+// Flat non-spec payloads (e.g. `{ outcome: 'selected', optionId }`) are rejected to prevent fake-green mocks.
+export function parseAcpPermissionDecision(result) {
+  if (!isPlainObject(result) || !isPlainObject(result.outcome)) {
+    return { allowed: false, scope: 'none', reason: 'malformed_outcome' };
+  }
+  const inner = result.outcome;
+  if (inner.outcome !== 'selected' || typeof inner.optionId !== 'string') {
+    return {
+      allowed: false,
+      scope: 'none',
+      reason: inner.outcome === 'cancelled' ? 'cancelled' : 'invalid_outcome',
+    };
+  }
+  if (inner.optionId === 'allow-once') {
+    return { allowed: true, scope: 'once', reason: 'selected' };
+  }
+  if (inner.optionId === 'allow-always') {
+    return { allowed: true, scope: 'session', reason: 'selected' };
+  }
+  return { allowed: false, scope: 'none', reason: 'rejected' };
+}
+
 export function createAcpHandler({
   backend,
   write = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`),
   connectionSignal,
+  approvalMode = 'default',
 } = {}) {
+  const effectiveApprovalMode = VALID_APPROVAL_MODES.has(approvalMode) ? approvalMode : 'default';
   let initialized = false;
   const sessions = new Map();
   const activeTurns = new Map();
+  const pendingClientRequests = new Map();
+  let nextClientRequestId = 1;
+
+  function requestClient(method, params, { timeoutMs = 120_000, signal } = {}) {
+    const id = `agent-${nextClientRequestId++}`;
+    return new Promise((resolveRequest, rejectRequest) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        pendingClientRequests.delete(id);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRequest(new AcpRpcError(-32603, `Cancelled pending ${method}.`));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectRequest(new AcpRpcError(-32603, `Host did not answer ${method} in time.`));
+      }, timeoutMs);
+      timer.unref?.();
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      pendingClientRequests.set(id, {
+        resolve: (message) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (message.error) {
+            rejectRequest(new AcpRpcError(-32603, message.error.message || `Host rejected ${method}.`));
+          } else {
+            resolveRequest(message.result ?? null);
+          }
+        },
+      });
+      write({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  async function requestToolPermissionFromHost(session, evt, signal) {
+    const grantKey = `${evt.source || 'tool'}:${evt.name}`;
+    if (session.alwaysAllowedTools?.has(grantKey)) {
+      return true;
+    }
+    try {
+      const result = await requestClient('session/request_permission', {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: evt.callId,
+          title: evt.title || (evt.source === 'host_mcp' ? `Host MCP tool: ${evt.name}` : `WebCodex MCP: ${evt.name}`),
+          kind: evt.kind || 'other',
+          status: 'pending',
+          rawInput: evt.args,
+          ...(Array.isArray(evt.locations) && evt.locations.length > 0 ? { locations: evt.locations } : {}),
+          ...(isPlainObject(evt._meta) ? { _meta: evt._meta } : {}),
+        },
+        options: ACP_PERMISSION_OPTIONS,
+      }, { signal });
+      const decision = parseAcpPermissionDecision(result);
+      if (decision.allowed && decision.scope === 'session') {
+        session.alwaysAllowedTools?.add(grantKey);
+      }
+      return decision.allowed;
+    } catch {
+      return false;
+    }
+  }
 
   function sendNotification(sessionId, update) {
     write({
@@ -291,14 +401,22 @@ export function createAcpHandler({
     });
   }
 
-  function hydrateSessionState({ sessionId, cwd, additionalDirectories = [], persistedRow = null }) {
-    const normalizedCwd = resolve(cwd || persistedRow?.cwd || process.cwd());
+  function hydrateSessionState({
+    sessionId,
+    cwd,
+    additionalDirectories = [],
+    persistedRow = null,
+    mcpServers = undefined,
+    previousState = null,
+  }) {
+    const normalizedCwd = resolve(cwd || persistedRow?.cwd || previousState?.cwd || process.cwd());
     const storedRoots = Array.isArray(persistedRow?.roots) ? persistedRow.roots : [];
     const mergedAdditional = [...new Set([
       ...storedRoots.filter((root) => root !== normalizedCwd),
+      ...(previousState?.additionalDirectories || []),
       ...additionalDirectories,
     ])];
-    const model = persistedRow?.model || 'default';
+    const model = persistedRow?.model || previousState?.model || 'default';
     const availableModels = SUPPORTED_MODELS.some((m) => m.value === model)
       ? [...SUPPORTED_MODELS]
       : [...SUPPORTED_MODELS, { value: model, name: model, description: 'Live Gemini Web model label' }];
@@ -310,12 +428,16 @@ export function createAcpHandler({
       attachDirectory: persistedRow
         ? persistedRow.attach_directory
         : (normalizedCwd !== '/' ? normalizedCwd : null),
-      mode: VALID_MODES.has(persistedRow?.mode) ? persistedRow.mode : 'task',
+      mode: VALID_MODES.has(persistedRow?.mode) ? persistedRow.mode : (previousState?.mode || 'task'),
       model,
-      toolTransport: persistedRow?.tool_transport || 'loopback',
+      toolTransport: persistedRow?.tool_transport || previousState?.toolTransport || 'loopback',
       availableModels,
-      turns: persistedRow?.turns ?? 0,
-      persisted: Boolean(persistedRow),
+      turns: persistedRow?.turns ?? previousState?.turns ?? 0,
+      persisted: Boolean(persistedRow || previousState?.persisted),
+      mcpServers: Array.isArray(mcpServers) ? mcpServers : (previousState?.mcpServers || []),
+      alwaysAllowedTools: previousState?.alwaysAllowedTools instanceof Set
+        ? previousState.alwaysAllowedTools
+        : new Set(),
     };
     sessions.set(sessionId, state);
     return state;
@@ -424,6 +546,12 @@ export function createAcpHandler({
 
     const { id, method, params = {} } = message;
 
+    if (id !== undefined && method === undefined) {
+      const pending = pendingClientRequests.get(id);
+      if (pending) pending.resolve(message);
+      return;
+    }
+
     if (id === undefined) {
       if (method === 'session/cancel' && typeof params?.sessionId === 'string') {
         const active = activeTurns.get(params.sessionId);
@@ -491,7 +619,13 @@ export function createAcpHandler({
         }
         const additionalDirectories = parseAdditionalDirectories(params);
         const sessionId = randomUUID();
-        const state = hydrateSessionState({ sessionId, cwd: params.cwd, additionalDirectories, persistedRow: null });
+        const state = hydrateSessionState({
+          sessionId,
+          cwd: params.cwd,
+          additionalDirectories,
+          persistedRow: null,
+          mcpServers: params.mcpServers,
+        });
 
         respondResult({
           sessionId,
@@ -518,6 +652,8 @@ export function createAcpHandler({
           cwd: params.cwd || loaded?.session?.cwd || existingInMem?.cwd || process.cwd(),
           additionalDirectories,
           persistedRow: loaded?.session || null,
+          mcpServers: params.mcpServers,
+          previousState: existingInMem || null,
         });
 
         if (method === 'session/load' && Array.isArray(loaded?.tasks)) {
@@ -699,6 +835,7 @@ export function createAcpHandler({
               model: session.model,
               toolTransport: session.toolTransport,
               attachDirectory: firstTurnDir,
+              mcpServers: session.mcpServers,
             });
             session.persisted = true;
             if (typeof created?.session?.turns === 'number') session.turns = created.session.turns;
@@ -712,6 +849,8 @@ export function createAcpHandler({
             ...(session.model && session.model !== 'default' ? { model: session.model } : {}),
             directory: session.turns === 0 ? firstTurnDir : null,
             roots: [session.cwd, ...session.additionalDirectories],
+            mcpServers: session.mcpServers,
+            approvalMode: effectiveApprovalMode,
           }, signal);
 
           let terminalTask = null;
@@ -737,10 +876,12 @@ export function createAcpHandler({
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
                   toolCallId: evt.callId,
-                  title: `WebCodex MCP: ${evt.name}`,
-                  kind: 'execute',
+                  title: evt.title || (evt.source === 'host_mcp' ? `Host MCP tool: ${evt.name}` : `WebCodex MCP: ${evt.name}`),
+                  kind: evt.kind || 'execute',
                   status: 'in_progress',
                   rawInput: evt.args,
+                  ...(Array.isArray(evt.locations) && evt.locations.length > 0 ? { locations: evt.locations } : {}),
+                  ...(isPlainObject(evt._meta) ? { _meta: evt._meta } : {}),
                 });
               } else if (evt.type === 'tool_end') {
                 sendNotification(sessionId, {
@@ -749,6 +890,13 @@ export function createAcpHandler({
                   status: evt.isError ? 'failed' : 'completed',
                   rawOutput: evt.summary,
                 });
+              } else if (evt.type === 'permission_request') {
+                const answered = await requestToolPermissionFromHost(session, evt, signal);
+                const answerFn = backend.answerToolPermission || backend.answerHostToolPermission;
+                answerFn?.(taskId, {
+                  callId: evt.callId,
+                  allowed: answered,
+                })?.catch?.(() => {});
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
@@ -824,6 +972,7 @@ export function serveAcp({
   input = process.stdin,
   output = process.stdout,
   backend,
+  approvalMode = 'default',
 } = {}) {
   const disconnectController = new AbortController();
   let resolvedBackend = backend;
@@ -844,6 +993,10 @@ export function serveAcp({
     deleteSession: (...args) => lazyBackend.client.deleteSession?.(...args),
     submitTask: (...args) => lazyBackend.client.submitTask(...args),
     cancelTask: (...args) => lazyBackend.client.cancelTask(...args),
+    answerToolPermission: (...args) =>
+      (lazyBackend.client.answerToolPermission || lazyBackend.client.answerHostToolPermission)?.(...args),
+    answerHostToolPermission: (...args) =>
+      (lazyBackend.client.answerHostToolPermission || lazyBackend.client.answerToolPermission)?.(...args),
     streamTaskEvents: (...args) => lazyBackend.client.streamTaskEvents(...args),
   };
 
@@ -853,6 +1006,7 @@ export function serveAcp({
       if (!output.writableEnded) output.write(`${JSON.stringify(msg)}\n`);
     },
     connectionSignal: disconnectController.signal,
+    approvalMode,
   });
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });

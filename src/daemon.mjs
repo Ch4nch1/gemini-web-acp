@@ -34,18 +34,22 @@ import {
   DEFAULT_MAX_CONTEXT_ROLLOVERS,
   DEFAULT_PROACTIVE_ROLLOVER_CHARS,
   DEFAULT_PROACTIVE_ROLLOVER_STEPS,
+  VALID_APPROVAL_MODES,
   VALID_MODES,
   buildContextRolloverPrompt,
   createLoopGuardState,
+  describeToolCall,
   evaluateLoopGuard,
   executeLoopbackToolBatch,
   extractTouchedFilesFromBatch,
   isAgenticMode,
   isCannedRefusalReply,
   isCompleteLongAnswerForRescue,
+  isReadOnlyWebCodexTool,
   isTransientErrorReply,
   shouldProactiveRollover,
 } from './harness.mjs';
+import { SessionMcpRegistry } from './mcp-stdio.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
   LoopbackWebCodexClient,
@@ -74,6 +78,7 @@ export class WebTaskCoordinator {
     wsHub,
     webcodex = new LoopbackWebCodexClient(),
     browser = new ManagedBrowserController(),
+    sessionMcp,
     defaultTransport = defaultToolTransport(),
     nativeChipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
@@ -93,6 +98,7 @@ export class WebTaskCoordinator {
     this.wsHub = wsHub;
     this.webcodex = webcodex;
     this.browser = browser;
+    this.sessionMcp = sessionMcp || new SessionMcpRegistry({ log });
     this.defaultTransport = defaultTransport;
     this.nativeChipAppName = nativeChipAppName;
     this.timeoutMs = timeoutMs;
@@ -112,6 +118,8 @@ export class WebTaskCoordinator {
     // Distinct sessions execute concurrently in separate managed browser tabs!
     this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
     this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
+    this.pendingPermissions = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
+    this.taskRuntimeOptions = new Map(); // taskId -> { approvalMode }
     this.disconnectGraceTimer = null;
     this.events = new EventEmitter();
     this.events.setMaxListeners(200);
@@ -142,6 +150,80 @@ export class WebTaskCoordinator {
 
   getTaskEvents(taskId) {
     return this.taskEventHistory.get(taskId) ?? [];
+  }
+
+  // Mutating tools run under the ACP host's policy. Missing, denied, timed-out, or cancelled answers never execute.
+  requestToolPermission(taskId, {
+    callId,
+    name,
+    args,
+    kind = 'other',
+    title = '',
+    locations,
+    _meta,
+    source = 'webcodex_loopback',
+    signal,
+    timeoutMs = 120_000,
+  }) {
+    const key = `${taskId}:${callId}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const settle = (allowed) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        if (this.pendingPermissions.get(key)?.resolve === settle) {
+          this.pendingPermissions.delete(key);
+        }
+        resolve(Boolean(allowed));
+      };
+      const onAbort = () => settle(false);
+      const timer = setTimeout(() => settle(false), timeoutMs);
+      timer.unref?.();
+      if (signal?.aborted) {
+        settle(false);
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      this.pendingPermissions.set(key, { taskId, callId, resolve: settle });
+      this.emitTaskEvent(taskId, {
+        type: 'permission_request',
+        source,
+        callId,
+        name,
+        args,
+        kind,
+        title,
+        ...(Array.isArray(locations) && locations.length > 0 ? { locations } : {}),
+        ...(isPlainObject(_meta) ? { _meta } : {}),
+      });
+    });
+  }
+
+  answerToolPermission(taskId, { callId, allowed }) {
+    const key = `${taskId}:${callId}`;
+    const entry = this.pendingPermissions.get(key);
+    if (!entry) return false;
+    entry.resolve(allowed === true);
+    return true;
+  }
+
+  requestHostToolPermission(taskId, options) {
+    return this.requestToolPermission(taskId, { ...options, source: options?.source || 'host_mcp' });
+  }
+
+  answerHostToolPermission(taskId, payload) {
+    return this.answerToolPermission(taskId, payload);
+  }
+
+  #clearPendingPermissionsForTask(taskId) {
+    for (const [key, entry] of [...this.pendingPermissions.entries()]) {
+      if (entry.taskId === taskId) {
+        this.pendingPermissions.delete(key);
+        entry.resolve(false);
+      }
+    }
   }
 
   #onExtensionEvent(evt) {
@@ -335,7 +417,13 @@ export class WebTaskCoordinator {
     timeoutSeconds = null,
     marker,
     roots = null,
+    mcpServers = undefined,
+    approvalMode = null,
   }) {
+    if (sessionId && Array.isArray(mcpServers)) {
+      this.sessionMcp.setServers(sessionId, mcpServers);
+    }
+    const normalizedApprovalMode = VALID_APPROVAL_MODES.has(approvalMode) ? approvalMode : null;
     const session = sessionId ? this.store.getSession(sessionId) : null;
     const effectiveMode = mode || session?.mode || 'task';
     const effectiveModel = model || session?.model || null;
@@ -367,6 +455,7 @@ export class WebTaskCoordinator {
     });
 
     if (created) {
+      this.taskRuntimeOptions.set(taskId, { approvalMode: normalizedApprovalMode });
       this.log({
         event: 'task_queued',
         taskId,
@@ -568,47 +657,52 @@ export class WebTaskCoordinator {
       let outboundPrompt = promptWithMarker(initialTask.prompt, initialTask.marker);
       let loopbackToolsEnabled = false;
       let loopbackTools = [];
+      let hostToolNames = [];
       let loopbackProjectRef = '';
       let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
+      const taskApprovalMode = this.taskRuntimeOptions.get(taskId)?.approvalMode ?? null;
+      const isToolReadOnly = (toolName) => {
+        const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, toolName) : null;
+        if (mcpMeta) return mcpMeta.readOnlyHint === true;
+        return isReadOnlyWebCodexTool(toolName);
+      };
 
       if (transport === 'loopback' && isAgenticMode(initialTask.mode)) {
+        const signal = slot.abortController.signal;
+        let wcTools = [];
         try {
-          const wcCtx = await this.webcodex.resolveContext({
-            cwd: taskCwd,
-            signal: slot.abortController.signal,
-          });
-          if (wcCtx.tools.length > 0) {
-            loopbackToolsEnabled = true;
-            loopbackTools = wcCtx.tools;
-            loopbackProjectRef = wcCtx.projectRef || '';
-            toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
-            if (!isFollowUp) {
-              const header = buildLoopbackToolSystemHeader({
-                cwd: taskCwd,
-                sid: shortSid(sessionId || taskId),
-                tools: loopbackTools,
-                projectRef: loopbackProjectRef,
-                nonce: toolNonce,
-                mode: initialTask.mode,
-              });
-              outboundPrompt = `${promptWithMarker(header, initialTask.marker)}\n\n${initialTask.prompt}`;
-            } else {
-              const reminder = buildLoopbackToolReminder({
-                tools: loopbackTools,
-                projectRef: loopbackProjectRef,
-                nonce: toolNonce,
-                mode: initialTask.mode,
-              });
-              outboundPrompt = `${promptWithMarker(reminder, initialTask.marker)}\n\n${initialTask.prompt}`;
-            }
-          }
+          const wcCtx = await this.webcodex.resolveContext({ cwd: taskCwd, signal });
+          wcTools = wcCtx.tools;
+          loopbackProjectRef = wcCtx.projectRef || '';
         } catch (err) {
           this.log({
             event: 'webcodex_loopback_unavailable_fallback',
             taskId,
             detail: String(err?.message || err),
           });
+        }
+        const hostTools = sessionId
+          ? await this.sessionMcp.listTools(sessionId, { signal }).catch(() => [])
+          : [];
+        hostToolNames = hostTools.map((tool) => tool.name);
+        loopbackTools = [...wcTools, ...hostTools];
+        if (loopbackTools.length > 0) {
+          loopbackToolsEnabled = true;
+          toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+          const headerOpts = {
+            cwd: taskCwd,
+            sid: shortSid(sessionId || taskId),
+            tools: loopbackTools,
+            projectRef: loopbackProjectRef,
+            nonce: toolNonce,
+            mode: initialTask.mode,
+            hostTools: hostToolNames,
+          };
+          const headerOrReminder = !isFollowUp
+            ? buildLoopbackToolSystemHeader(headerOpts)
+            : buildLoopbackToolReminder(headerOpts);
+          outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${initialTask.prompt}`;
         }
       }
 
@@ -848,30 +942,95 @@ export class WebTaskCoordinator {
           mode: initialTask.mode,
           concurrency: this.toolBatchConcurrency,
           totalBudgetChars: this.toolBatchBudgetChars,
+          isReadOnlyTool: isToolReadOnly,
           signal: slot.abortController.signal,
           createCallId: () => `wc_${randomUUID().slice(0, 8)}`,
           onToolStart: ({ callId, name, arguments: callArgs }) => {
+            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
+            const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
+            const desc = describeToolCall({
+              name,
+              args: callArgs,
+              cwd: taskCwd,
+              mcpServer: mcpMeta?.server || null,
+              mcpTool: mcpMeta?.tool || null,
+              readOnly,
+            });
             this.emitTaskEvent(taskId, {
               type: 'tool_start',
-              source: 'webcodex_loopback',
+              source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
               callId,
               name,
               args: callArgs,
+              kind: desc.kind,
+              title: desc.title,
+              ...(desc.locations ? { locations: desc.locations } : {}),
+              ...(desc._meta ? { _meta: desc._meta } : {}),
             });
           },
           onToolEnd: ({ callId, name, isError, summary }) => {
+            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
             executedToolsHistory.push({ name, isError, summary });
             this.emitTaskEvent(taskId, {
               type: 'tool_end',
-              source: 'webcodex_loopback',
+              source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
               callId,
               name,
               isError,
               summary,
             });
           },
-          executeCall: (name, callArgs, { signal }) =>
-            this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal }),
+          executeCall: async (name, callArgs, { signal, callId }) => {
+            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
+            const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
+            const desc = describeToolCall({
+              name,
+              args: callArgs,
+              cwd: taskCwd,
+              mcpServer: mcpMeta?.server || null,
+              mcpTool: mcpMeta?.tool || null,
+              readOnly,
+            });
+
+            if (!readOnly) {
+              if (mcpMeta && !taskApprovalMode) {
+                return {
+                  isError: true,
+                  output: `[Host permission denied] Host MCP tool "${name}" requires an active ACP approval channel.`,
+                };
+              }
+              const needsApproval = mcpMeta
+                ? taskApprovalMode !== 'yolo'
+                : (taskApprovalMode === 'default' || (
+                    taskApprovalMode === 'auto-edit' &&
+                    !['edit', 'delete', 'move'].includes(desc.kind)
+                  ));
+              if (needsApproval) {
+                const allowed = await this.requestToolPermission(taskId, {
+                  callId,
+                  name,
+                  args: callArgs,
+                  kind: desc.kind,
+                  title: desc.title,
+                  locations: desc.locations,
+                  _meta: desc._meta,
+                  source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
+                  signal,
+                });
+                if (!allowed) {
+                  return {
+                    isError: true,
+                    output: `[Permission denied] The host did not approve "${name}". The tool did not run.`,
+                  };
+                }
+              }
+            }
+
+            if (mcpMeta) {
+              return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
+            }
+            return this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal });
+          },
         });
 
         for (const fp of extractTouchedFilesFromBatch(batchRes.entries)) {
@@ -881,7 +1040,7 @@ export class WebTaskCoordinator {
         }
         tabApproxChars += batchRes.formattedBatch.length;
 
-        const guard = evaluateLoopGuard(loopGuard, batchRes.entries);
+        const guard = evaluateLoopGuard(loopGuard, batchRes.entries, { isReadOnlyTool: isToolReadOnly });
         if (guard.triggered) {
           this.emitTaskEvent(taskId, {
             type: 'loop_guard',
@@ -920,6 +1079,7 @@ export class WebTaskCoordinator {
             projectRef: loopbackProjectRef,
             nonce: toolNonce,
             mode: initialTask.mode,
+            hostTools: hostToolNames,
           });
           stepPrompt = promptWithMarker(
             buildContextRolloverPrompt({
@@ -947,6 +1107,7 @@ export class WebTaskCoordinator {
               projectRef: loopbackProjectRef,
               nonce: toolNonce,
               mode: initialTask.mode,
+              hostTools: hostToolNames,
             }),
             'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
           ].join('\n\n');
@@ -959,6 +1120,9 @@ export class WebTaskCoordinator {
       const detail = error instanceof WebAcpError ? error.detail : String(error?.message || error);
       const failed = this.store.transition(taskId, 'failed', { errorCode: code, errorDetail: detail });
       this.emitTaskEvent(taskId, { type: 'terminal', status: 'failed', task: failed });
+    } finally {
+      this.#clearPendingPermissionsForTask(taskId);
+      this.taskRuntimeOptions.delete(taskId);
     }
   }
 
@@ -968,6 +1132,8 @@ export class WebTaskCoordinator {
     if (TERMINAL_STATUSES.has(current.status)) return current;
 
     const cancelled = this.store.cancel(taskId);
+    this.#clearPendingPermissionsForTask(taskId);
+    this.taskRuntimeOptions.delete(taskId);
     const slot = this.inFlightTasks.get(taskId);
     if (slot) {
       const cancelledTurnId = slot.currentTurnId;
@@ -991,6 +1157,7 @@ export class WebTaskCoordinator {
   async deleteSessionAndTab(sessionId) {
     const active = this.store.activeTaskForSession(sessionId);
     if (active) await this.cancel(active.task_id);
+    this.sessionMcp.closeSession(sessionId);
     this.store.deleteSession(sessionId);
     if (this.wsHub.isOnline()) {
       await this.wsHub.request('CLOSE_TAB', { sessionId }, { timeoutMs: 3_000 }).catch(() => {});
@@ -1168,6 +1335,9 @@ export function createDaemonServer({
         toolTransport: input.toolTransport || effectiveCoordinator.defaultTransport,
         attachDirectory: input.attachDirectory,
       });
+      if (Array.isArray(input.mcpServers)) {
+        effectiveCoordinator.sessionMcp.setServers(session.session_id, input.mcpServers);
+      }
       sendJson(res, 200, { ok: true, session });
       return;
     }
@@ -1184,6 +1354,7 @@ export function createDaemonServer({
       const sessionId = decodeURIComponent(sessionCloseMatch[1]);
       const active = store.activeTaskForSession(sessionId);
       if (active) await effectiveCoordinator.cancel(active.task_id);
+      effectiveCoordinator.sessionMcp.closeSession(sessionId);
       // Non-destructive close: keeps SQLite session & conversation_url intact for instant URL re-entry!
       sendJson(res, 200, { ok: true, closed: sessionId, session: store.getSession(sessionId) });
       return;
@@ -1211,6 +1382,9 @@ export function createDaemonServer({
         toolTransport: input.toolTransport,
         attachDirectory: input.attachDirectory,
       });
+      if (Array.isArray(input.mcpServers)) {
+        effectiveCoordinator.sessionMcp.setServers(sessionId, input.mcpServers);
+      }
       sendJson(res, 200, { ok: true, session });
       return;
     }
@@ -1242,8 +1416,25 @@ export function createDaemonServer({
         timeoutSeconds: input.timeoutSeconds ?? input.timeout_seconds ?? null,
         marker: input.marker,
         roots: input.roots || null,
+        mcpServers: Array.isArray(input.mcpServers) ? input.mcpServers : undefined,
+        approvalMode: input.approvalMode || null,
       });
       sendJson(res, created ? 202 : 200, { ok: true, created, task });
+      return;
+    }
+
+    const permissionMatch = pathname.match(/^\/internal\/task\/([^/]+)\/permission$/);
+    if (permissionMatch && req.method === 'POST') {
+      const taskId = decodeURIComponent(permissionMatch[1]);
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input) || typeof input.callId !== 'string' || !input.callId.trim()) {
+        throw new WebAcpError('ERR_INVALID_ARGUMENT', 'callId is required.', 400);
+      }
+      const answered = effectiveCoordinator.answerToolPermission(taskId, {
+        callId: input.callId.trim(),
+        allowed: input.allowed === true,
+      });
+      sendJson(res, answered ? 200 : 409, { ok: answered, answered });
       return;
     }
 
@@ -1444,6 +1635,7 @@ export function createDaemonServer({
       return { server, port: server.address().port };
     },
     async close() {
+      effectiveCoordinator.sessionMcp?.closeAll?.();
       wsHub.close();
       if (server.listening) {
         server.closeAllConnections?.();
