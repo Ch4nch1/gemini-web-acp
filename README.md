@@ -29,6 +29,8 @@
 ```text
 LICENSE                      MIT 开源许可证
 THIRD_PARTY_NOTICES.md       上游开源项目许可证与归属声明
+AGENTS.md                    严禁入仓红线清单、并行 Worktree 无损合入与反假绿工程规范（人类与 AI Agent 共用）
+CONTRIBUTING.md              开源贡献流程、Git Hook 配置与提交门禁说明
 upstreams.lock.json          锁定 Krittof / WebCodex / T3 Code / Orca 版本与设计契约
 package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
 .githooks/pre-commit         提交前作者规范与开源隐私/凭证自动门禁
