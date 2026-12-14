@@ -75,10 +75,31 @@ Auto-Accept Edits approve them inside the workspace.
    work gets no tools and no error. A warning log would be better; the current code
    does not log it.
 
+## 5b. Native approval cards reuse the same channel
+
+`extension/auto-allow.js` is not loaded. Instead, `content.js` reports a visible
+`remy-confirmation-card-v2` once per fingerprint as `APPROVAL_REQUEST`. The daemon asks
+the ACP host through the same `session/request_permission` request with
+`kind: "other"` and `_meta.kind: native_confirmation`. The daemon sends
+`APPROVE_CARD` only when the host answers allow. The content script refuses to click a
+button whose label matches a deny pattern.
+
+Under Full Access, T3 answers allow and the card is clicked automatically. Under
+Approval Required, the user decides in T3. Without an answer, the card is not clicked
+and the turn waits until the card is handled or the turn times out.
+
+## 5c. Observed, not fixed
+
+A real thread streamed the final assistant text as two messages: the body and a
+trailing `` ` `` character. This is a delta-reconciliation artifact and predates the
+approval work. It does not change host tool behavior.
+
 ## 6. Verification status
 
-- Offline suite: 60 tests pass, 0 fail, 0 skipped.
+- Offline suite: 63 tests pass, 0 fail, 0 skipped.
 - Real T3 thread: `t3-code__t3_project_list` ran through the stdio pipe and returned
-  real project names under Full Access.
-- Not verified: denial path in a real T3 thread, Orca end-to-end, `http`/`sse` MCP
-  servers, session resume with a re-registered server, and large host tool output.
+  real project names under Full Access, before and after the approval change.
+- Native card path: unit-tested for report, deny guard, and click-after-allow. Not
+  exercised on a real Gemini permission card in this round.
+- Not verified: native card on a real page, denial path in a real T3 thread, Orca
+  end-to-end, `http`/`sse` MCP servers, and large host tool output.
