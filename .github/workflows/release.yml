@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional version tag to validate against package.json (e.g. v0.3.0) during dry-run'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Verify, Package & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run open-source hygiene & author identity gate
+        run: |
+          GIT_AUTHOR_NAME="$(git log -1 --format='%an')" \
+          GIT_AUTHOR_EMAIL="$(git log -1 --format='%ae')" \
+          node scripts/check-open-source-hygiene.mjs --check-author
+
+      - name: Run full test & host contract suite
+        run: npm test
+
+      - name: Build & verify tagged dist release artifacts
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          TAG_ARGS=()
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_ARGS=(--tag "${GITHUB_REF_NAME}")
+          elif [[ -n "${DISPATCH_TAG}" ]]; then
+            TAG_ARGS=(--tag "${DISPATCH_TAG}")
+          fi
+
+          GIT_AUTHOR_NAME="$(git log -1 --format='%an')" \
+          GIT_AUTHOR_EMAIL="$(git log -1 --format='%ae')" \
+          node scripts/build-release.mjs --require-zip "${TAG_ARGS[@]}"
+
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+
+          for tar_file in dist/gemini-web-acp-v*.tar.gz; do
+            if tar -tzf "$tar_file" | grep -E '(bridge-config\.json|runtime-data/|\.sqlite3|\.env)'; then
+              echo "ERROR: Forbidden runtime/credential file detected inside $tar_file" >&2
+              exit 1
+            fi
+          done
+
+          for zip_file in dist/gemini-web-acp-extension-v*.zip; do
+            if python3 -m zipfile -l "$zip_file" | grep -E '(bridge-config\.json|auto-allow\.js)'; then
+              echo "ERROR: Forbidden file detected inside $zip_file" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload dist release artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-web-acp-dist-${{ github.ref_name }}
+          path: |
+            dist/gemini-web-acp-v*.tar.gz
+            dist/gemini-web-acp-extension-v*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on v* tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TAR_ASSET="dist/gemini-web-acp-${TAG}.tar.gz"
+          ZIP_ASSET="dist/gemini-web-acp-extension-${TAG}.zip"
+          SUM_ASSET="dist/SHA256SUMS.txt"
+
+          test -f "$TAR_ASSET"
+          test -f "$ZIP_ASSET"
+          test -f "$SUM_ASSET"
+
+          PRE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRE_ARGS=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TAR_ASSET" "$ZIP_ASSET" "$SUM_ASSET" --clobber
+          else
+            gh release create "$TAG" "$TAR_ASSET" "$ZIP_ASSET" "$SUM_ASSET" \
+              --verify-tag \
+              --title "gemini-web-acp ${TAG}" \
+              --generate-notes \
+              "${PRE_ARGS[@]}"
+          fi

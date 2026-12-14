@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Hygiene, Tests & Release Dry-Run (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Node.js runtime version
+        run: |
+          node -v
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { throw new Error('Node >= 24 required'); }"
+
+      - name: Run open-source hygiene & author identity gate
+        run: |
+          GIT_AUTHOR_NAME="$(git log -1 --format='%an')" \
+          GIT_AUTHOR_EMAIL="$(git log -1 --format='%ae')" \
+          node scripts/check-open-source-hygiene.mjs --check-author
+
+      - name: Syntax check all ESM & MV3 scripts
+        run: |
+          for file in src/*.mjs scripts/*.mjs extension/*.js; do
+            node --check "$file"
+          done
+
+      - name: Run full test & host contract suite
+        run: npm test
+
+      - name: Verify standalone release packaging & SHA-256 checksums
+        run: |
+          GIT_AUTHOR_NAME="$(git log -1 --format='%an')" \
+          GIT_AUTHOR_EMAIL="$(git log -1 --format='%ae')" \
+          node scripts/build-release.mjs --require-zip
+          test -f dist/SHA256SUMS.txt
+          ls -la dist/
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
