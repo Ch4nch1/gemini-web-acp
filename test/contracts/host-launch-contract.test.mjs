@@ -396,3 +396,39 @@ test('a PID-less record is re-adopted only for the exact managed profile and exe
     rmSync(profile, { recursive: true, force: true });
   }
 });
+
+test('a second daemon exits before opening SQLite when this package already serves the port', async (t) => {
+  const { createServer } = await import('node:http');
+  const state = mkdtempSync(join(tmpdir(), 'gwa-single-'));
+  const foreign = createServer((req, res) => {
+    const ours = req.url === '/internal/health';
+    res.writeHead(ours ? 200 : 404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(ours ? { ok: true, service: 'gemini-web-acp', pid: 4242 } : { ok: false }));
+  });
+  try {
+    try {
+      await new Promise((resolveListen, rejectListen) => {
+        foreign.once('error', rejectListen);
+        foreign.listen(0, '127.0.0.1', resolveListen);
+      });
+    } catch (err) {
+      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+        t.skip(`TCP loopback listen blocked: ${err.code}`);
+        return;
+      }
+      throw err;
+    }
+    const { port } = foreign.address();
+    writeFileSync(join(state, 'token'), `${'a'.repeat(64)}\n`, { mode: 0o600 });
+    const { startDaemon } = await import('../../src/daemon.mjs');
+    const started = await startDaemon({
+      GEMINI_WEB_ACP_DIR: state,
+      GEMINI_WEB_ACP_PORT: String(port),
+    });
+    assert.equal(started, null);
+    assert.equal(existsSync(join(state, 'tasks.sqlite3')), false);
+  } finally {
+    if (foreign.listening) await new Promise((resolveClose) => foreign.close(resolveClose));
+    rmSync(state, { recursive: true, force: true });
+  }
+});

@@ -1904,6 +1904,24 @@ export async function listenWithSandboxFallback(daemon) {
   }
 }
 
+// A second daemon on the same port would crash inside listen after opening SQLite.
+// Exits quietly when this package already answers on the port.
+async function exitIfAlreadyServing(port, token, log) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/internal/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!response.ok) return false;
+    const payload = await response.json();
+    if (payload?.service !== PACKAGE_NAME) return false;
+    log({ event: 'daemon_already_running', port, pid: payload.pid ?? null });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function startDaemon(env = process.env) {
   const dir = ensureStateDir(stateDir(env));
   const token = ensureToken(tokenPath(env));
@@ -1918,6 +1936,8 @@ export async function startDaemon(env = process.env) {
     wsUrl: `ws://127.0.0.1:${listenPort}/ws/extension`,
     token,
   });
+
+  if (await exitIfAlreadyServing(listenPort, token, log)) return null;
 
   const store = new TaskStore({ dbPath: dbPath(env) });
   const recovered = store.interruptRecovered();
