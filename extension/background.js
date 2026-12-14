@@ -614,8 +614,8 @@
 
       if (command === 'APPROVE_CARD' || command === 'REJECT_CARD') {
         const rec = sessionTabs.get(payload.sessionId);
-        if (!rec) {
-          replyOk({ clicked: false, reason: 'no_bound_tab' });
+        if (!rec || !payload.turnId || rec.activeTurnId !== payload.turnId || !payload.fingerprint) {
+          replyOk({ clicked: false, reason: 'turn_or_card_changed' });
           return;
         }
         const res = await sendTabMessageWithRetry(rec.tabId, {

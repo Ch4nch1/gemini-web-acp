@@ -301,30 +301,37 @@ export class WebTaskCoordinator {
         args: { labels: evt.label || '', text: String(evt.text || '').slice(0, 400) },
         signal: this.inFlightTasks.get(taskId)?.abortController?.signal,
       }).then(async (allowed) => {
-        const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
-        if (!sessionId) return;
+        const slot = this.inFlightTasks.get(taskId);
+        const sessionId = slot?.sessionId;
+        if (!sessionId || slot.currentTurnId !== evt.turnId || this.turnWaiters.get(evt.turnId) !== waiter) return;
         const res = await this.wsHub.request(
           allowed ? 'APPROVE_CARD' : 'REJECT_CARD',
           { sessionId, turnId: evt.turnId, fingerprint: evt.fingerprint || '' },
           { timeoutMs: 4_000 },
         ).catch(() => ({ clicked: false }));
-        if (allowed) {
+        if (allowed && res?.clicked) {
           this.emitTaskEvent(taskId, {
             type: 'approval',
             callId,
-            allowed: Boolean(res?.clicked),
-            label: res?.label || evt.label || 'Allow',
+            allowed: true,
+            label: res.label || evt.label || 'Allow',
             ts: this.now(),
           });
+          return;
+        }
+        if (allowed) {
+          if (this.turnWaiters.get(evt.turnId) === waiter) {
+            this.turnWaiters.delete(evt.turnId);
+            waiter.reject(new WebAcpError('ERR_PERMISSION_DENIED', 'The confirmation card changed or has no allow-once button.', 403));
+          }
           return;
         }
         this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
         // A card left on screen keeps the page busy until the timeout. Rejecting it clears the
         // page; when the card offers no reject button, fail the turn instead of waiting ~9 minutes.
-        if (!res?.clicked) {
-          const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+        if (!res?.clicked && this.turnWaiters.get(evt.turnId) === waiter) {
           this.turnWaiters.delete(evt.turnId);
-          waiter?.reject(new WebAcpError(
+          waiter.reject(new WebAcpError(
             'ERR_PERMISSION_DENIED',
             'The host denied the Gemini Web confirmation card and the card could not be dismissed.',
             403,

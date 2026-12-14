@@ -1179,7 +1179,7 @@ test('native confirmation cards report their labels and click only an allow butt
   assert.equal(described.allowLabel, 'Allow once');
   assert.ok(described.labels.includes('Deny'));
 
-  const clicked = dom.clickConfirmationCard();
+  const clicked = dom.clickConfirmationCard({ fingerprint: described.fingerprint });
   assert.equal(clicked.clicked, true);
   assert.equal(clicked.label, 'Allow once');
   assert.equal(allow.clicked, true);
@@ -1198,6 +1198,18 @@ test('a card with only a deny button is never clicked and reports nothing', () =
   const clicked = dom.clickConfirmationCard();
   assert.equal(clicked.clicked, false);
   assert.equal(onlyDeny.clicked, undefined);
+});
+
+test('allow once never clicks an always-allow or unrecognized button', () => {
+  const { dom, body } = loadContentEngine();
+  const always = h('button', {}, ['Always allow']);
+  always.onclick = () => { always.clicked = true; };
+  body.appendChild(h('remy-confirmation-card-v2', {}, [h('div', { class: 'button-group' }, [h('button', {}, ['Deny']), always])]));
+  const card = dom.describeConfirmationCards();
+  const result = dom.clickConfirmationCard({ allow: true, fingerprint: card.fingerprint });
+  assert.equal(result.clicked, false);
+  assert.equal(result.reason, 'no_allow_button');
+  assert.equal(always.clicked, undefined);
 });
 
 test('a rewritten thought is a replacement, not a delta split inside a word', () => {
@@ -1237,6 +1249,7 @@ test('a stale card fingerprint never clicks, and a deny click picks a deny butto
   assert.equal(stale.clicked, false);
   assert.equal(stale.reason, 'card_changed');
   assert.equal(allow.clicked, undefined);
+  assert.equal(dom.clickConfirmationCard({ allow: true }).clicked, false);
 
   const rejected = dom.clickConfirmationCard({ allow: false, fingerprint: fp });
   assert.equal(rejected.clicked, true);

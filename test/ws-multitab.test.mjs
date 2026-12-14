@@ -495,3 +495,14 @@ test('streaming holdback keeps a trailing single backtick so the final tail neve
   assert.equal(previous, finalVisible);
   assert.equal(computeMonotonicStreamDelta(previous, finalVisible), '');
 });
+
+test('a directory that is not a git work tree binds no WebCodex project', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gwa-nogit-'));
+  try {
+    mkdirSync(join(dir, 'child-repo'), { recursive: true });
+    assert.equal(discoverGitToplevel(dir), null);
+    assert.equal(resolveWebCodexProjectTarget(dir, { profile: 'personal', env: process.env }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
