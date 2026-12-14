@@ -242,3 +242,36 @@ test('host MCP tools are injected even when WebCodex has no project for the cwd'
     store.close();
   }
 });
+
+test('session/load re-registers mcpServers with the existing daemon session', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  const calls = [];
+  const backend = {
+    async getSession() {
+      return { session: { session_id: 'loaded-1', cwd: '/tmp', mode: 'task', model: 'default', turns: 0 } };
+    },
+    async updateSession(sessionId, payload) { calls.push({ sessionId, payload }); },
+    async createSession() { calls.push({ create: true }); },
+  };
+  const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+  pump(handle, input);
+  try {
+    await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    const servers = [{ name: 'host', command: '/usr/bin/env', args: [], env: [] }];
+    handle({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'session/load',
+      params: { sessionId: 'loaded-1', cwd: '/tmp', mcpServers: servers },
+    });
+    await peer.next((m) => m.id === 2);
+    const update = calls.find((c) => c.payload?.mcpServers);
+    assert.equal(update.sessionId, 'loaded-1');
+    assert.deepEqual(update.payload.mcpServers, servers);
+    assert.equal(calls.some((c) => c.create), false);
+  } finally {
+    input.end();
+  }
+});

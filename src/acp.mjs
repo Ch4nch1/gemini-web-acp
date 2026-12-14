@@ -584,7 +584,12 @@ export function createAcpHandler({
           cwd: params.cwd || loaded?.session?.cwd || existingInMem?.cwd || process.cwd(),
           additionalDirectories,
           persistedRow: loaded?.session || null,
+          mcpServers: params.mcpServers,
         });
+        // A loaded session already exists in the daemon, so the servers must be re-registered now.
+        if (state.persisted && typeof backend.updateSession === 'function') {
+          await backend.updateSession(sessionId, { mcpServers: state.mcpServers });
+        }
 
         if (method === 'session/load' && Array.isArray(loaded?.tasks)) {
           for (const task of loaded.tasks) {

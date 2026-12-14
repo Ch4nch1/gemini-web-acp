@@ -1284,6 +1284,9 @@ export function createDaemonServer({
         toolTransport: input.toolTransport,
         attachDirectory: input.attachDirectory,
       });
+      if (input.mcpServers !== undefined) {
+        effectiveCoordinator.sessionMcp.setServers(sessionId, input.mcpServers);
+      }
       sendJson(res, 200, { ok: true, session });
       return;
     }
