@@ -1023,7 +1023,7 @@
     const ignoreLabelRe = /^(show\s*thinking|hide\s*thinking|thinking|thinking\s*it\s*through\.{0,3}|thought\s*for\s*\d+.*|显示思考过程|隐藏思考过程|思考过程|已思考.*|gemini\s*(?:said|说)\s*[:：]?)$/i;
 
     const pushLine = (raw) => {
-      const txt = normText(raw);
+      const txt = normText(String(raw || '').split(/\r?\n/).filter((line) => !ignoreLabelRe.test(normText(line))).join('\n'));
       if (!txt || txt.length < 3 || txt.length > 360 || ignoreLabelRe.test(txt)) return;
       if (seen.has(txt)) return;
       seen.add(txt);

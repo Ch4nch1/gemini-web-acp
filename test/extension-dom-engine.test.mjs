@@ -335,6 +335,7 @@ test('DOM engine extracts tables, blockquotes, language-* code fences, and dedup
       h('div', { class: 'thoughts-content' }, [
         h('p', {}, ['Inspecting project layout and verifying table schema first.']),
         h('p', {}, ['Gemini 说']),
+        h('p', {}, ['Another thought.\nGemini 说']),
       ]),
     ]),
     h('message-content', {}, [
@@ -371,7 +372,7 @@ test('DOM engine extracts tables, blockquotes, language-* code fences, and dedup
   assert.equal(toggleClicked, true);
 
   const thought = dom.extractThinkingText(resp);
-  assert.equal(thought, 'Inspecting project layout and verifying table schema first.');
+  assert.equal(thought, 'Inspecting project layout and verifying table schema first.\nAnother thought.');
 
   const md = dom.extractResponseMarkdown(resp);
   assert.ok(!md.includes('Inspecting project layout'));
