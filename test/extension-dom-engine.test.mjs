@@ -360,7 +360,7 @@ function loadContentEngine() {
 
   const code = readFileSync(join(extensionDir(), 'content.js'), 'utf8');
   vm.runInNewContext(code, sandbox, { filename: 'content.js' });
-  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, events, connectedPorts, location: sandbox.location };
+  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, win: sandbox.window, events, connectedPorts, location: sandbox.location };
 }
 
 test('DOM engine extracts tables, blockquotes, language-* code fences, and deduplicated Google Search citations while excluding thoughts', () => {
@@ -1655,3 +1655,170 @@ test('inline code-block Copy button inside message-content never triggers premat
     `inline code-block Copy button truncated the answer: ${JSON.stringify(doneEvt.finalText)}`,
   );
 });
+
+test('keep-awake.js keeps Document visibility and focus active in MAIN world and respects gwaKeepAwake=0', () => {
+  class FakeDocProto {}
+  Object.defineProperty(FakeDocProto.prototype, 'hidden', {
+    configurable: true,
+    get() { return true; },
+  });
+  Object.defineProperty(FakeDocProto.prototype, 'visibilityState', {
+    configurable: true,
+    get() { return 'hidden'; },
+  });
+  FakeDocProto.prototype.hasFocus = function hasFocus() { return false; };
+
+  const listeners = new Map();
+  const doc = Object.create(FakeDocProto.prototype);
+  doc.documentElement = { dataset: {} };
+  doc.addEventListener = (name, fn) => {
+    listeners.set(`doc:${name}`, fn);
+  };
+
+  const sandbox = {
+    Document: FakeDocProto,
+    document: doc,
+    addEventListener(name, fn) {
+      listeners.set(`win:${name}`, fn);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(readFileSync(join(extensionDir(), 'keep-awake.js'), 'utf8'), sandbox, { filename: 'keep-awake.js' });
+
+  assert.equal(doc.hidden, false);
+  assert.equal(doc.visibilityState, 'visible');
+  assert.equal(doc.hasFocus(), true);
+
+  let visStopped = false;
+  listeners.get('doc:visibilitychange')?.({ stopImmediatePropagation() { visStopped = true; } });
+  assert.equal(visStopped, true);
+
+  let blurStopped = false;
+  listeners.get('win:blur')?.({ target: doc, stopImmediatePropagation() { blurStopped = true; } });
+  assert.equal(blurStopped, true);
+
+  doc.documentElement.dataset.gwaKeepAwake = '0';
+  assert.equal(doc.hidden, true);
+  assert.equal(doc.visibilityState, 'hidden');
+  assert.equal(doc.hasFocus(), false);
+});
+
+test('unfocused composer re-acquires live editor after model switch, anchors Selection Range before insertText, and classifies encountered-an-error snackbar/reply as ERR_UPSTREAM_PAGE', async () => {
+  // 1) Re-acquiring remounted editor after model switch + Selection Range required by execCommand
+  {
+    const { dom, doc, body, win, events } = loadContentEngine();
+    let currentRangeTarget = null;
+    win.getSelection = () => ({
+      removeAllRanges() { currentRangeTarget = null; },
+      addRange(r) { currentRangeTarget = r.target; },
+    });
+    doc.createRange = () => ({
+      target: null,
+      selectNodeContents(el) { this.target = el; },
+      collapse() {},
+    });
+
+    const staleEditor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const liveEditor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    // Simulate paste ignored in unfocused window; execCommand succeeds ONLY when Selection Range targets liveEditor
+    staleEditor.dispatchEvent = () => true;
+    liveEditor.dispatchEvent = () => true;
+
+    doc.execCommand = (cmd, _ui, val) => {
+      if (!currentRangeTarget || currentRangeTarget !== liveEditor) return false;
+      if (cmd === 'delete') {
+        liveEditor.textContent = '';
+        return true;
+      }
+      if (cmd === 'insertText') {
+        liveEditor.textContent = (liveEditor.textContent || '') + val;
+        return true;
+      }
+      if (cmd === 'insertLineBreak') {
+        liveEditor.textContent = `${liveEditor.textContent || ''}\n`;
+        return true;
+      }
+      return false;
+    };
+
+    const pickerBtn = h('button', {
+      'aria-label': 'Model picker',
+      onclick: () => {
+        // Opening/selecting Carbon remounts the composer editor node
+        if (staleEditor.parentElement === body) {
+          staleEditor.remove();
+          body.appendChild(liveEditor);
+        }
+        const menu = h('div', { class: 'cdk-overlay-container' }, [
+          h('button', {
+            role: 'menuitemradio',
+            onclick: () => { pickerBtn.textContent = 'Carbon'; },
+          }, ['Carbon']),
+        ]);
+        body.appendChild(menu);
+      },
+    }, ['Hydrogen']);
+
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        const submitted = liveEditor.textContent;
+        if (!submitted.trim()) return;
+        liveEditor.textContent = '';
+        body.appendChild(h('user-query', {}, [submitted]));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['OK from remounted editor'])]),
+          h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy response' }, [])]),
+        ]));
+      },
+    }, ['Send']);
+
+    body.appendChild(pickerBtn);
+    body.appendChild(staleEditor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_remount_range',
+      sessionId: 's_remount_range',
+      model: 'Carbon',
+      text: '[gwa:ccddeeff1122]\nLine 1\nLine 2',
+      pasteWaitMs: 20,
+      sendWaitMs: 60,
+      ackTimeoutMs: 300,
+      settleMs: 30,
+      chromeSettleMs: 20,
+      timeoutMs: 1500,
+    });
+
+    const userBubble = body.querySelector('user-query');
+    assert.ok(userBubble, 'remounted liveEditor should receive and submit prompt');
+    assert.ok(userBubble.textContent.includes('Line 1\nLine 2'));
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_remount_range');
+    assert.ok(doneEvt);
+    assert.equal(doneEvt.finalText, 'OK from remounted editor');
+  }
+
+  // 2) "I encountered an error doing what you asked. Could you try again?" in snackbar or response -> ERR_UPSTREAM_PAGE
+  {
+    const { dom, body } = loadContentEngine();
+    const snack = h('simple-snack-bar', {}, ['I encountered an error doing what you asked. Could you try again?']);
+    body.appendChild(snack);
+    const snackErr = dom.detectComposerOrPageError(null);
+    assert.deepEqual({ ...snackErr }, {
+      code: 'ERR_UPSTREAM_PAGE',
+      detail: 'I encountered an error doing what you asked. Could you try again?',
+    });
+    snack.remove();
+
+    const cannedResp = h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['I encountered an error doing what you asked. Could you try again?'])]),
+    ]);
+    body.appendChild(cannedResp);
+    assert.deepEqual({ ...dom.detectComposerOrPageError(cannedResp) }, {
+      code: 'ERR_UPSTREAM_PAGE',
+      detail: 'I encountered an error doing what you asked. Could you try again?',
+    });
+  }
+});
+

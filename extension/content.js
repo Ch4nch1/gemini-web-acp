@@ -401,9 +401,12 @@
     });
   }
 
+  const TRANSIENT_UPSTREAM_REPLY_RE =
+    /^(?:i\s+encountered\s+an\s+error\s+doing\s+what\s+you\s+asked\.?\s*(?:could\s+you\s+try\s+again\??)?|something\s+went\s+wrong\.?\s*(?:please\s+try\s+again\.?)?|there\s+was\s+an\s+error\s+generating\s+a\s+response\.?|出了点问题[，,。.\s]*(?:请(?:稍后)?再试(?:一次)?[。.]?)?|遇到错误[，,。.\s]*(?:请(?:稍后)?再试(?:一次)?[。.]?)?)$/i;
+
   function detectComposerOrPageError(container) {
     const errorNodes = document.querySelectorAll(
-      '.mat-mdc-snack-bar-label, [role="alert"], .error-message, .rate-limit-banner, .quota-banner, message-error',
+      'simple-snack-bar, mat-snack-bar-container, .mat-mdc-snack-bar-container, .mat-mdc-snack-bar-label, [role="alert"], .error-message, .rate-limit-banner, .quota-banner, message-error',
     );
     for (const el of errorNodes) {
       if (!isCssVisible(el)) continue;
@@ -417,7 +420,7 @@
         emitQuotaNoticeIfNew(txt);
         return { code: 'ERR_QUOTA_LIMIT', detail: txt };
       }
-      if (/(something\s*went\s*wrong|unable\s*to\s*process|network\s*error|出错|无法处理)/.test(lower)) {
+      if (/(something\s*went\s*wrong|encountered\s*an\s*error|could\s*you\s*try\s*again|there\s*was\s*an\s*error|couldn'?t\s*generate|unable\s*to\s*process|network\s*error|出了点问题|遇到错误|出错|无法生成|无法处理|请稍后再试|请再试一次)/.test(lower)) {
         return { code: 'ERR_UPSTREAM_PAGE', detail: txt };
       }
     }
@@ -426,6 +429,10 @@
       if (errInResp && isCssVisible(errInResp)) {
         const txt = normText(errInResp.textContent);
         if (txt) return { code: 'ERR_UPSTREAM_PAGE', detail: txt };
+      }
+      const respTxt = normText(extractResponseMarkdown(container) || container.innerText || container.textContent || '');
+      if (respTxt && respTxt.length <= 240 && TRANSIENT_UPSTREAM_REPLY_RE.test(respTxt)) {
+        return { code: 'ERR_UPSTREAM_PAGE', detail: respTxt };
       }
     }
     return null;
@@ -937,10 +944,24 @@
     } catch {}
   }
 
+  function placeCaretAtEnd(editor) {
+    editor.focus?.();
+    try {
+      const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+      const range = document.createRange?.();
+      if (sel && range) {
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {}
+  }
+
   async function insertText(editor, text, { pasteWaitMs = 350, pastePollMs = 25 } = {}) {
     const str = String(text || '');
     if (!str) return;
-    editor.focus?.();
+    placeCaretAtEnd(editor);
     const readLen = () => (editor.innerText ?? editor.textContent ?? '').trim().length;
     const before = readLen();
 
@@ -975,7 +996,21 @@
     }
 
     if (readLen() <= before) {
-      try { document.execCommand?.('insertText', false, str); } catch {}
+      placeCaretAtEnd(editor);
+      try {
+        const lines = str.split('\n');
+        for (let i = 0; i < lines.length; i += 1) {
+          if (lines[i]) {
+            document.execCommand?.('insertText', false, lines[i]);
+          }
+          if (i < lines.length - 1) {
+            const brOk = document.execCommand?.('insertLineBreak', false, null);
+            if (!brOk) {
+              editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true }));
+            }
+          }
+        }
+      } catch {}
       if (readLen() <= before) {
         editor.innerHTML = '';
         for (const line of str.split('\n')) {
@@ -988,7 +1023,7 @@
     }
 
     editor.classList?.remove?.('ql-blank');
-    try { editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' })); } catch {}
+    try { editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: str })); } catch {}
     try { editor.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
   }
 
@@ -1829,7 +1864,7 @@
         return;
       }
 
-      const editor = findEditor();
+      let editor = findEditor();
       if (!editor) {
         emitTurnError(
           'ERR_NO_EDITOR',
@@ -1856,6 +1891,8 @@
       }
       if (state.cancelled) return;
 
+      // Switching mode or closing the model menu overlay can re-mount rich-textarea or move focus to body.
+      editor = findEditor() || editor;
       clearEditor(editor);
       if (Array.isArray(images) && images.length > 0) {
         await attachImages(editor, images, {

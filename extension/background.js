@@ -392,6 +392,11 @@
           try {
             await chrome.scripting.executeScript({
               target: { tabId },
+              files: ['keep-awake.js'],
+              world: 'MAIN',
+            }).catch(() => {});
+            await chrome.scripting.executeScript({
+              target: { tabId },
               files: ['content.js'],
             });
             await sleep(reinjectWaitMs);
@@ -412,6 +417,11 @@
       });
       for (const tab of tabs || []) {
         if (!Number.isInteger(tab?.id)) continue;
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['keep-awake.js'],
+          world: 'MAIN',
+        }).catch(() => {});
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ['content.js'],
