@@ -1601,3 +1601,57 @@ test('post-reload multi-tab window adoption and minimized/active tab guards neve
   assert.equal(tabs.get(sessB.tabId).active, false, 'new tab in minimized window must stay active: false');
   assert.equal(await bg.activateTabQuietly(sessB.tabId), false, 'minimized window must not be activated');
 });
+
+test('inline code-block Copy button inside message-content never triggers premature TURN_DONE when Stop flickers', async () => {
+  const { dom, body, events } = loadContentEngine();
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  body.appendChild(editor);
+
+  const codeCopyBtn = h('button', { 'aria-label': '复制' }, ['Copy']);
+  const codeBlock = h('code-block', {}, [
+    h('div', { class: 'code-block-decoration' }, [h('span', {}, ['js']), codeCopyBtn]),
+    h('pre', {}, [h('code', {}, ['const a = 1;'])]),
+  ]);
+  const msgContent = h('message-content', {}, [codeBlock]);
+  const response = h('model-response', {}, [msgContent]);
+
+  // Direct predicate check: inline code-block Copy button is NOT response-footer evaluation chrome.
+  assert.equal(dom.hasFinishedAnswerChrome(response), false);
+
+  const sendBtn = h('button', {
+    class: 'send-button',
+    onclick: () => {
+      body.appendChild(h('user-query', {}, ['给出代码并解释']));
+      body.appendChild(response);
+      // Stop button is absent for 220ms while Gemini streams the post-code explanation paragraph;
+      // the inline code-block Copy button is already visible inside message-content!
+      setTimeout(() => {
+        msgContent.appendChild(h('p', {}, ['代码之后的完整结论段落。']));
+        response.appendChild(h('div', { class: 'response-footer' }, [
+          h('button', { 'aria-label': '回答得很好' }, []),
+        ]));
+      }, 220);
+    },
+  }, ['Send']);
+  body.appendChild(sendBtn);
+
+  await dom.runTurn({
+    turnId: 't_code_copy_no_truncate',
+    sessionId: 's_code_copy_no_truncate',
+    text: '给出代码并解释',
+    pasteWaitMs: 15,
+    sendWaitMs: 40,
+    ackTimeoutMs: 250,
+    settleMs: 40,
+    chromeSettleMs: 40,
+    timeoutMs: 2000,
+  });
+
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_code_copy_no_truncate');
+  assert.ok(doneEvt, 'turn should finish after footer evaluation chrome settles');
+  assert.ok(doneEvt.finalText.includes('const a = 1;'));
+  assert.ok(
+    doneEvt.finalText.includes('代码之后的完整结论段落。'),
+    `inline code-block Copy button truncated the answer: ${JSON.stringify(doneEvt.finalText)}`,
+  );
+});

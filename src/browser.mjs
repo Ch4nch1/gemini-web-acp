@@ -292,12 +292,12 @@ export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
 // Recovers ownership when the metadata lost its PID but the profile's SingletonLock names a
 // live browser whose executable and exact --user-data-dir both match this managed profile.
 // Anything else stays unverified, so stop/relaunch still refuses rather than guess.
-export function recoverManagedBrowserProcess(meta, profileDir) {
+export function recoverManagedBrowserProcess(meta, profileDir, { inspect = inspectProcess } = {}) {
   if (!profileDir || typeof meta?.executable !== 'string' || !meta.executable) return { alive: false };
   if (meta.profileDir && meta.profileDir !== profileDir) return { alive: false };
   const pid = readProfileSingletonLockPid(profileDir);
   if (!pid) return { alive: false };
-  const info = inspectProcess(pid);
+  const info = inspect(pid);
   if (!info) return { alive: false };
   const candidate = { ...meta, pid, pgid: info.pgid };
   if (!matchesManagedBrowserProcessInfo(candidate, info, profileDir)) return { alive: false };

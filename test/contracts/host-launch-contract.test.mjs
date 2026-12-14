@@ -375,26 +375,32 @@ test('manifest hides bridge-config.json, token files enforce 0600 permissions, a
 
 test('a PID-less record is re-adopted only for the exact managed profile and executable', () => {
   const profile = mkdtempSync(join(tmpdir(), 'gwa-recover-'));
-  // A real live process we own, with a matching lock and profile flag.
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', `--user-data-dir=${profile}`], {
-    stdio: 'ignore',
-    detached: true,
-  });
   try {
-    symlinkSync(`host-${child.pid}`, join(profile, 'SingletonLock'));
-    const meta = { pid: null, pgid: null, profileDir: profile, executable: process.execPath };
-    const recovered = recoverManagedBrowserProcess(meta, profile);
+    symlinkSync(`host-${process.pid}`, join(profile, 'SingletonLock'));
+    const exe = '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+    const fakeInspect = (pid) => ({
+      pid,
+      pgid: pid,
+      command: `${exe} --user-data-dir=${profile} --no-first-run`,
+    });
+    const meta = { pid: null, pgid: null, profileDir: profile, executable: exe };
+    const recovered = recoverManagedBrowserProcess(meta, profile, { inspect: fakeInspect });
     assert.equal(recovered.alive, true);
-    assert.equal(recovered.pid, child.pid);
+    assert.equal(recovered.pid, process.pid);
     assert.equal(recovered.recovered, true);
 
-    // A different executable, a different profile, or a foreign lock never matches.
-    assert.equal(recoverManagedBrowserProcess({ ...meta, executable: `${process.execPath}-other` }, profile).alive, false);
-    assert.equal(recoverManagedBrowserProcess(meta, `${profile}-other`).alive, false);
-    assert.equal(recoverManagedBrowserProcess({ ...meta, profileDir: `${profile}-other` }, profile).alive, false);
-    assert.equal(recoverManagedBrowserProcess(null, profile).alive, false);
+    // A different executable, a different profile, a renderer helper, or a foreign lock never matches.
+    assert.equal(recoverManagedBrowserProcess({ ...meta, executable: `${exe}-other` }, profile, { inspect: fakeInspect }).alive, false);
+    assert.equal(recoverManagedBrowserProcess(meta, `${profile}-other`, { inspect: fakeInspect }).alive, false);
+    assert.equal(recoverManagedBrowserProcess({ ...meta, profileDir: `${profile}-other` }, profile, { inspect: fakeInspect }).alive, false);
+    assert.equal(
+      recoverManagedBrowserProcess(meta, profile, {
+        inspect: (pid) => ({ pid, pgid: pid, command: `${exe} --user-data-dir=${profile} --type=renderer` }),
+      }).alive,
+      false,
+    );
+    assert.equal(recoverManagedBrowserProcess(null, profile, { inspect: fakeInspect }).alive, false);
   } finally {
-    try { child.kill(); } catch {}
     rmSync(profile, { recursive: true, force: true });
   }
 });

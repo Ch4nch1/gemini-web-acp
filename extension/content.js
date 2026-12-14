@@ -205,18 +205,25 @@
   // Answers without evaluation chrome may only finish by the idle fallback after this grace,
   // which is long enough that a re-render or a model switch cannot end a live answer.
   const DEFAULT_FINISHED_CHROME_GRACE_MS = 8000;
+  const DEFAULT_CHROME_SETTLE_MS = 250;
+  const FINISHED_CHROME_EXCLUDED_ANCESTORS =
+    'message-content, .model-response-text, code-block, pre, table, .code-block-decoration, model-thoughts, thought-chip, remy-confirmation-card-v2';
+  const FINISHED_CHROME_LABEL_RE =
+    /^(答得好|答得不好|回答得很好|回答得不好|好回答|不好的回答|重做|重新生成|重新產生|复制|複製|复制回答|複製回答|good\s+response|bad\s+response|regenerate|redo|copy|copy\s+response)$/i;
 
-  // A finished answer gains its evaluation chrome (good/bad/regenerate/copy). Unlike the stop
-  // button this is a semantic state, so re-renders and model switches cannot fake it.
+  // A finished answer gains its response-footer evaluation chrome (good/bad/regenerate/copy).
+  // Inline buttons inside message-content (such as a code block's or table's own Copy button)
+  // are excluded so a mid-stream code block never triggers premature turn completion.
   function hasFinishedAnswerChrome(container) {
     if (!container) return false;
     const buttons = container.querySelectorAll('button, [role="button"]');
     for (const btn of buttons) {
       if (!isCssVisible(btn)) continue;
+      if (btn.closest?.(FINISHED_CHROME_EXCLUDED_ANCESTORS)) continue;
       const label = normText(
         btn.getAttribute('aria-label') || btn.getAttribute('mattooltip') || btn.innerText || btn.textContent || '',
       );
-      if (/^(答得好|答得不好|重做|复制|good\s+response|bad\s+response|regenerate|copy)$/i.test(label)) return true;
+      if (FINISHED_CHROME_LABEL_RE.test(label)) return true;
     }
     return false;
   }
@@ -1772,6 +1779,7 @@
       resendAfterMs,
       maxUnclosedFenceWaitMs = 8000,
       settleMs = 4000,
+      chromeSettleMs = DEFAULT_CHROME_SETTLE_MS,
       finishedChromeGraceMs = DEFAULT_FINISHED_CHROME_GRACE_MS,
       ackTimeoutMs = 6000,
       sendWaitMs = 5000,
@@ -2086,12 +2094,12 @@
           const idleMs = Date.now() - lastChangeAt;
           const elapsed = Date.now() - startedAt;
           const fenceHold = hasUnclosedFence(lastRaw) && idleMs < Math.max(settleMs, maxUnclosedFenceWaitMs);
-          const quiet = !stopVis && !pendingCards && (seenActivity || elapsed > 4000) && Boolean(lastRaw) && !fenceHold;
-          // The evaluation chrome is the real evidence that the answer ended. The idle window is
-          // only a fallback for answers that carry no chrome: it never fires before the chrome
-          // grace period, so a re-render cannot end a live answer even with a small settleMs.
+          const quiet = !stopVis && !spinning && !pendingCards && (seenActivity || elapsed > 4000) && Boolean(lastRaw) && !fenceHold;
+          // The evaluation chrome is the real evidence that the answer ended, paired with a brief
+          // DOM-quiet flush window so trailing paragraphs or citations settle cleanly.
+          const chromeSettled = hasFinishedAnswerChrome(targetResp) && idleMs >= Math.min(settleMs, chromeSettleMs);
           const idleSettled = idleMs >= settleMs && idleMs >= finishedChromeGraceMs;
-          const settled = quiet && (hasFinishedAnswerChrome(targetResp) || idleSettled);
+          const settled = quiet && (chromeSettled || idleSettled);
           if (settled) {
             finish(null, extractResponseMarkdown(targetResp) || lastRaw);
           } else if (
@@ -2289,6 +2297,7 @@
     getDomStatus,
     getTurnState,
     isStopButtonVisible,
+    hasFinishedAnswerChrome,
     hasPendingCancelDialog,
     dismissCancelDialog,
     waitForComposerIdle,
