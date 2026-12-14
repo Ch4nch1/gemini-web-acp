@@ -17,6 +17,10 @@
   "background": {
     "service_worker": "background.js"
   },
+  "action": {
+    "default_title": "Gemini Web ACP Bridge",
+    "default_popup": "popup.html"
+  },
   "content_scripts": [
     {
       "matches": [

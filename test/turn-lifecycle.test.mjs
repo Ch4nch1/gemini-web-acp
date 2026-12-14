@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { WebAcpError } from '../src/constants.mjs';
-import { WebTaskCoordinator } from '../src/daemon.mjs';
+import { WebAcpError, preferencesPath, readDaemonPreferences, writeDaemonPreferences } from '../src/constants.mjs';
+import { WebTaskCoordinator, createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs';
 import { TaskStore } from '../src/store.mjs';
+import { ExtensionWsHub } from '../src/ws-hub.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -418,5 +422,211 @@ test('an idle drift event without a turn is ignored and binds nothing', async ()
     assert.equal(f.store.getSession('sess-idle'), null);
   } finally {
     f.store.close();
+  }
+});
+
+test('cold-start offline turn waits for extension reconnect, optionally auto-launches ready background browser, and honors GEMINI_WEB_ACP_BROWSER_AUTOSTART=0 / preferences.json', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'gwa-autostart-prefs-'));
+  try {
+    // 1) Auto-launch enabled by default when profile is ready (extensionInstalledInProfile: true), coalescing concurrent turns
+    {
+      const store = new TaskStore({ dbPath: ':memory:' });
+      const wsHub = new EventEmitter();
+      let online = false;
+      let launches = [];
+      wsHub.isOnline = () => online;
+      wsHub.request = async (command, payload) => {
+        if (!online) throw new WebAcpError('ERR_EXTENSION_OFFLINE', 'Offline.', 503);
+        if (command === 'SEND_TURN') {
+          queueMicrotask(() => {
+            wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: `ok:${payload.sessionId}` });
+          });
+          return { accepted: true };
+        }
+        return {};
+      };
+      const browser = {
+        status() {
+          return {
+            running: false,
+            executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            appName: 'Google Chrome',
+            supportsUnpackedExtension: false,
+            extensionInstalledInProfile: true,
+            profileId: 'default',
+          };
+        },
+        launch(opts) {
+          launches.push(opts);
+          setTimeout(() => {
+            online = true;
+            wsHub.emit('ready', { connId: 'ext-auto-1' });
+          }, 25);
+          return { running: true, pid: 12345 };
+        },
+      };
+      const coordinator = new WebTaskCoordinator({
+        store,
+        wsHub,
+        browser,
+        env: { GEMINI_WEB_ACP_DIR: state },
+        connectWaitMs: 400,
+        timeoutMs: 800,
+      });
+      try {
+        coordinator.submit({ taskId: 'cold-1', sessionId: 's-cold-1', prompt: 'hi 1', mode: 'chat' });
+        coordinator.submit({ taskId: 'cold-2', sessionId: 's-cold-2', prompt: 'hi 2', mode: 'chat' });
+        await until(() => store.get('cold-1')?.status === 'completed' && store.get('cold-2')?.status === 'completed');
+        assert.equal(launches.length, 1, 'concurrent cold-start turns must coalesce into a single background launch');
+        assert.deepEqual(launches[0], { hidden: true });
+        assert.equal(store.get('cold-1').reply, 'ok:s-cold-1');
+        assert.equal(store.get('cold-2').reply, 'ok:s-cold-2');
+      } finally {
+        store.close();
+      }
+    }
+
+    // 2) Uninitialized branded Chrome (supportsUnpackedExtension: false, extensionInstalledInProfile: false) never spawns a useless browser
+    {
+      const store = new TaskStore({ dbPath: ':memory:' });
+      const wsHub = new EventEmitter();
+      let launchCalled = false;
+      wsHub.isOnline = () => false;
+      wsHub.request = async () => {
+        throw new WebAcpError('ERR_EXTENSION_OFFLINE', 'Offline.', 503);
+      };
+      const browser = {
+        status() {
+          return {
+            running: false,
+            executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            supportsUnpackedExtension: false,
+            extensionInstalledInProfile: false,
+          };
+        },
+        launch() {
+          launchCalled = true;
+          return { running: true };
+        },
+      };
+      const coordinator = new WebTaskCoordinator({
+        store,
+        wsHub,
+        browser,
+        env: { GEMINI_WEB_ACP_DIR: state },
+        connectWaitMs: 35,
+        timeoutMs: 400,
+      });
+      try {
+        coordinator.submit({ taskId: 'uninit-chrome', prompt: 'hi', mode: 'chat' });
+        await until(() => store.get('uninit-chrome')?.status === 'failed');
+        assert.equal(launchCalled, false);
+        assert.equal(store.get('uninit-chrome').error_code, 'ERR_EXTENSION_OFFLINE');
+      } finally {
+        store.close();
+      }
+    }
+
+    // 3) Disabled via persisted preferences.json or GEMINI_WEB_ACP_BROWSER_AUTOSTART=0 skips browser.launch() while still waiting connectWaitMs for already-open browser
+    writeDaemonPreferences({ autoLaunchBrowser: false, updatedAt: 100 }, { GEMINI_WEB_ACP_DIR: state });
+    assert.equal(statSync(preferencesPath({ GEMINI_WEB_ACP_DIR: state })).mode & 0o777, 0o600);
+    assert.equal(readDaemonPreferences({ GEMINI_WEB_ACP_DIR: state }).autoLaunchBrowser, false);
+    assert.equal(
+      readDaemonPreferences({ GEMINI_WEB_ACP_DIR: state, GEMINI_WEB_ACP_BROWSER_AUTOSTART: '1' }).autoLaunchBrowser,
+      true,
+    );
+    assert.equal(
+      readDaemonPreferences({ GEMINI_WEB_ACP_DIR: state, GEMINI_WEB_ACP_BROWSER_AUTOSTART: '1' }).lockedByEnv,
+      true,
+    );
+
+    {
+      const store = new TaskStore({ dbPath: ':memory:' });
+      const wsHub = new EventEmitter();
+      let online = false;
+      let launchCalled = false;
+      wsHub.isOnline = () => online;
+      wsHub.request = async (command, payload) => {
+        if (!online) throw new WebAcpError('ERR_EXTENSION_OFFLINE', 'Offline.', 503);
+        if (command === 'SEND_TURN') {
+          queueMicrotask(() => wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'reconnected-only' }));
+          return { accepted: true };
+        }
+        return {};
+      };
+      const browser = {
+        status() {
+          return { running: false, executable: '/tmp/cft', supportsUnpackedExtension: true, extensionInstalledInProfile: false };
+        },
+        launch() {
+          launchCalled = true;
+          return { running: true };
+        },
+      };
+      const coordinator = new WebTaskCoordinator({
+        store,
+        wsHub,
+        browser,
+        env: { GEMINI_WEB_ACP_DIR: state },
+        connectWaitMs: 300,
+        timeoutMs: 800,
+      });
+      try {
+        coordinator.submit({ taskId: 'wait-only', prompt: 'hi', mode: 'chat' });
+        setTimeout(() => {
+          online = true;
+          wsHub.emit('ready', {});
+        }, 25);
+        await until(() => store.get('wait-only')?.status === 'completed');
+        assert.equal(launchCalled, false, 'persisted autoLaunchBrowser=false must never launch closed browser');
+        assert.equal(store.get('wait-only').reply, 'reconnected-only');
+      } finally {
+        store.close();
+      }
+    }
+
+    // 4) /internal/preferences & WebSocket SET_PREFERENCES <-> PREFERENCES_SYNC round-trip
+    {
+      const store = new TaskStore({ dbPath: ':memory:' });
+      const token = 'p'.repeat(64);
+      const env = { GEMINI_WEB_ACP_DIR: state };
+      const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
+      const daemon = createDaemonServer({ token, store, wsHub, env });
+      const endpoint = await listenWithSandboxFallback(daemon);
+      const rxFrames = [];
+      try {
+        const ws = await wsHub.connectClient({
+          wsUrl: `${endpoint.wsUrl}?token=${token}`,
+          transport: endpoint.transport,
+          httpServer: daemon.server,
+          token,
+        });
+        ws.onmessage = (evt) => rxFrames.push(JSON.parse(String(evt.data)));
+        ws.send(JSON.stringify({ type: 'HELLO', extensionVersion: '0.2.0', managedTabs: [] }));
+        await until(() => rxFrames.some((f) => f.type === 'HELLO_ACK'));
+        const helloAck = rxFrames.find((f) => f.type === 'HELLO_ACK');
+        assert.equal(helloAck.preferences.autoLaunchBrowser, false);
+
+        ws.send(JSON.stringify({ type: 'SET_PREFERENCES', preferences: { autoLaunchBrowser: true, updatedAt: 500 } }));
+        await until(() => rxFrames.some((f) => f.type === 'PREFERENCES_SYNC'));
+        assert.equal(readDaemonPreferences(env).autoLaunchBrowser, true);
+
+        const httpPatch = await endpoint.fetchImpl(`${endpoint.url}/internal/preferences`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoLaunchBrowser: false }),
+        });
+        assert.equal(httpPatch.status, 200);
+        const body = await httpPatch.json();
+        assert.equal(body.preferences.autoLaunchBrowser, false);
+        await until(() => rxFrames.filter((f) => f.type === 'PREFERENCES_SYNC').length >= 2);
+        ws.close();
+      } finally {
+        await endpoint.close();
+        store.close();
+      }
+    }
+  } finally {
+    rmSync(state, { recursive: true, force: true });
   }
 });

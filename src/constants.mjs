@@ -18,6 +18,7 @@ export const DEFAULT_WS_RPC_TIMEOUT_MS = 133_000;
 export const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 export const DEFAULT_MCP_SETTLE_GRACE_MS = 3_000;
 export const DEFAULT_WS_RECONNECT_GRACE_MS = 10_000;
+export const DEFAULT_WS_CONNECT_WAIT_MS = 15_000;
 export const DEFAULT_MAX_REACT_STEPS = 12;
 export const TAB_ROTATE_INTERVAL_MS = 2_200;
 
@@ -196,6 +197,68 @@ export function tokenPath(env = process.env) {
 
 export function dbPath(env = process.env) {
   return join(stateDir(env), 'tasks.sqlite3');
+}
+
+export function preferencesPath(env = process.env) {
+  return join(stateDir(env), 'preferences.json');
+}
+
+export function parseOptionalBoolEnv(raw) {
+  if (raw === undefined || raw === null) return null;
+  const norm = String(raw).trim().toLowerCase();
+  if (!norm) return null;
+  if (['1', 'true', 'yes', 'on'].includes(norm)) return true;
+  if (['0', 'false', 'no', 'off'].includes(norm)) return false;
+  return null;
+}
+
+export function connectWaitMs(env = process.env) {
+  const raw = env.GEMINI_WEB_ACP_CONNECT_WAIT_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_WS_CONNECT_WAIT_MS;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_WS_CONNECT_WAIT_MS;
+}
+
+export function readDaemonPreferences(env = process.env) {
+  const file = preferencesPath(env);
+  let filePrefs = {};
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      if (isPlainObject(parsed)) filePrefs = parsed;
+    } catch {}
+  }
+  const persistedAutoLaunchBrowser = typeof filePrefs.autoLaunchBrowser === 'boolean'
+    ? filePrefs.autoLaunchBrowser
+    : true;
+  const envOverride = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_BROWSER_AUTOSTART);
+  return {
+    autoLaunchBrowser: envOverride !== null ? envOverride : persistedAutoLaunchBrowser,
+    persistedAutoLaunchBrowser,
+    lockedByEnv: envOverride !== null,
+    updatedAt: Number.isFinite(filePrefs.updatedAt) ? filePrefs.updatedAt : 0,
+  };
+}
+
+export function writeDaemonPreferences(patch = {}, env = process.env) {
+  const current = readDaemonPreferences(env);
+  const nextAuto = typeof patch.autoLaunchBrowser === 'boolean'
+    ? patch.autoLaunchBrowser
+    : current.persistedAutoLaunchBrowser;
+  const updatedAt = Number.isFinite(patch.updatedAt) && patch.updatedAt > 0
+    ? patch.updatedAt
+    : Date.now();
+  const file = preferencesPath(env);
+  ensureStateDir(dirname(file));
+  writeFileSync(
+    file,
+    `${JSON.stringify({ autoLaunchBrowser: nextAuto, updatedAt }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  try { chmodSync(file, 0o600); } catch {}
+  return readDaemonPreferences(env);
 }
 
 export function port(env = process.env) {

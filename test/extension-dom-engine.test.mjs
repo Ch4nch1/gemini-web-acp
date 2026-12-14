@@ -1822,3 +1822,134 @@ test('unfocused composer re-acquires live editor after model switch, anchors Sel
   }
 });
 
+test('scrapeManualTurns strips Chinese/English user-query accessibility prefixes and filters internal ReAct tool turns, while background & popup sync preferences cleanly', async () => {
+  // 1) content.js scrapeManualTurns strips "你说 " / "You said " before filtering internal tool/protocol messages
+  {
+    const { dom, body } = loadContentEngine();
+    const anchorQuery = h('user-query', {}, [
+      h('span', { class: 'cdk-visually-hidden' }, ['你说']),
+      h('div', { class: 'user-query-text' }, ['你说 [gwa:aa11bb22cc33]\n请检查配置']),
+    ]);
+    const anchorResp = h('model-response', {}, [h('message-content', {}, [h('p', {}, ['好的，正在读取'])])]);
+
+    const internalToolQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-text' }, ['你说 [Local WebCodex Tool Results]\npackage.json ok']),
+    ]);
+    const internalToolResp = h('model-response', {}, [h('message-content', {}, [h('p', {}, ['工具结果已收到'])])]);
+
+    const internalProtoErrQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-text' }, ['You said [Local Tool Protocol Error] Nonce mismatch']),
+    ]);
+    const internalProtoErrResp = h('model-response', {}, [h('message-content', {}, [h('p', {}, ['重试调用'])])]);
+
+    const manualUserQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-text' }, ['你说 顺便解释一下为什么这里要用 2.5s 退避？']),
+    ]);
+    const manualUserResp = h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['因为本地回环重连不需要 15s 长退避。'])]),
+    ]);
+
+    body.appendChild(anchorQuery);
+    body.appendChild(anchorResp);
+    body.appendChild(internalToolQuery);
+    body.appendChild(internalToolResp);
+    body.appendChild(internalProtoErrQuery);
+    body.appendChild(internalProtoErrResp);
+    body.appendChild(manualUserQuery);
+    body.appendChild(manualUserResp);
+
+    const synced = Array.from(dom.scrapeManualTurns('gwa:aa11bb22cc33'), (item) => ({ ...item }));
+    assert.deepEqual(synced, [
+      {
+        prompt: '顺便解释一下为什么这里要用 2.5s 退避？',
+        reply: '因为本地回环重连不需要 15s 长退避。',
+      },
+    ]);
+  }
+
+  // 2) background.js reconnect backoff caps at 2500ms & popup.js renders toggle + env-lock state and syncs SET_PREFERENCES
+  {
+    const tabs = new Map();
+    const { bg, sentEvents, ready } = loadBackground({ tabs, onUpdatedListeners: [] });
+    await ready;
+
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 8].map((n) => bg.computeReconnectDelayMs(n)),
+      [500, 1000, 2000, 2500, 2500, 2500],
+    );
+
+    const updated = await bg.setBridgePreferences({ autoLaunchBrowser: false });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.preferences.autoLaunchBrowser, false);
+    assert.ok(sentEvents.some((e) => e.type === 'SET_PREFERENCES' && e.preferences.autoLaunchBrowser === false));
+
+    bg.applyRemotePreferences({
+      autoLaunchBrowser: true,
+      persistedAutoLaunchBrowser: false,
+      lockedByEnv: true,
+      updatedAt: 999,
+    });
+    assert.deepEqual({ ...bg.getBridgePreferences() }, {
+      autoLaunchBrowser: true,
+      persistedAutoLaunchBrowser: false,
+      lockedByEnv: true,
+      updatedAt: 999,
+    });
+
+    // Verify popup.js rendering & interaction in zero-dep VM sandbox
+    const elems = {
+      statusDot: { className: '' },
+      statusText: { textContent: '' },
+      autoLaunchToggle: {
+        checked: true,
+        disabled: false,
+        listeners: {},
+        addEventListener(k, fn) { this.listeners[k] = fn; },
+      },
+      envLockHint: { style: { display: 'none' } },
+      poolMeta: { textContent: '' },
+      reconnectBtn: {
+        listeners: {},
+        addEventListener(k, fn) { this.listeners[k] = fn; },
+      },
+    };
+    const popupMessages = [];
+    const popupSandbox = {
+      document: {
+        getElementById(id) { return elems[id] || null; },
+      },
+      chrome: {
+        runtime: {
+          async sendMessage(msg) {
+            popupMessages.push(msg);
+            if (msg.type === 'GWA_POPUP_GET_STATUS') {
+              return {
+                ok: true,
+                wsConnected: true,
+                managedTabCount: 2,
+                generatingCount: 1,
+                preferences: bg.getBridgePreferences(),
+              };
+            }
+            if (msg.type === 'GWA_POPUP_SET_PREFERENCES') {
+              return bg.setBridgePreferences({ autoLaunchBrowser: msg.autoLaunchBrowser });
+            }
+            return { ok: true };
+          },
+        },
+      },
+    };
+    popupSandbox.self = popupSandbox;
+    popupSandbox.globalThis = popupSandbox;
+    vm.runInNewContext(readFileSync(join(extensionDir(), 'popup.js'), 'utf8'), popupSandbox, { filename: 'popup.js' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(elems.statusDot.className, 'dot online');
+    assert.equal(elems.statusText.textContent, '已连接 Daemon');
+    assert.equal(elems.autoLaunchToggle.checked, true);
+    assert.equal(elems.autoLaunchToggle.disabled, true);
+    assert.equal(elems.envLockHint.style.display, 'block');
+    assert.equal(elems.poolMeta.textContent, '受管标签页：2（生成中 1）');
+  }
+});
+

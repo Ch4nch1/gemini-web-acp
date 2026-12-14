@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini Web ACP Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #18181b;
+      --muted: #71717a;
+      --card: #f4f4f5;
+      --border: #e4e4e7;
+      --accent: #2563eb;
+      --ok: #16a34a;
+      --warn: #d97706;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #18181b;
+        --fg: #f4f4f5;
+        --muted: #a1a1aa;
+        --card: #27272a;
+        --border: #3f3f46;
+        --accent: #3b82f6;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 310px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    .dot.online {
+      background: var(--ok);
+    }
+    .card {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .label-title {
+      font-weight: 500;
+      margin-bottom: 3px;
+    }
+    .hint {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .env-lock {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--warn);
+      display: none;
+    }
+    .meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    button {
+      font: inherit;
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: var(--accent);
+    }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin-top: 2px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">Gemini Web ACP</span>
+    <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText">检测中...</span></span>
+  </div>
+
+  <div class="card">
+    <label class="row" for="autoLaunchToggle">
+      <div>
+        <div class="label-title">后台自动拉起浏览器</div>
+        <div class="hint">离线发消息时在后台静默启动受管浏览器（不抢焦点）；关闭后仅在浏览器已打开时自动连接。</div>
+      </div>
+      <input id="autoLaunchToggle" type="checkbox" checked>
+    </label>
+    <div id="envLockHint" class="env-lock">当前由环境变量 GEMINI_WEB_ACP_BROWSER_AUTOSTART 强制覆盖。</div>
+  </div>
+
+  <div class="meta">
+    <span id="poolMeta">受管标签页：0</span>
+    <button id="reconnectBtn" type="button">立即重连</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

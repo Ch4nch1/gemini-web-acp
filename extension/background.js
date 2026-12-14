@@ -28,6 +28,12 @@
   let lastRotateIndex = 0;
 
   let managedWindowId = null;
+  let bridgePreferences = {
+    autoLaunchBrowser: true,
+    persistedAutoLaunchBrowser: true,
+    lockedByEnv: false,
+    updatedAt: 0,
+  };
   // sessionId -> { sessionId, tabId, conversationUrl, activeTurnId, generating, updatedAt }
   const sessionTabs = new Map();
   // tabId -> sessionId
@@ -155,6 +161,49 @@
 
   /* ------------------------------------------------ WebSocket Transport */
 
+  function applyRemotePreferences(remote) {
+    if (!remote || typeof remote !== 'object') return;
+    const persisted = typeof remote.persistedAutoLaunchBrowser === 'boolean'
+      ? remote.persistedAutoLaunchBrowser
+      : (typeof remote.autoLaunchBrowser === 'boolean' ? remote.autoLaunchBrowser : bridgePreferences.persistedAutoLaunchBrowser);
+    const effective = typeof remote.autoLaunchBrowser === 'boolean' ? remote.autoLaunchBrowser : persisted;
+    const updatedAt = Number.isFinite(remote.updatedAt) ? remote.updatedAt : bridgePreferences.updatedAt;
+    bridgePreferences = {
+      autoLaunchBrowser: effective,
+      persistedAutoLaunchBrowser: persisted,
+      lockedByEnv: Boolean(remote.lockedByEnv),
+      updatedAt,
+    };
+    try {
+      chrome.storage?.local?.set?.({
+        autoLaunchBrowser: persisted,
+        preferencesUpdatedAt: updatedAt,
+      });
+    } catch {}
+  }
+
+  async function setBridgePreferences({ autoLaunchBrowser }) {
+    const desired = Boolean(autoLaunchBrowser);
+    const updatedAt = Date.now();
+    bridgePreferences = {
+      ...bridgePreferences,
+      autoLaunchBrowser: bridgePreferences.lockedByEnv ? bridgePreferences.autoLaunchBrowser : desired,
+      persistedAutoLaunchBrowser: desired,
+      updatedAt,
+    };
+    try {
+      await chrome.storage?.local?.set?.({
+        autoLaunchBrowser: desired,
+        preferencesUpdatedAt: updatedAt,
+      });
+    } catch {}
+    const wsSent = wsSend({
+      type: 'SET_PREFERENCES',
+      preferences: { autoLaunchBrowser: desired, updatedAt },
+    });
+    return { ok: true, wsSent, preferences: { ...bridgePreferences } };
+  }
+
   async function loadBridgeConfig() {
     let fileCfg = {};
     try {
@@ -164,8 +213,20 @@
 
     let storageCfg = {};
     try {
-      storageCfg = (await chrome.storage.local.get(['wsUrl', 'token'])) || {};
+      storageCfg = (await chrome.storage.local.get(['wsUrl', 'token', 'autoLaunchBrowser', 'preferencesUpdatedAt'])) || {};
     } catch {}
+
+    if (typeof storageCfg.autoLaunchBrowser === 'boolean') {
+      const storedTs = Number.isFinite(storageCfg.preferencesUpdatedAt) ? storageCfg.preferencesUpdatedAt : 0;
+      if (storedTs >= bridgePreferences.updatedAt) {
+        bridgePreferences = {
+          ...bridgePreferences,
+          autoLaunchBrowser: bridgePreferences.lockedByEnv ? bridgePreferences.autoLaunchBrowser : storageCfg.autoLaunchBrowser,
+          persistedAutoLaunchBrowser: storageCfg.autoLaunchBrowser,
+          updatedAt: storedTs,
+        };
+      }
+    }
 
     return {
       wsUrl: storageCfg.wsUrl || fileCfg.wsUrl || DEFAULT_WS_URL,
@@ -183,9 +244,13 @@
     }
   }
 
+  function computeReconnectDelayMs(attempt) {
+    return Math.min(500 * Math.pow(2, Math.min(Math.max(0, Number(attempt) || 0), 3)), 2500);
+  }
+
   function scheduleReconnect() {
     if (reconnectTimer) return;
-    const delayMs = Math.min(1000 * Math.pow(2, Math.min(reconnectAttempt, 4)), 15000);
+    const delayMs = computeReconnectDelayMs(reconnectAttempt);
     reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -215,6 +280,14 @@
           extensionVersion: EXTENSION_VERSION,
           userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'node',
           managedTabs: snapshotManagedTabs(),
+          ...(bridgePreferences.updatedAt > 0
+            ? {
+                preferences: {
+                  autoLaunchBrowser: bridgePreferences.persistedAutoLaunchBrowser,
+                  updatedAt: bridgePreferences.updatedAt,
+                },
+              }
+            : {}),
         });
       };
 
@@ -226,6 +299,11 @@
           return;
         }
         if (!msg || typeof msg !== 'object') return;
+
+        if ((msg.type === 'HELLO_ACK' || msg.type === 'PREFERENCES_SYNC') && msg.preferences) {
+          applyRemotePreferences(msg.preferences);
+          return;
+        }
 
         if (msg.type === 'PING') {
           wsSend({
@@ -874,6 +952,35 @@
   function installChromeListeners() {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || typeof msg !== 'object') return false;
+
+      if (msg.type === 'GWA_POPUP_GET_STATUS') {
+        if (msg.reconnect && (!ws || ws.readyState === WebSocket.CLOSED)) {
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          reconnectAttempt = 0;
+          void connectWebSocket();
+        }
+        const entries = Array.from(sessionTabs.values());
+        sendResponse({
+          ok: true,
+          wsConnected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+          wsConnecting: Boolean(wsConnecting),
+          managedTabCount: entries.length,
+          generatingCount: entries.filter((e) => e.generating).length,
+          preferences: { ...bridgePreferences },
+        });
+        return false;
+      }
+
+      if (msg.type === 'GWA_POPUP_SET_PREFERENCES') {
+        setBridgePreferences({ autoLaunchBrowser: Boolean(msg.autoLaunchBrowser) })
+          .then(sendResponse)
+          .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+        return true;
+      }
+
       const tabId = sender.tab?.id;
       const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
 
@@ -1026,6 +1133,10 @@
     keepalivePorts,
     parseConversationId,
     isBlankNewChatUrl,
+    computeReconnectDelayMs,
+    getBridgePreferences: () => ({ ...bridgePreferences }),
+    setBridgePreferences,
+    applyRemotePreferences,
     safeCloseTab,
     sendTabMessageWithRetry,
     waitForBlankTabReady,

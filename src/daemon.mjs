@@ -14,6 +14,7 @@ import {
   WebAcpError,
   baseUrl,
   computeMonotonicStreamDelta,
+  connectWaitMs as resolveConnectWaitMs,
   dbPath,
   defaultToolTransport,
   ensureStateDir,
@@ -21,6 +22,7 @@ import {
   isAllowedLoopbackOrigin,
   isPlainObject,
   port as resolvePort,
+  readDaemonPreferences,
   readUpstreamsLock,
   sha256,
   shortSid,
@@ -28,6 +30,7 @@ import {
   stateDir,
   syncExtensionBootstrapFile,
   tokenPath,
+  writeDaemonPreferences,
   wsExtensionUrl,
 } from './constants.mjs';
 import { ManagedBrowserController } from './browser.mjs';
@@ -126,13 +129,16 @@ export class WebTaskCoordinator {
     store,
     wsHub,
     webcodex = new LoopbackWebCodexClient(),
-    browser = new ManagedBrowserController(),
+    browser = null,
+    env = process.env,
     sessionMcp,
-    defaultTransport = defaultToolTransport(),
-    nativeChipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
+    defaultTransport = defaultToolTransport(env),
+    nativeChipAppName = env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
     mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
     reconnectGraceMs = DEFAULT_WS_RECONNECT_GRACE_MS,
+    connectWaitMs,
+    autoLaunchBrowser = undefined,
     maxReactSteps = DEFAULT_MAX_REACT_STEPS,
     proactiveRolloverSteps = DEFAULT_PROACTIVE_ROLLOVER_STEPS,
     proactiveRolloverChars = DEFAULT_PROACTIVE_ROLLOVER_CHARS,
@@ -147,12 +153,16 @@ export class WebTaskCoordinator {
     this.wsHub = wsHub;
     this.webcodex = webcodex;
     this.browser = browser;
+    this.env = env;
     this.sessionMcp = sessionMcp || new SessionMcpRegistry({ log });
     this.defaultTransport = defaultTransport;
     this.nativeChipAppName = nativeChipAppName;
     this.timeoutMs = timeoutMs;
     this.mcpSettleGraceMs = mcpSettleGraceMs;
     this.reconnectGraceMs = Math.max(0, Number(reconnectGraceMs ?? DEFAULT_WS_RECONNECT_GRACE_MS));
+    this.connectWaitMs = Math.max(0, Number(connectWaitMs ?? resolveConnectWaitMs(env)));
+    this.autoLaunchBrowserOverride = typeof autoLaunchBrowser === 'boolean' ? autoLaunchBrowser : undefined;
+    this.browserAutoLaunchPromise = null;
     this.maxReactSteps = maxReactSteps;
     this.proactiveRolloverSteps = proactiveRolloverSteps;
     this.proactiveRolloverChars = proactiveRolloverChars;
@@ -176,6 +186,18 @@ export class WebTaskCoordinator {
     this.pumping = false;
     this.idleWaiters = [];
 
+    this.wsHub.getPreferences = () => this.getPreferences();
+    this.wsHub.on('hello_preferences', (incoming) => {
+      if (!isPlainObject(incoming) || typeof incoming.autoLaunchBrowser !== 'boolean') return;
+      const current = readDaemonPreferences(this.env);
+      if (Number(incoming.updatedAt || 0) > current.updatedAt) {
+        this.setPreferences({ autoLaunchBrowser: incoming.autoLaunchBrowser, updatedAt: incoming.updatedAt });
+      }
+    });
+    this.wsHub.on('preferences', (incoming) => {
+      if (!isPlainObject(incoming) || typeof incoming.autoLaunchBrowser !== 'boolean') return;
+      this.setPreferences({ autoLaunchBrowser: incoming.autoLaunchBrowser, updatedAt: incoming.updatedAt });
+    });
     this.wsHub.on('event', (evt) => this.#onExtensionEvent(evt));
     this.wsHub.on('disconnected', () => this.#onExtensionDisconnected());
     this.wsHub.on('ready', () => { void this.#onExtensionReady(); });
@@ -441,7 +463,8 @@ export class WebTaskCoordinator {
   async #onExtensionReady() {
     this.#clearDisconnectGraceTimer();
     if (this.turnWaiters.size === 0) return;
-    const activeEntries = [...this.turnWaiters.entries()];
+    const activeEntries = [...this.turnWaiters.entries()].filter(([, waiter]) => waiter.dispatched !== false);
+    if (activeEntries.length === 0) return;
     await Promise.all(activeEntries.map(async ([turnId, waiter]) => {
       try {
         const state = await this.wsHub.request('QUERY_TURN_STATE', {
@@ -486,10 +509,94 @@ export class WebTaskCoordinator {
     }));
   }
 
+  getPreferences() {
+    const prefs = readDaemonPreferences(this.env);
+    if (typeof this.autoLaunchBrowserOverride === 'boolean') {
+      return {
+        ...prefs,
+        autoLaunchBrowser: this.autoLaunchBrowserOverride,
+        lockedByCode: true,
+      };
+    }
+    return prefs;
+  }
+
+  setPreferences(patch = {}) {
+    writeDaemonPreferences(patch, this.env);
+    return this.getPreferences();
+  }
+
+  async #waitForWsOnline(waitMs, signal) {
+    if (this.wsHub.isOnline()) return true;
+    if (waitMs <= 0 || signal?.aborted) return Boolean(this.wsHub.isOnline());
+    if (typeof this.wsHub.waitForOnline === 'function') {
+      return this.wsHub.waitForOnline({ timeoutMs: waitMs, signal });
+    }
+    return new Promise((resolveWait) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.wsHub.off?.('ready', onReady);
+        signal?.removeEventListener?.('abort', onAbort);
+        resolveWait(Boolean(this.wsHub.isOnline()));
+      };
+      const onReady = () => finish();
+      const onAbort = () => finish();
+      const timer = setTimeout(finish, waitMs);
+      timer.unref?.();
+      this.wsHub.on?.('ready', onReady);
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+  }
+
+  async #ensureExtensionOnline({ signal, budgetMs } = {}) {
+    if (this.wsHub.isOnline() || signal?.aborted) return;
+    const prefs = this.getPreferences();
+    if (
+      prefs.autoLaunchBrowser &&
+      this.browser &&
+      typeof this.browser.status === 'function' &&
+      typeof this.browser.launch === 'function'
+    ) {
+      try {
+        const st = this.browser.status();
+        const profileReady = Boolean(st?.executable && (st.supportsUnpackedExtension || st.extensionInstalledInProfile));
+        if (!st?.running && profileReady) {
+          if (!this.browserAutoLaunchPromise) {
+            this.log({
+              event: 'browser_autolaunch_started',
+              appName: st.appName || null,
+              profileId: st.profileId || 'default',
+            });
+            this.browserAutoLaunchPromise = Promise.resolve()
+              .then(() => this.browser.launch({ hidden: true }))
+              .catch((err) => {
+                this.log({ event: 'browser_autolaunch_failed', detail: String(err?.message || err) });
+                return null;
+              })
+              .finally(() => {
+                this.browserAutoLaunchPromise = null;
+              });
+          }
+          await this.browserAutoLaunchPromise;
+        }
+      } catch (err) {
+        this.log({ event: 'browser_autolaunch_probe_failed', detail: String(err?.message || err) });
+      }
+    }
+    if (this.wsHub.isOnline() || signal?.aborted) return;
+    const effectiveWaitMs = budgetMs === undefined
+      ? this.connectWaitMs
+      : Math.min(this.connectWaitMs, Math.max(0, Number(budgetMs)));
+    if (effectiveWaitMs > 0) {
+      await this.#waitForWsOnline(effectiveWaitMs, signal);
+    }
+  }
+
   async listModels({ sessionId = null, mode = 'task' } = {}) {
     if (!VALID_MODES.has(mode)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
+    await this.#ensureExtensionOnline();
     const session = sessionId ? this.store.getSession(sessionId) : null;
     return this.wsHub.request('LIST_MODELS', {
       sessionId: sessionId || '__probe__',
@@ -499,6 +606,7 @@ export class WebTaskCoordinator {
   }
 
   async readQuota() {
+    await this.#ensureExtensionOnline();
     return this.wsHub.request('READ_QUOTA', {});
   }
 
@@ -513,6 +621,7 @@ export class WebTaskCoordinator {
         windowTitle: session.window_title || null,
       };
     }
+    await this.#ensureExtensionOnline();
     const res = await this.wsHub.request('SYNC_CONVERSATION', {
       sessionId,
       conversationUrl: session.conversation_url,
@@ -664,6 +773,14 @@ export class WebTaskCoordinator {
     timeoutMs,
     onCleanDelta,
   }) {
+    await this.#ensureExtensionOnline({
+      signal: slot.abortController.signal,
+      budgetMs: timeoutMs,
+    });
+    if (slot.abortController.signal.aborted) {
+      throw new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499);
+    }
+
     const turnId = `turn_${taskId}_${randomUUID().slice(0, 8)}`;
     slot.currentTurnId = turnId;
     let emittedCleanPrefix = '';
@@ -695,6 +812,7 @@ export class WebTaskCoordinator {
         taskId,
         sessionId: sessionId || taskId,
         allowUrlMigration,
+        dispatched: true,
         onDelta: (evt) => {
           const fullRaw = typeof evt.fullText === 'string' ? evt.fullText : '';
           const visibleText = stripToolBlocks
@@ -1462,6 +1580,7 @@ export function createDaemonServer({
   wsHub = new ExtensionWsHub({ token }),
   webcodex = new LoopbackWebCodexClient(),
   browser = new ManagedBrowserController(),
+  env = process.env,
   coordinator,
   upstreams = readUpstreamsLock(),
   onShutdown = null,
@@ -1473,6 +1592,7 @@ export function createDaemonServer({
     wsHub,
     webcodex,
     browser,
+    env,
     now,
     log,
   });
@@ -1523,11 +1643,32 @@ export function createDaemonServer({
         now: now(),
         ws: wsHub.status(),
         browser: browser.status(),
+        preferences: effectiveCoordinator.getPreferences(),
         webcodex: wcStatus,
         tasks: store.counts(),
         activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
         upstreams,
       });
+      return;
+    }
+
+    if (pathname === '/internal/preferences' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, preferences: effectiveCoordinator.getPreferences() });
+      return;
+    }
+
+    if (pathname === '/internal/preferences' && (req.method === 'PATCH' || req.method === 'POST')) {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      if (input.autoLaunchBrowser !== undefined && typeof input.autoLaunchBrowser !== 'boolean') {
+        throw new WebAcpError('ERR_INVALID_ARGUMENT', 'autoLaunchBrowser must be a boolean.');
+      }
+      const preferences = effectiveCoordinator.setPreferences({
+        ...(typeof input.autoLaunchBrowser === 'boolean' ? { autoLaunchBrowser: input.autoLaunchBrowser } : {}),
+        updatedAt: now(),
+      });
+      wsHub.sendJson?.({ type: 'PREFERENCES_SYNC', ts: now(), preferences });
+      sendJson(res, 200, { ok: true, preferences });
       return;
     }
 
@@ -1961,6 +2102,7 @@ export async function startDaemon(env = process.env) {
     wsHub,
     webcodex,
     browser,
+    env,
     log,
   });
 
@@ -1986,6 +2128,7 @@ export async function startDaemon(env = process.env) {
     wsHub,
     webcodex,
     browser,
+    env,
     coordinator,
     onShutdown: shutdown,
     log,

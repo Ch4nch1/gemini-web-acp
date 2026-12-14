@@ -317,8 +317,25 @@ export class ExtensionWsHub extends EventEmitter {
           managedTabs: Array.isArray(msg.managedTabs) ? msg.managedTabs : [],
           connectedAt: this.now(),
         };
-        conn.sendJson({ type: 'HELLO_ACK', ts: this.now() });
+        if (isPlainObject(msg.preferences)) {
+          this.emit('hello_preferences', msg.preferences);
+        }
+        const ackPrefs = typeof this.getPreferences === 'function' ? this.getPreferences() : null;
+        conn.sendJson({
+          type: 'HELLO_ACK',
+          ts: this.now(),
+          ...(isPlainObject(ackPrefs) ? { preferences: ackPrefs } : {}),
+        });
         this.emit('ready', this.extensionMeta);
+        return;
+      }
+
+      if (msg.type === 'SET_PREFERENCES' && isPlainObject(msg.preferences)) {
+        this.emit('preferences', msg.preferences);
+        const synced = typeof this.getPreferences === 'function' ? this.getPreferences() : null;
+        if (isPlainObject(synced)) {
+          conn.sendJson({ type: 'PREFERENCES_SYNC', ts: this.now(), preferences: synced });
+        }
         return;
       }
 
@@ -365,6 +382,30 @@ export class ExtensionWsHub extends EventEmitter {
 
   isOnline() {
     return Boolean(this.activeConn && !this.activeConn.closed);
+  }
+
+  sendJson(obj) {
+    if (!this.isOnline()) return false;
+    return this.activeConn.sendJson(obj);
+  }
+
+  waitForOnline({ timeoutMs = 15_000, signal } = {}) {
+    if (this.isOnline()) return Promise.resolve(true);
+    if (timeoutMs <= 0 || signal?.aborted) return Promise.resolve(this.isOnline());
+    return new Promise((resolveWait) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.off('ready', onReady);
+        signal?.removeEventListener('abort', onAbort);
+        resolveWait(this.isOnline());
+      };
+      const onReady = () => finish();
+      const onAbort = () => finish();
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      this.on('ready', onReady);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   status() {

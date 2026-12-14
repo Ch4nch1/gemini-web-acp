@@ -2196,7 +2196,7 @@
     const pairs = [];
     const count = Math.max(queries.length, resps.length);
     for (let i = 0; i < count; i += 1) {
-      const p = queries[i] ? normText(queries[i].innerText || queries[i].textContent) : '';
+      const p = queries[i] ? extractCleanUserQueryText(queries[i]) : '';
       const r = resps[i] ? extractResponseMarkdown(resps[i]) : '';
       if (p) pairs.push({ prompt: p, reply: r });
     }
@@ -2210,7 +2210,10 @@
     }
     if (anchorIdx < 0) return [];
     return pairs.slice(anchorIdx + 1).filter(
-      (item) => !item.prompt.startsWith('[Local WebCodex Tool Results]') && !item.prompt.includes('[gwa:'),
+      (item) =>
+        !item.prompt.startsWith('[Local WebCodex Tool Results]') &&
+        !item.prompt.startsWith('[Local Tool Protocol Error]') &&
+        !item.prompt.includes('[gwa:'),
     );
   }
 
