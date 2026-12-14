@@ -248,20 +248,34 @@
     return { fingerprint: String(text).slice(0, 120), text, allowLabel: allowLabels[allowLabels.length - 1], labels };
   }
 
-  // Clicks only after the host answered allow. The label guard keeps a deny button out of reach.
-  function clickConfirmationCard(action) {
+  function cardFingerprint(card) {
+    return String(normText(card.innerText || card.textContent || '')).slice(0, 120);
+  }
+
+  // The newest visible card only when its fingerprint matches the one the host decided on.
+  function findMatchingCard(expectedFingerprint) {
     const cards = getVisibleConfirmationCards();
-    if (cards.length === 0) return { clicked: false, reason: 'no_card' };
+    if (cards.length === 0) return null;
     const card = cards[cards.length - 1];
+    if (expectedFingerprint && cardFingerprint(card) !== expectedFingerprint) return null;
+    return card;
+  }
+
+  // allow: click the newest non-deny button. deny: click a deny button, or report that none exists.
+  function clickConfirmationCard({ allow = true, fingerprint = '' } = {}) {
+    const card = findMatchingCard(fingerprint);
+    if (!card) return { clicked: false, reason: 'card_changed' };
     const scope = card.querySelector('.button-group') || card;
-    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => isCssVisible(b) && !b.disabled);
-    const target = buttons.filter((b) => {
-      const label = normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '');
-      return label && !DENY_LABEL_RE.test(label);
-    }).pop();
-    if (!target) return { clicked: false, reason: 'no_allow_button' };
-    dispatchRealClick(target);
-    return { clicked: true, label: normText(target.innerText || target.textContent || '') };
+    const labelled = Array.from(scope.querySelectorAll('button'))
+      .filter((b) => isCssVisible(b) && !b.disabled)
+      .map((b) => ({ button: b, label: normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '') }))
+      .filter((entry) => entry.label);
+    const target = allow
+      ? labelled.filter((entry) => !DENY_LABEL_RE.test(entry.label)).pop()
+      : labelled.find((entry) => DENY_LABEL_RE.test(entry.label));
+    if (!target) return { clicked: false, reason: allow ? 'no_allow_button' : 'no_deny_button' };
+    dispatchRealClick(target.button);
+    return { clicked: true, label: target.label, action: allow ? 'allow' : 'deny' };
   }
 
   function getResponseContainers() {
@@ -1214,7 +1228,16 @@
     if (!cur || cur === prev) return { delta: '', replace: false };
     if (!prev) return { delta: cur, replace: false };
     if (cur.startsWith(prev)) return { delta: cur.slice(prev.length), replace: false };
-    return { delta: cur, replace: true };
+    // Lines that match are kept. Only the rewritten tail is replaced, so a long reasoning
+    // block that Gemini rewrites once does not repeat every earlier line in a new bubble.
+    const prevLines = prev.split('\n');
+    const curLines = cur.split('\n');
+    let shared = 0;
+    while (shared < prevLines.length && shared < curLines.length && prevLines[shared] === curLines[shared]) {
+      shared += 1;
+    }
+    // Start at the first changed line, so unchanged lines are never sent again.
+    return { delta: curLines.slice(shared).join('\n'), replace: true };
   }
 
   function extractThinkingText(container) {
@@ -1975,8 +1998,11 @@
         return false;
       }
 
-      if (msg.type === 'GWA_APPROVE_CARD') {
-        sendResponse(clickConfirmationCard());
+      if (msg.type === 'GWA_APPROVE_CARD' || msg.type === 'GWA_REJECT_CARD') {
+        sendResponse(clickConfirmationCard({
+          allow: msg.type === 'GWA_APPROVE_CARD',
+          fingerprint: msg.fingerprint || '',
+        }));
         return false;
       }
 

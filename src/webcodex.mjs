@@ -442,7 +442,7 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     'Available tools:',
     ...compactTools,
     ...(hostTools.length
-      ? [`Host MCP tools need host approval on every call, so expect a pause before results: ${hostTools.join(', ')}`]
+      ? [`Host MCP tools run under the host orchestrator's policy, which decides whether a call pauses: ${hostTools.slice(0, 16).join(', ')}`]
       : []),
     'When citing local files in your final answer, write inline backticks like `src/index.ts:42` (never Markdown links).',
   ].join('\n');

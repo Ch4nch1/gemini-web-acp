@@ -909,6 +909,7 @@ export function createAcpHandler({
         const assistantMessageId = `msg-${taskId}`;
         const thoughtMessageId = `thought-${taskId}`;
         let thoughtSegment = 0;
+        const MAX_THOUGHT_SEGMENTS = 12;
         activeTurns.set(sessionId, { taskId, controller, settled });
 
         try {
@@ -969,8 +970,9 @@ export function createAcpHandler({
                 });
               } else if (evt.type === 'thought_delta' && typeof evt.delta === 'string' && evt.delta) {
                 // A rewritten thought starts a new thought item, so T3 never appends a
-                // replacement to the earlier text and a word is never split.
-                if (evt.replace) thoughtSegment += 1;
+                // replacement to the earlier text and a word is never split. The cap keeps a
+                // long rewrite-heavy reasoning turn from opening many duplicate bubbles.
+                if (evt.replace && thoughtSegment < MAX_THOUGHT_SEGMENTS - 1) thoughtSegment += 1;
                 sendNotification(sessionId, {
                   sessionUpdate: 'agent_thought_chunk',
                   messageId: `${thoughtMessageId}-${thoughtSegment}`,

@@ -1209,8 +1209,38 @@ test('a rewritten thought is a replacement, not a delta split inside a word', ()
   assert.equal(appended.replace, false);
   assert.equal(`${first}${appended.delta}`, second);
 
+  // A rewrite of only the last line resends that line, not the whole unchanged block.
   const rewritten = dom.computeThoughtUpdate(second, 'Initiated a request.\nListing projects in benda, .agents, and samples');
   assert.equal(rewritten.replace, true);
-  assert.equal(rewritten.delta, 'Initiated a request.\nListing projects in benda, .agents, and samples');
+  assert.equal(rewritten.delta, 'Listing projects in benda, .agents, and samples');
   assert.ok(!rewritten.delta.startsWith('enda'));
+  assert.ok(!rewritten.delta.includes('Initiated a request'), 'unchanged lines must not repeat');
+
+  // A single-line rewrite never resends the earlier lines either.
+  const single = dom.computeThoughtUpdate('step one\nstep two\nstep three', 'step one\nstep two\nstep 3');
+  assert.equal(single.replace, true);
+  assert.equal(single.delta, 'step 3');
+});
+
+test('a stale card fingerprint never clicks, and a deny click picks a deny button', () => {
+  const { dom, body } = loadContentEngine();
+  const allow = h('button', {}, ['Allow once']);
+  const deny = h('button', {}, ['Deny']);
+  allow.onclick = () => { allow.clicked = true; };
+  deny.onclick = () => { deny.clicked = true; };
+  body.appendChild(h('remy-confirmation-card-v2', {}, [
+    h('div', { class: 'button-group' }, [deny, allow]),
+  ]));
+  const fp = dom.describeConfirmationCards().fingerprint;
+
+  const stale = dom.clickConfirmationCard({ allow: true, fingerprint: 'a-different-card' });
+  assert.equal(stale.clicked, false);
+  assert.equal(stale.reason, 'card_changed');
+  assert.equal(allow.clicked, undefined);
+
+  const rejected = dom.clickConfirmationCard({ allow: false, fingerprint: fp });
+  assert.equal(rejected.clicked, true);
+  assert.equal(rejected.action, 'deny');
+  assert.equal(deny.clicked, true);
+  assert.equal(allow.clicked, undefined);
 });

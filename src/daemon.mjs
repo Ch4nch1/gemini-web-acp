@@ -301,20 +301,35 @@ export class WebTaskCoordinator {
         args: { labels: evt.label || '', text: String(evt.text || '').slice(0, 400) },
         signal: this.inFlightTasks.get(taskId)?.abortController?.signal,
       }).then(async (allowed) => {
-        if (!allowed) {
-          this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
-          return;
-        }
         const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
         if (!sessionId) return;
-        const res = await this.wsHub.request('APPROVE_CARD', { sessionId, turnId: evt.turnId }, { timeoutMs: 4_000 }).catch(() => ({ clicked: false }));
-        this.emitTaskEvent(taskId, {
-          type: 'approval',
-          callId,
-          allowed: Boolean(res?.clicked),
-          label: res?.label || evt.label || 'Allow',
-          ts: this.now(),
-        });
+        const res = await this.wsHub.request(
+          allowed ? 'APPROVE_CARD' : 'REJECT_CARD',
+          { sessionId, turnId: evt.turnId, fingerprint: evt.fingerprint || '' },
+          { timeoutMs: 4_000 },
+        ).catch(() => ({ clicked: false }));
+        if (allowed) {
+          this.emitTaskEvent(taskId, {
+            type: 'approval',
+            callId,
+            allowed: Boolean(res?.clicked),
+            label: res?.label || evt.label || 'Allow',
+            ts: this.now(),
+          });
+          return;
+        }
+        this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
+        // A card left on screen keeps the page busy until the timeout. Rejecting it clears the
+        // page; when the card offers no reject button, fail the turn instead of waiting ~9 minutes.
+        if (!res?.clicked) {
+          const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+          this.turnWaiters.delete(evt.turnId);
+          waiter?.reject(new WebAcpError(
+            'ERR_PERMISSION_DENIED',
+            'The host denied the Gemini Web confirmation card and the card could not be dismissed.',
+            403,
+          ));
+        }
       });
       return;
     }
