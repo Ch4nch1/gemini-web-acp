@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import readline from 'node:readline';
 import test from 'node:test';
 import { createDaemonBackend, serveAcp } from '../src/acp.mjs';
-import { normalizeWebcodexMcpUrl, sha256 } from '../src/constants.mjs';
+import { computeMonotonicStreamDelta, normalizeWebcodexMcpUrl, sha256 } from '../src/constants.mjs';
 import { createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs';
 import { TaskStore } from '../src/store.mjs';
 import {
@@ -482,12 +482,16 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
 test('streaming holdback keeps a trailing single backtick so the final tail never repeats', () => {
   const nonce = 'n0nce1234567890';
   const tools = [{ name: 'read_files', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }];
-  const steps = ['Here is `benda`', 'Here is `benda`, `', 'Here is `benda`, `.agents`'];
+  const finalText = 'Listing: `benda`, `.agents`';
+  const steps = ['Listing:', 'Listing: `benda`', 'Listing: `benda`, `', finalText];
   let previous = '';
   for (const step of steps) {
     const visible = stripLoopbackToolBlocks(step, { streaming: true, nonce, tools });
     assert.ok(visible.startsWith(previous), `visible text shrank: ${JSON.stringify({ previous, visible })}`);
     previous = visible;
   }
-  assert.equal(previous, steps[steps.length - 1]);
+  // Monotonicity alone passes on the old code; the defect is streamed text trailing the final text.
+  const finalVisible = stripLoopbackToolBlocks(finalText, { streaming: false, nonce, tools });
+  assert.equal(previous, finalVisible);
+  assert.equal(computeMonotonicStreamDelta(previous, finalVisible), '');
 });
