@@ -246,6 +246,7 @@ test('Step 1: Chinese Periodic Table 列表视图 toggle, atomic-number card fal
                 h('span', {}, ['4 Carbon']),
                 h('span', {}, ['编程与复杂推理']),
               ]));
+              menu.appendChild(h('button', { role: 'menuitem' }, ['思考等级']));
             },
           }, ['列表视图']),
         ]);
@@ -261,7 +262,7 @@ test('Step 1: Chinese Periodic Table 列表视图 toggle, atomic-number card fal
     });
     assert.equal(viaMsg.ok, true);
     assert.equal(switchedToTask, true, 'GWA_LIST_MODELS must apply msg.mode on blank landing page');
-    assert.equal(viaMsg.models.length, 2);
+    assert.equal(viaMsg.models.length, 2, '思考等级 submenu trigger must be filtered out of model list');
     assert.equal(viaMsg.models[0].label, '4 Neon — 深度分析');
     assert.equal(viaMsg.models[1].label, '4 Carbon — 编程与复杂推理');
 
@@ -331,7 +332,29 @@ test('Step 1: Chinese Periodic Table 列表视图 toggle, atomic-number card fal
 });
 
 test('Step 1: Chinese & English quota parser distinguishes 剩余 % vs 已使用 % and /sync hydrates cold-start sessions', async () => {
-  const { dom } = bootDom();
+  const { dom, body } = bootDom();
+
+  // Delayed SPA mount + Simplified Chinese "设置和帮助" with mat-icon ligature text
+  setTimeout(() => {
+    body.appendChild(h('button', {
+      onclick: () => {
+        body.appendChild(h('button', {
+          role: 'menuitem',
+          onclick: () => {
+            body.appendChild(h('div', {}, [
+              '设置和帮助 用量限额 五小时限额 已使用 12% 重置时间：今晚 23:00 每周限额 剩余 90% 重置时间：12月15日',
+            ]));
+          },
+        }, [h('mat-icon', {}, ['data_usage']), h('span', {}, ['用量限额'])]));
+      },
+    }, [h('mat-icon', {}, ['settings']), h('span', {}, ['设置和帮助'])]));
+  }, 30);
+  const openedQuota = await dom.openSettingsAndScrapeUsage({ stepSleepMs: 25, maxPolls: 3, bootTimeoutMs: 250 });
+  assert.equal(openedQuota.found, true);
+  assert.equal(openedQuota.five_hour.used_percent, 12);
+  assert.equal(openedQuota.five_hour.remaining_percent, 88);
+  assert.equal(openedQuota.weekly.remaining_percent, 90);
+  assert.equal(openedQuota.weekly.used_percent, 10);
 
   // Chinese UI displaying "剩余 82%" (remaining, NOT used!) and "五小时限额"
   const zhRemaining = dom.scrapeUsageFromText(

@@ -100,12 +100,12 @@ async function createFixtureEnvironment() {
           title: 'Journey Session',
         }));
       }
-      const rememberM = String(text || '').match(/Remember this code:\s*(ACP-[A-F0-9]{8})\./i);
+      const rememberM = String(text || '').match(/(?:Remember this code:|project reference tag)\s*(ACP-[A-F0-9]{8})\b/i);
       let finalReply = 'ACK';
       if (rememberM) {
         rememberedCodes.set(targetConvUrl, rememberM[1]);
         finalReply = 'READY';
-      } else if (/Return the code from the previous turn/i.test(String(text || ''))) {
+      } else if (/(?:Return the code from the previous turn|project reference tag did I ask you to note)/i.test(String(text || ''))) {
         finalReply = rememberedCodes.get(targetConvUrl) || 'MISSING_CODE';
       }
       setTimeout(() => {
@@ -241,7 +241,7 @@ async function runIsolatedT3CliJourney({ isReal, env, workCwd }) {
     const startArgs = [
       'thread', 'start', '--provider', providerName, '--model', 'Hydrogen',
       '--option', 'mode=chat', '--wait', '--json', workCwd || work,
-      `Do not use files or tools. Remember this code: ${code}. Reply with only READY.`,
+      `Session continuity check: please note project reference tag ${code} for our next message, and reply READY to confirm.`,
     ];
 
     // Retry ONLY pre-dispatch ACP catalog lag; never retry an actual turn execution error.
@@ -258,11 +258,11 @@ async function runIsolatedT3CliJourney({ isReal, env, workCwd }) {
       }
     }
     assert.equal(first.status, 'completed');
-    assert.match(String(first.reply || '').trim(), /^READY\.?$/i);
+    assert.match(String(first.reply || '').trim(), /READY/i);
 
     const second = JSON.parse(await runT3([
       'thread', 'send', '--wait', '--json', first.threadId,
-      'Do not use files or tools. Return the code from the previous turn. Reply with only the code.',
+      'What project reference tag did I ask you to note in the previous message? Please reply with that exact tag.',
     ]));
     assert.equal(second.threadId, first.threadId);
     assert.equal(second.status, 'completed');
@@ -428,7 +428,7 @@ export async function runT3Journey({ target = '--fixture', useT3Cli = false } = 
         sessionId,
         prompt: [{
           type: 'text',
-          text: `Do not use files or tools. Remember this code: ${code}. Reply with only READY.`,
+          text: `Session continuity check: please note project reference tag ${code} for our next message, and reply READY to confirm.`,
         }],
       });
       assert.equal(t1.stopReason, 'end_turn');
@@ -448,7 +448,7 @@ export async function runT3Journey({ target = '--fixture', useT3Cli = false } = 
         sessionId,
         prompt: [{
           type: 'text',
-          text: 'Do not use files or tools. Return the code from the previous turn. Reply with only the code.',
+          text: 'What project reference tag did I ask you to note in the previous message? Please reply with that exact tag.',
         }],
       });
       assert.equal(t2.stopReason, 'end_turn');

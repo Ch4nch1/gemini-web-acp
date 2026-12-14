@@ -24,10 +24,36 @@
 
 本轮只读检查时，托管 Chrome 进程仍在，18769 端口没有监听。未关闭或重启浏览器，未启动 daemon，也未修改其共享配置。页面加载可能较慢，不应以短等待后的空白页面推断崩溃或未渲染。
 
-## 仍需验证
+## 仍需验证（截至 2026-12-13）
 
 - 真实登录页面中模型菜单的内容、打开时机与空列表原因。
 - 真实模型切换、两会话并发轮换、隐藏窗口，以及 WebCodex 实际工具调用。
 - 原生 MCP 授权卡片行为；不得在没有明确授权时自动批准真实权限。
 - 由 T3 Code、Orca 各自发起的真实端到端会话。
 - `upstreams.lock.json` 中 Orca 的 `spawnFlags` 当前写有 `--experimental-acp`，与此前检查本机 Orca 的 `--approval-mode default` 不一致；需核实字段语义及目标版本后再修改。
+
+## 2026-12-14 实机复核补充（v0.3.0）
+
+在托管品牌版 `Google Chrome` 已登录同一独立 Profile、手动刷新 `extension/` 至 `0.3.0` 且 `activeSessionsCount === 0` 的空闲状态下，执行了单次受控实机复核：
+
+### 本轮已实机确认的事项
+
+- **中文 Gemini 4 元素周期表模型菜单探测（解决 2026-12-13 `models: []`）**：
+  - `listModels("task")` 实机返回 `ok: true`，解析出 3 个可用模型项：`日常帮助 — 4 Hydrogen`、`更深入的分析 — 4 Neon`、`代码和复杂工作 — 4 Carbon`。
+  - `listModels("chat")` 实机在空白落地页切换至 `对话` 模式，返回 `自动 — 根据需求调整回答` 及上述 3 个 Gemini 4 模型项。（注：首次探测时菜单底部的子菜单触发项 `思考等级` 一并出现在 `models` 末尾；已在 `extension/content.js` 的 `NON_MODEL_MENU_CHROME_RE` 增补 `thinking level` / `思考等级` 过滤并补齐单测，待下次刷新扩展后在浏览器侧生效。）
+- **真实页面模型切换（`Neon -> Hydrogen`）**：
+  - 复核前页面当前模型为 `Neon`；经 ACP `session/set_config_option` 设为 `Hydrogen` 并完成一轮真实生成后，后续探针独立回读页面选择器显示 `selected: "Hydrogen"`。
+- **`scripts/journeys/t3-journey.mjs --real` 双轮 ACP stdio 子进程端到端验收通过**：
+  - 真实拉起 `src/cli.mjs acp` 子进程完成 `initialize`、`session/new`、`mode=chat`、`model=Hydrogen` 及 `/models` 斜杠命令探测（`modelsProbed: true`）。
+  - 第 1 轮在新标签页（`newChat: true`）提交项目参考标签并流式收回 `READY`；独立查询 `/internal/session/:id` 确认 SQLite `turns === 1` 且 `conversation_url` 已从 `/app` 迁移并持久化为 `/app/<conversation-id>`。
+  - 第 2 轮复用同一 `conversation_url`（`newChat: false`）准确召回第 1 轮随机生成的 `ACP-<HEX>` 标签（`recalledCode: true`），独立查询 SQLite 确认 `turns === 2` 且 `conversation_url` 未发生漂移（`sameConversationUrl: true`），随后完成 `session/close` 与临时会话页签清理。（注：初版负面祈使英文提示词 `Do not use files or tools. Remember this code...` 在中文 `4 Hydrogen` 下触发了网页前端预设拒答，改为自然会话连通性标签表述后单次无重试通过。）
+- **配置隔离与契约锁定核实**：
+  - 测试与替身旅程均已隔离临时状态目录，不再在单测中覆写共享连接配置；`upstreams.lock.json` 中 Orca `1.4.301` 的 `spawnFlags` 已核实并对齐为 `["--acp", "--approval-mode", "default"]`。
+
+### 本轮实机未通过或仍待验证的边界
+
+- **`/internal/quota` 实机暂未读出百分比（返回 `ok: true, found: false`）**：
+  - 本轮实机调用 `getQuota()` 正常走完后台临时页签打开与关闭闭环（未打断会话，无报错），但返回 `found: false`、`five_hour.status: "unavailable"`、`weekly.status: "unavailable"`。
+  - 代码排查发现旧版 `openSettingsAndScrapeUsage` 在后台新建页签中未等待 Angular SPA 挂载完成，且仅匹配 `/设置与帮助/`（简体中文实际文案为带图标字体的 `设置和帮助`）。已在 `extension/content.js` 补上 SPA 挂载等待、`mat-icon` 剥离与 `设置[和与及]帮助` 匹配，但在浏览器扩展再次刷新并确认当前账号等级是否展示 `用量限额` 百分比面板前，**不得将设置页配额抓取标为已实机验证**。
+- **宿主图形界面与高阶并发场景**：
+  - `t3-journey.mjs --real` 验证的是 `src/cli.mjs acp` 真实 stdio 子进程与 daemon/扩展链路，尚不等同于从 T3 Code 或 Orca 图形界面直接发起的多步本地工具调用回合；两会话 `2200ms` 并发轮换与页面原生 `remy-confirmation-card-v2` 授权卡片实机点击仍属于替身与契约验证范围。

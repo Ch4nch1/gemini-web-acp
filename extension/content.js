@@ -653,7 +653,7 @@
   const LIST_VIEW_TOGGLE_RE =
     /^(?:list\s*view|列表视图|列表模式|切换(?:到|为)?列表)(?:\s|$|—)/i;
   const NON_MODEL_MENU_CHROME_RE =
-    /^(?:full\s*table|periodic\s*table|list\s*view|close|dismiss|upgrade|unlock\b|learn\s*more|完整表格|元素周期表|周期表视图|列表视图|列表模式|切换(?:到|为)?列表|关闭|升级|解锁|了解更多)(?:\s|$|—)/i;
+    /^(?:full\s*table|periodic\s*table|list\s*view|thinking\s*level|close|dismiss|upgrade|unlock\b|learn\s*more|完整表格|元素周期表|周期表视图|列表视图|列表模式|切换(?:到|为)?列表|思考等级|思考深度|思考级别|关闭|升级|解锁|了解更多)(?:\s|$|—)/i;
 
   function extractMenuItemSegments(el) {
     const clone = el.cloneNode(true);
@@ -1861,34 +1861,67 @@
     };
   }
 
-  async function openSettingsAndScrapeUsage({ stepSleepMs = 600, maxPolls = 8 } = {}) {
+  async function openSettingsAndScrapeUsage({ stepSleepMs = 600, maxPolls = 10, bootTimeoutMs = 5000 } = {}) {
     const inlineFirst = scrapeUsageFromText(document.body?.innerText || document.body?.textContent || '');
     if (inlineFirst.found) return inlineFirst;
 
-    const clickByPatterns = (patterns) => {
-      const nodes = document.querySelectorAll('button, a, [role="menuitem"], [role="button"], [role="listitem"], span, div');
-      for (const el of nodes) {
+    const settingsPatterns = [/Settings\s*(?:&|and)?\s*help/i, /^Settings$/i, /设置[和与及]帮助/, /^设置$/];
+    const menuPatterns = [/Main\s+menu/i, /Expand\s+menu/i, /Toggle\s+navigation/i, /主菜单/, /展开菜单/];
+    const usagePatterns = [/Usage\s+limits?/i, /^Usage$/i, /用量限额/, /用量限制/, /使用限额/, /使用限制/, /^用量$/];
+
+    const findControlByPatterns = (patterns) => {
+      const interactive = document.querySelectorAll(
+        'button, a, [role="menuitem"], [role="button"], [role="listitem"], mat-list-item, [tabindex="0"]',
+      );
+      const candidates = interactive.length > 0
+        ? interactive
+        : document.querySelectorAll('span, div');
+      for (const el of candidates) {
         if (!isCssVisible(el)) continue;
-        const txt = normText(el.textContent);
-        const aria = normText(el.getAttribute?.('aria-label') || '');
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll?.('mat-icon, svg, .mat-icon').forEach((n) => n.remove());
+        const txt = normText(clone.textContent);
+        const aria = normText(
+          el.getAttribute?.('aria-label') || el.getAttribute?.('mattooltip') || el.getAttribute?.('title') || '',
+        );
         if ((txt.length + aria.length) > 120) continue;
-        if (patterns.some((re) => re.test(txt) || re.test(aria))) {
-          const target = el.closest?.('button, a, [role="menuitem"], [role="button"], [role="listitem"]') || el;
-          dispatchRealClick(target);
-          return true;
+        if (patterns.some((re) => (txt && re.test(txt)) || (aria && re.test(aria)))) {
+          return el.closest?.('button, a, [role="menuitem"], [role="button"], [role="listitem"], mat-list-item') || el;
         }
       }
-      return false;
+      return null;
     };
 
-    const settingsHit = clickByPatterns([/Settings\s*&?\s*help/i, /^Settings$/i, /设置与帮助/, /^设置$/]);
+    const clickByPatterns = (patterns) => {
+      const target = findControlByPatterns(patterns);
+      if (!target) return false;
+      dispatchRealClick(target);
+      return true;
+    };
+
+    if (bootTimeoutMs > 0) {
+      const bootDeadline = Date.now() + bootTimeoutMs;
+      while (
+        Date.now() < bootDeadline &&
+        !findEditor() &&
+        !findControlByPatterns(settingsPatterns) &&
+        !findControlByPatterns(menuPatterns)
+      ) {
+        await sleep(Math.min(150, Math.max(20, stepSleepMs)));
+      }
+    }
+
+    const settingsHit = clickByPatterns(settingsPatterns);
     if (!settingsHit) {
-      clickByPatterns([/Main\s+menu/i, /Expand\s+menu/i, /Toggle\s+navigation/i, /主菜单/, /展开菜单/]);
+      clickByPatterns(menuPatterns);
       await sleep(stepSleepMs);
-      clickByPatterns([/Settings\s*&?\s*help/i, /^Settings$/i, /设置与帮助/, /^设置$/]);
+      clickByPatterns(settingsPatterns);
     }
     await sleep(stepSleepMs);
-    clickByPatterns([/Usage\s+limits/i, /用量限额/, /用量限制/, /使用限额/, /使用限制/]);
+    if (!clickByPatterns(usagePatterns)) {
+      await sleep(Math.min(400, stepSleepMs));
+      clickByPatterns(usagePatterns);
+    }
 
     for (let i = 0; i < maxPolls; i += 1) {
       await sleep(Math.min(450, stepSleepMs));
