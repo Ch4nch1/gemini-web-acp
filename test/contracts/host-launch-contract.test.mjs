@@ -30,6 +30,7 @@ import {
   isExtensionInstalledInProfile,
   matchesManagedBrowserProcessInfo,
   readProfileSingletonLockPid,
+  recoverManagedBrowserProcess,
   verifyManagedBrowserProcess,
 } from '../../src/browser.mjs';
 
@@ -367,5 +368,31 @@ test('manifest hides bridge-config.json, token files enforce 0600 permissions, a
   } finally {
     await endpoint.close();
     store.close();
+  }
+});
+
+test('a PID-less record is re-adopted only for the exact managed profile and executable', () => {
+  const profile = mkdtempSync(join(tmpdir(), 'gwa-recover-'));
+  // A real live process we own, with a matching lock and profile flag.
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', `--user-data-dir=${profile}`], {
+    stdio: 'ignore',
+    detached: true,
+  });
+  try {
+    symlinkSync(`host-${child.pid}`, join(profile, 'SingletonLock'));
+    const meta = { pid: null, pgid: null, profileDir: profile, executable: process.execPath };
+    const recovered = recoverManagedBrowserProcess(meta, profile);
+    assert.equal(recovered.alive, true);
+    assert.equal(recovered.pid, child.pid);
+    assert.equal(recovered.recovered, true);
+
+    // A different executable, a different profile, or a foreign lock never matches.
+    assert.equal(recoverManagedBrowserProcess({ ...meta, executable: `${process.execPath}-other` }, profile).alive, false);
+    assert.equal(recoverManagedBrowserProcess(meta, `${profile}-other`).alive, false);
+    assert.equal(recoverManagedBrowserProcess({ ...meta, profileDir: `${profile}-other` }, profile).alive, false);
+    assert.equal(recoverManagedBrowserProcess(null, profile).alive, false);
+  } finally {
+    try { child.kill(); } catch {}
+    rmSync(profile, { recursive: true, force: true });
   }
 });

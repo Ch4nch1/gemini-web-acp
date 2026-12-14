@@ -289,6 +289,21 @@ export function verifyManagedBrowserProcess(meta, profileDirOverride = null) {
   return { alive: false };
 }
 
+// Recovers ownership when the metadata lost its PID but the profile's SingletonLock names a
+// live browser whose executable and exact --user-data-dir both match this managed profile.
+// Anything else stays unverified, so stop/relaunch still refuses rather than guess.
+export function recoverManagedBrowserProcess(meta, profileDir) {
+  if (!profileDir || typeof meta?.executable !== 'string' || !meta.executable) return { alive: false };
+  if (meta.profileDir && meta.profileDir !== profileDir) return { alive: false };
+  const pid = readProfileSingletonLockPid(profileDir);
+  if (!pid) return { alive: false };
+  const info = inspectProcess(pid);
+  if (!info) return { alive: false };
+  const candidate = { ...meta, pid, pgid: info.pgid };
+  if (!matchesManagedBrowserProcessInfo(candidate, info, profileDir)) return { alive: false };
+  return { alive: true, ...info, recovered: true };
+}
+
 export function hideManagedBrowserOnMac(pid) {
   if (process.platform !== 'darwin' || !Number.isInteger(pid) || pid <= 1) return false;
   const script = `tell application "System Events"
@@ -379,6 +394,28 @@ export class ManagedBrowserController {
     const target = this.#resolveTarget();
     const meta = this.readMeta();
     const verified = verifyManagedBrowserProcess(meta, this.profileDir);
+    if (!verified.alive) {
+      // Metadata can lose its PID while the managed browser keeps running (for example
+      // after a stop recorded by another session). Re-adopt it only with a strict match.
+      const recovered = recoverManagedBrowserProcess(meta, this.profileDir);
+      if (recovered.alive) this.#persistRecoveredPid(meta, recovered);
+      return this.#statusFrom(target, meta, recovered.alive ? recovered : verified);
+    }
+    return this.#statusFrom(target, meta, verified);
+  }
+
+  #persistRecoveredPid(meta, verified) {
+    if (!meta) return;
+    try {
+      writeFileSync(
+        this.metaPath,
+        `${JSON.stringify({ ...meta, pid: verified.pid, pgid: verified.pgid, recoveredAt: Date.now() }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+    } catch {}
+  }
+
+  #statusFrom(target, meta, verified) {
     const extInstalled = isExtensionInstalledInProfile(this.profileDir);
     const runningExecutable = verified.alive ? (meta?.executable || null) : null;
     const runningBrandedWithoutExt = Boolean(
