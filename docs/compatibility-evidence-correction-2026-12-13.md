@@ -47,13 +47,13 @@
   - 真实拉起 `src/cli.mjs acp` 子进程完成 `initialize`、`session/new`、`mode=chat`、`model=Hydrogen` 及 `/models` 斜杠命令探测（`modelsProbed: true`）。
   - 第 1 轮在新标签页（`newChat: true`）提交项目参考标签并流式收回 `READY`；独立查询 `/internal/session/:id` 确认 SQLite `turns === 1` 且 `conversation_url` 已从 `/app` 迁移并持久化为 `/app/<conversation-id>`。
   - 第 2 轮复用同一 `conversation_url`（`newChat: false`）准确召回第 1 轮随机生成的 `ACP-<HEX>` 标签（`recalledCode: true`），独立查询 SQLite 确认 `turns === 2` 且 `conversation_url` 未发生漂移（`sameConversationUrl: true`），随后完成 `session/close` 与临时会话页签清理。（注：初版负面祈使英文提示词 `Do not use files or tools. Remember this code...` 在中文 `4 Hydrogen` 下触发了网页前端预设拒答，改为自然会话连通性标签表述后单次无重试通过。）
+- **`/internal/quota` 官方 5 小时与每周用量限额实机抓取通过（`2422f7c`）**：
+  - 初次探测返回 `found: false` 的根因已定位并修复：(1) 旧实现新建 `active: false` 的 `/app` 后台页签连点三层 CDK 菜单（`主菜单 -> 设置和帮助 -> 用量限额`），受后台页签限流与路由切换时序影响；现改为直达 `https://gemini.google.com/usage`，在空闲受管窗口内执行 `activateTabQuietly` 静默解限流并在关闭临时页签前恢复原 `previousActiveTabId`（零 macOS 焦点抢占，且在池内有会话 `generating: true` 时保持后台不抢占）；(2) 菜单子项 `思考等级` 已在 `NON_MODEL_MENU_CHROME_RE` 过滤，配额百分比正则已兼容小数百分比与 `还剩` 文案。
+  - 在 `chrome://extensions` 重载解包扩展后实机调用 `/internal/quota`，单次返回 `ok: true, found: true`，完整解析出 `five_hour`（`status: "ready"`、`used_percent` / `remaining_percent`、`reset_display` 当日时间）与 `weekly`（`status: "ready"`、`used_percent` / `remaining_percent`、`reset_display` 跨周日期时间），探测后临时 `/usage` 页签自动回收且原活动页签保持不变。
 - **配置隔离与契约锁定核实**：
   - 测试与替身旅程均已隔离临时状态目录，不再在单测中覆写共享连接配置；`upstreams.lock.json` 中 Orca `1.4.301` 的 `spawnFlags` 已核实并对齐为 `["--acp", "--approval-mode", "default"]`。
 
-### 本轮实机未通过或仍待验证的边界
+### 仍属替身与契约验证、尚未从宿主 GUI 实机跑通的边界
 
-- **`/internal/quota` 实机暂未读出百分比（返回 `ok: true, found: false`）**：
-  - 本轮实机调用 `getQuota()` 正常走完后台临时页签打开与关闭闭环（未打断会话，无报错），但返回 `found: false`、`five_hour.status: "unavailable"`、`weekly.status: "unavailable"`。
-  - 代码排查发现旧版 `openSettingsAndScrapeUsage` 在后台新建页签中未等待 Angular SPA 挂载完成，且仅匹配 `/设置与帮助/`（简体中文实际文案为带图标字体的 `设置和帮助`）。已在 `extension/content.js` 补上 SPA 挂载等待、`mat-icon` 剥离与 `设置[和与及]帮助` 匹配，但在浏览器扩展再次刷新并确认当前账号等级是否展示 `用量限额` 百分比面板前，**不得将设置页配额抓取标为已实机验证**。
 - **宿主图形界面与高阶并发场景**：
   - `t3-journey.mjs --real` 验证的是 `src/cli.mjs acp` 真实 stdio 子进程与 daemon/扩展链路，尚不等同于从 T3 Code 或 Orca 图形界面直接发起的多步本地工具调用回合；两会话 `2200ms` 并发轮换与页面原生 `remy-confirmation-card-v2` 授权卡片实机点击仍属于替身与契约验证范围。

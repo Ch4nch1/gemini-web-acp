@@ -38,11 +38,12 @@
 - **已实机验证（Live-Verified）**：
   - 受管独立 Chromium Profile（`Chrome for Testing` 自动加载与品牌版 `Google Chrome` 手动 Load Unpacked）与 `/ws/extension` 持久 WebSocket 握手；
   - 中文 Gemini 4 元素周期表模型菜单探测（`/internal/models` 在 `task` 与 `chat` 模式下解析出 `4 Hydrogen` / `4 Neon` / `4 Carbon` 及 `自动` 档位）与真实页面模型切换（`Neon -> Hydrogen`）；
+  - 官方用量限额直达探测（`/internal/quota` 后台直连 `https://gemini.google.com/usage`、空闲窗口内静默解限流与原活动页签恢复，实机解析出中文 5 小时与每周已用/剩余百分比及重置时间并在探测后自动回收临时页签）；
   - `scripts/journeys/t3-journey.mjs --real` 真实 ACP stdio 子进程双轮会话旅程：首轮 `/app -> /app/<conversation-id>` URL 迁移、独立 SQLite `turns: 1 -> 2` 状态回写校验、次轮同 URL 跨轮随机标签召回、`session/close` 与测试页签自动回收；
   - `launchd` 常驻守护进程、本机 `127.0.0.1` WebCodex 8 工具连接探针、执行位补齐与软链 CLI 入口解析；
   - T3 Code ACP v1 协议代际协商（`protocolVersion: 1`）与 Orca `1.4.301` `--acp --approval-mode default --version` 版本门槛探测。
 - **离线契约、VM DOM 与多进程替身验证（Contract & Fixture Verified —— 提供 `--real` 旅程供真机复核）**：
-  - 设置页中英文 5 小时/周限额解析（`scrapeUsageFromText` 与 `设置和帮助 -> 用量限额` DOM 替身已覆盖；真机当前返回 `found: false`，待刷新扩展并结合账号限额面板复核）及模型家族零弹窗快路径；
+  - 英文及小数百分比配额文案分支、`/app` 设置菜单回退路径与模型家族零弹窗快路径；
   - 多会话 `2200ms` 页签轮换、MV3 `hydrationPromise` 冷唤醒恢复（`GWA-CE-003`）、`/compact` 临时页签压缩换页、`session/fork` 物理页签隔离、`elicitation/create` 表单问答、多模态图片粘贴回传与原生 `remy-confirmation-card-v2` 宿主审批点击；
   - `eof` / `broken-pipe` / `session/close` 断连取消与从 T3 Code / Orca 图形界面直接发起的完整多步工具回合（可通过下方 `scripts/journeys/*.mjs --real` 在已登录浏览器上单次复核）。
 - **明确不声称支持（Explicitly Not Claimed）**：

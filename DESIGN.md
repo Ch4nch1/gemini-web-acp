@@ -31,8 +31,8 @@
 | `src/acp.mjs`（ACP v1 全生命周期、嵌套 `request_permission`、`compaction_update`、`session/fork`、`elicitation/create`、`plan`、`EPIPE` 收敛） | A；H；M | 标准 ACP v1 极薄协议层，按 `clientCapabilities` 动态协商宿主高级能力并在管道断开时立即取消后台生成 |
 | `src/host-mcp.mjs`（8 工具宿主侧 stdio MCP 入口） | M | 供仅支持 MCP（不支持 ACP）的客户端异步调用同一本地 `daemon` |
 | `src/cli.mjs`（`acp` / `--acp` / `--approval-mode` / `setup` / `status` / `stop-daemon`） | G；H | 同时满足 T3 Code `acpRegistry`、Orca `gemini` 槽位多态参数与安全启停管理 |
-| `extension/background.js`（`ensurePoolHydrated` 唤醒门闩、`pendingWsOutbox`、`2200ms` 轮换、`READ_QUOTA`） | K；Z | 消除 MV3 Service Worker 休眠重连 `no_bound_tab` 竞态，维持多页签后台并发不被 Chromium 节流 |
-| `extension/content.js`（中英文周期表/列表模型探测、家族零弹窗匹配与回读校验、图片粘贴、流式扣留、`/sync` 增量读回、中英文配额解析） | K；M | 屏蔽 Gemini Web Angular DOM 重排、中文/英文文案差异与未闭合代码块闪烁 |
+| `extension/background.js`（`ensurePoolHydrated` 唤醒门闩、`pendingWsOutbox`、`2200ms` 轮换、`/usage` 直达静默配额探测与原活动页签恢复） | K；Z | 消除 MV3 Service Worker 休眠重连 `no_bound_tab` 竞态，维持多页签后台并发与 `/usage` 额度抓取不被 Chromium 节流且不抢系统焦点 |
+| `extension/content.js`（中英文周期表/列表模型探测、家族零弹窗匹配与回读校验、图片粘贴、流式扣留、`/sync` 增量读回、`/usage` 异步轮询与中英文整数/小数配额解析） | K；Z；M | 屏蔽 Gemini Web Angular DOM 重排、中文/英文文案差异与未闭合代码块闪烁 |
 | `extension/keep-awake.js` + `popup.html` / `popup.js` | Z | `MAIN` world 页面防后台挂起，以及工具栏可视化查看连接态与切换浏览器自动拉起开关 |
 | `scripts/check-open-source-hygiene.mjs` + `scripts/build-release.mjs` + `.github/workflows/{ci,release}.yml` | M | 提交前与发版前强制拦截凭证/路径泄露、锁定四处版本号一致并产出可校验的单仓 Release 包 |
 | `scripts/journeys/{disconnect-journey,t3-journey}.mjs` | M | 显式 `--real` 门控端到端旅程，拆分「提交验收」与「完成验收」，单次尝试不盲重试 |
