@@ -44,14 +44,15 @@ permission tests. They are not independent designs; they diverged from the same 
 
 ## Merge Resolution Status (Completed)
 
-`feat/t3-acp-mcp` (`41ac851`) and `feat/thin-host-pipes` (`9a28365`) have been merged cleanly following all items above:
+`feat/t3-acp-mcp` (`39348b9`) and `feat/thin-host-pipes` (`9a28365`) have been merged cleanly following all items above:
 
 - Preserved **native Gemini confirmation card routing** (`APPROVAL_REQUEST` -> `requestToolPermission` with `source: 'native_card'` -> `APPROVE_CARD` -> `GWA_APPROVE_CARD` with `DENY_LABEL_RE` guard, never session-cached across distinct card fingerprints).
+- Preserved **stable streaming `messageId` across late thoughts & trailing inline backtick preservation** (`39348b9`).
 - Preserved **ACP multimodal image prompts & automatic MCP screenshot visual loop** (`promptCapabilities.image: true`, `extractPromptPayload`, `attachImages` via `DataTransfer` paste + `<input type="file">` fallback + spinner wait).
 - Removed duplicate `answerHostToolPermission` / `requestHostToolPermission` aliases so `answerToolPermission` and `requestToolPermission` are the single canonical methods.
 - Preserved 3-option `ACP_PERMISSION_OPTIONS` (`allow_once`, `allow_always`, `reject_once`), strict nested `RequestPermissionResponse` validation (rejecting flat non-spec payloads), `readOnlyHint` auto-approval, WebCodex `kind` + uncollapsed symlink `locations`, and `session/load` immediate `updateSession(sessionId, { mcpServers })`.
 
 ## Remaining Live Smoke Checks on Host
 
-- Run `npm test` in an unsandboxed host terminal (`68` tests, `0` fail, `0` skipped) and `launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon` + reload unpacked `extension/` in the managed Chrome 158 profile.
+- Run `npm test` in an unsandboxed host terminal (`70` tests, `0` fail, `0` skipped) and `launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon` + reload unpacked `extension/` in the managed Chrome 158 profile.
 - Native card click on a real Gemini page, denial path in a real T3 thread, image attachment prompt in T3, and Orca end-to-end.
