@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+find_node24() {
+  if command -v node >/dev/null 2>&1; then
+    NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    if [ "$NODE_MAJOR" -ge 24 ] 2>/dev/null; then
+      command -v node
+      return 0
+    fi
+  fi
+  for candidate in \
+    "$HOME/.nvm/versions/node"/v24.*/bin/node \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node
+  do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+NODE_BIN="$(find_node24 || true)"
+if [ -z "$NODE_BIN" ]; then
+  echo "[pre-commit] Node.js >= 24 is required to run open-source hygiene checks." >&2
+  exit 1
+fi
+
+exec "$NODE_BIN" --no-warnings "$REPO_ROOT/scripts/check-open-source-hygiene.mjs" --staged --check-author

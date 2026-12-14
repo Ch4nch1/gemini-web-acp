@@ -108,7 +108,7 @@ test('T3 Code settings installer registers gemini-web-acp non-destructively with
     const settingsPath = join(userdata, 'settings.json');
     writeFileSync(settingsPath, JSON.stringify({
       providerInstances: {
-        'gemini-mac-gui-acp': { driver: 'acpRegistry', enabled: true },
+        'existing-custom-acp': { driver: 'acpRegistry', enabled: true },
       },
     }, null, 2));
 
@@ -119,10 +119,10 @@ test('T3 Code settings installer registers gemini-web-acp non-destructively with
       backupRoot: backups,
     });
     assert.equal(applied.applied, true);
-    assert.ok(applied.backup && readFileSync(applied.backup, 'utf8').includes('gemini-mac-gui-acp'));
+    assert.ok(applied.backup && readFileSync(applied.backup, 'utf8').includes('existing-custom-acp'));
 
     const updated = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    assert.equal(updated.providerInstances['gemini-mac-gui-acp'].enabled, true);
+    assert.equal(updated.providerInstances['existing-custom-acp'].enabled, true);
     assert.equal(updated.providerInstances['gemini-web-acp'].driver, 'acpRegistry');
     assert.deepEqual(updated.providerInstances['gemini-web-acp'].config.commandArgs, ['acp']);
   } finally {

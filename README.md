@@ -2,7 +2,7 @@
 
 **零 macOS 辅助功能 TCC 掉签、零 Tailnet 依赖、零第三方 npm 包：受管隔离浏览器多页签并发 + `127.0.0.1` WebCodex 本地 MCP 回环引擎 + 标准 ACP v1（T3 Code / Orca / Zed）**。
 
-对齐 `~/Desktop/gemini-mac-gui-acp` 的 Node 24 单核架构，用 **受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket + `/app/<conversationId>` URL 精确路由** 彻底替代单窗口抢焦点的 macOS Accessibility GUI 操控。
+采用零外部依赖的 Node 24 单核架构，用 **受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket + `/app/<conversationId>` URL 精确路由** 彻底替代单窗口抢焦点的桌面 Accessibility GUI 操控。
 
 ## 四源正交融合边界（100% 宽松 MIT / Apache-2.0 协议）
 
@@ -10,7 +10,7 @@
    - 独立 `--user-data-dir` 浏览器 Profile（绝不碰日常浏览器）+ `browser.mjs` 三重 PGID 归属校验与 macOS `System Events visible=false` 静默隐藏。
    - 浏览器优先级对齐上游 `start-engine.sh`：优先选用原生支持 `--load-extension` 的 `Microsoft Edge` / `Brave` / `Chromium`；若本机仅安装品牌版 `Google Chrome 137+`（该版本起忽略 `--load-extension`），不注入 `--disable-extensions-except`，首次在独立窗口打开 `chrome://extensions` 开启开发者模式并点击「加载已解压的扩展程序」指向本仓库 `extension/` 目录，即在独立 Profile 内永久生效。
    - `/ws/extension` RFC 6455 持久长连接（替代 ZeroG 的 `350ms` HTTP 轮询）。
-   - 页面可见的 Gemini 原生 `remy-confirmation-card-v2` 授权卡片不再盲目自动点击，而是通过 `APPROVAL_REQUEST -> session/request_permission -> APPROVE_CARD` 交给宿主编排器（T3 Code / Orca）按当前会话权限策略统一裁决，仅在宿主允许后才点击允许按钮（`DENY_LABEL_RE` 双重防误触保护）。`auto-allow.js` 保留为未启用的历史实现。
+   - 页面可见的 Gemini 原生 `remy-confirmation-card-v2` 授权卡片不再盲目自动点击，而是通过 `APPROVAL_REQUEST -> session/request_permission -> APPROVE_CARD / REJECT_CARD`（带卡片 `fingerprint` 一致性校验）交给宿主编排器（T3 Code / Orca）按当前会话权限策略统一裁决。`auto-allow.js` 保留为未启用的历史实现。
    - `extension/content.js`：兼容 Gemini 4 元素周期表模型菜单（自动切 `List view`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）—— 唯一本地文件/终端/测试工具后端（零 Tailnet 默认直连 + 按 `cwd` 自动托管）**：
    - **默认 `loopback` 模式（零公网暴露、无需 Tailnet、无需手贴临时 Token、不挑账号地区与界面语言）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（默认绑定项目并暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`，nonce 必须与本轮提示一致，参数由 WebCodex 校验；普通 JSON 代码块始终作为文本显示。
@@ -27,8 +27,13 @@
 ## 目录结构
 
 ```text
+LICENSE                      MIT 开源许可证
+THIRD_PARTY_NOTICES.md       上游开源项目许可证与归属声明
 upstreams.lock.json          锁定 Krittof / WebCodex / T3 Code / Orca 版本与设计契约
 package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
+.githooks/pre-commit         提交前作者规范与开源隐私/凭证自动门禁
+scripts/
+  check-open-source-hygiene.mjs  零依赖全仓敏感凭证、本机路径与扩展配置审计器
 docs/
   host-orchestrator-handoff-2026-12-14.md  T3/Orca 极薄管道线级契约、并行交接与反假绿验证矩阵
 extension/                   Chrome MV3 扩展
@@ -66,7 +71,7 @@ test/
 # 1. 运行全量离线契约与多页签并发测试
 npm test
 
-# 2. 启动常驻守护进程（默认监听 127.0.0.1:18769，避开 GUI 版 18768；本机 WebCodex 按会话 cwd 自动拉起在 127.0.0.1）
+# 2. 启动常驻守护进程（默认监听 127.0.0.1:18769，避开常见本地 18768 端口；本机 WebCodex 按会话 cwd 自动拉起在 127.0.0.1）
 node --no-warnings src/cli.mjs daemon
 
 # 3. 首次拉起受管独立浏览器登录一次 Google 账号（若使用 Google Chrome 137+，在 chrome://extensions 加载一次 extension/ 目录）
@@ -75,7 +80,7 @@ node --no-warnings src/cli.mjs launch-browser --show
 # 4. 检查本机 WebCodex (127.0.0.1) 与浏览器扩展 WS 握手就绪状态
 node --no-warnings src/cli.mjs status
 
-# 5. 注册到 T3 Code（保留已有 gemini-mac-gui-acp 并自动备份 settings.json）
+# 5. 注册到 T3 Code（无损保留已有自定义 Agent 配置并自动备份 settings.json）
 node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
 ```
 

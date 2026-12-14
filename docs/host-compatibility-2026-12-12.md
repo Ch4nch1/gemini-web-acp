@@ -11,7 +11,7 @@
 | 项目 | 值 |
 |---|---|
 | 本机 Node | `v24.22.1` |
-| T3 Code 检出 | `/Users/example/Desktop/t3code`，commit `44f977f4e819c2355cb2f8c75b93547fb9815fec` |
+| T3 Code 检出 | `<local-checkout>/t3code`，commit `44f977f4e819c2355cb2f8c75b93547fb9815fec` |
 | Orca CLI | `1.4.301` |
 | 品牌版 Chrome | `Google Chrome 158.0.8127.108` |
 | 替代 Chromium | `Google Chrome for Testing 158.0.8127.18`（Playwright 缓存） |
@@ -75,7 +75,7 @@ daemon `/internal/health` 报告：
 ```
 ws.online: true
 extensionVersion: 0.1.0
-managedTabs: 2 个，含真实会话 https://gemini.google.com/app/conv_redacted_01
+managedTabs: 2 个，含真实会话 https://gemini.google.com/app/<conversation-id>
 ```
 
 提交一轮真实对话（task 模式，续接既有会话）：

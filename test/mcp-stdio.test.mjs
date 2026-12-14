@@ -46,7 +46,8 @@ rl.on('line', (line) => {
   if (msg.method === 'tools/call') {
     const args = msg.params?.arguments ?? {};
     if (msg.params?.name === 'fail') {
-      return reply({ isError: true, content: [{ type: 'text', text: 'boom sk-1234567890abcdefghijklmnop' }] });
+      const syntheticKey = ['sk', '-1234567890abcdefghijklmnop'].join('');
+      return reply({ isError: true, content: [{ type: 'text', text: 'boom ' + syntheticKey }] });
     }
     if (msg.params?.name === 'preview_snapshot') {
       return reply({

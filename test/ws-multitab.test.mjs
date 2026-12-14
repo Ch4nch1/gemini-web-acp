@@ -482,8 +482,8 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
 test('streaming holdback keeps a trailing single backtick so the final tail never repeats', () => {
   const nonce = 'n0nce1234567890';
   const tools = [{ name: 'read_files', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }];
-  const finalText = 'Listing: `benda`, `.agents`';
-  const steps = ['Listing:', 'Listing: `benda`', 'Listing: `benda`, `', finalText];
+  const finalText = 'Listing: `demo-app`, `sample-lib`';
+  const steps = ['Listing:', 'Listing: `demo-app`', 'Listing: `demo-app`, `', finalText];
   let previous = '';
   for (const step of steps) {
     const visible = stripLoopbackToolBlocks(step, { streaming: true, nonce, tools });

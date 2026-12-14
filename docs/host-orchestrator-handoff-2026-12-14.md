@@ -16,7 +16,7 @@
 
 ## 二、已核实的 ACP v1 与 T3 Code 线级契约
 
-以下契约均直接对齐本机 `/Users/example/Desktop/t3code`（commit `44f977f`）与 `/Users/example/Desktop/gemini-web-research/code/gemini-web-bridge-cli` 源码，修改相关模块时严禁退化：
+以下契约均直接对齐上游 `pingdotgg/t3code`（commit `44f977f`）与 `Krittof/gemini-web-bridge-cli`（release `1.3.2`）源码，修改相关模块时严禁退化：
 
 ### 1. `session/request_permission` 嵌套响应结构
 
@@ -62,7 +62,7 @@
 ### 7. 页面原生 `remy-confirmation-card-v2` 确认卡片宿主路由
 
 - **机制**：当 Gemini Web 页面弹出可见的 `remy-confirmation-card-v2` 确认卡片且包含非拒绝按钮（由 `DENY_LABEL_RE` 排除 `deny|decline|cancel|reject|拒绝|取消|不允许`）时，`extension/content.js` 不会自主点击，而是按指纹去重上报 `APPROVAL_REQUEST`。
-- **强约束**：`WebTaskCoordinator` 将其统一路由到 `requestToolPermission`（`source: 'native_card'`、`_meta: { kind: 'native_confirmation' }`），且在 `src/acp.mjs` 中**永不跨不同卡片指纹做 `allow-always` 会话级免审缓存**；仅当宿主返回允许后才下发 `APPROVE_CARD -> GWA_APPROVE_CARD` 点击允许按钮，宿主拒绝或超时则绝不触碰页面按钮。
+- **强约束**：`WebTaskCoordinator` 将其统一路由到 `requestToolPermission`（`source: 'native_card'`、`_meta: { kind: 'native_confirmation' }`），且在 `src/acp.mjs` 中**永不跨不同卡片指纹做 `allow-always` 会话级免审缓存**；宿主允许时下发带 `fingerprint` 校验的 `APPROVE_CARD -> GWA_APPROVE_CARD` 点击允许按钮；宿主拒绝或超时时下发 `REJECT_CARD -> GWA_REJECT_CARD` 点击拒绝按钮，若页面无拒绝按钮可消除卡片则立即报 `ERR_PERMISSION_DENIED` 并下发 `CANCEL_TURN`，防止页面挂起。
 
 ## 三、并行分支（`feat/t3-acp-mcp` 与 `feat/thin-host-pipes`）合入闭环记录
 
@@ -83,10 +83,10 @@
 | 宿主 Stdio MCP 挂载与恢复 | `test/mcp-stdio.test.mjs` + `test/acp-host-mcp.test.mjs` 真实子进程 JSON-RPC 握手、`readOnlyHint` 免审、密钥脱敏、`session/load` 重挂载、无 WebCodex 项目时独立注入 | 在 T3 Code 线程内调用 `t3_project_list`、`t3_worktree_status` 或 `delegate_task` |
 | 多模态图片输入与 MCP 截图回传 | `extractPromptPayload` 正反例、端到端 `preview_snapshot` 截图二次回传断言、`content.js` `DataTransfer` 粘贴 + `<input type="file">` 兜底 + Spinner 等待 + `ERR_IMAGE_UPLOAD_FAILED` 熔断 | `launchctl kickstart` 重启守护进程并刷新 Chrome 158 扩展后，在 T3 Code 发送带截图提问，确认 Gemini Web 输入框出现缩略图且回复准确描述图片内容 |
 
-宿主机非沙箱全绿回归与 `launchd` 托管重启命令（预期 `72 pass, 0 skipped, 0 fail`）：
+宿主机非沙箱全绿回归与 `launchd` 托管重启命令（零跳过、零失败）：
 
 ```bash
-cd /Users/example/Desktop/gemini-web-acp
+cd <repo-root>
 npm test
 launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon
 ```
