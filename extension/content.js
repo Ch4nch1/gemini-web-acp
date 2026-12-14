@@ -648,6 +648,13 @@
     await sleep(140);
   }
 
+  const INTERACTIVE_MENU_CONTROLS_SELECTOR =
+    'button, mat-button-toggle, [role="menuitem"], [role="menuitemradio"], [role="option"], [role="tab"], [role="radio"], [role="gridcell"]';
+  const LIST_VIEW_TOGGLE_RE =
+    /^(?:list\s*view|列表视图|列表模式|切换(?:到|为)?列表)(?:\s|$|—)/i;
+  const NON_MODEL_MENU_CHROME_RE =
+    /^(?:full\s*table|periodic\s*table|list\s*view|close|dismiss|upgrade|unlock\b|learn\s*more|完整表格|元素周期表|周期表视图|列表视图|列表模式|切换(?:到|为)?列表|关闭|升级|解锁|了解更多)(?:\s|$|—)/i;
+
   function extractMenuItemSegments(el) {
     const clone = el.cloneNode(true);
     clone.querySelectorAll?.('mat-icon, svg, .mat-icon').forEach((n) => n.remove());
@@ -664,18 +671,39 @@
       }
     };
     walk(clone);
+    if (segments.length === 0) {
+      const fallback = normText(
+        el.getAttribute?.('aria-label') || el.getAttribute?.('mattooltip') || el.getAttribute?.('title') || '',
+      );
+      if (fallback) segments.push(fallback);
+    }
     return segments;
+  }
+
+  // Strips decorative Gemini 4 periodic-table atomic number + symbol prefixes (e.g. ["10", "Ne", "4 Neon", "深度分析"])
+  // so element cards remain usable even when the UI stays in Periodic Table view.
+  function buildMenuItemLabel(segments, fullText) {
+    let effective = Array.isArray(segments) ? segments.slice() : [];
+    if (effective.length >= 3 && /^\d{1,3}$/.test(effective[0]) && /^[A-Z][a-z]?$/.test(effective[1])) {
+      effective = effective.slice(2);
+    } else if (effective.length >= 2 && /^\d{1,3}\s*[—–-]\s*[A-Z][a-z]?$/i.test(effective[0])) {
+      effective = effective.slice(1);
+    }
+    const raw = effective.length >= 2
+      ? `${effective[0]} — ${effective[1]}`
+      : (effective[0] || fullText);
+    return normText(raw).slice(0, 80);
   }
 
   function collectVisibleMenuItems(beforeButtons) {
     const items = [];
     const seen = new Set();
     const nodes = document.querySelectorAll(
-      '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container button, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container [tabindex="0"], [role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] button, [role="listbox"] [role="option"], [role="dialog"] button, .mat-mdc-menu-panel button, .mat-mdc-menu-panel [role="menuitem"], .mat-mdc-menu-panel [role="menuitemradio"], bard-mode-switcher-menu button, bard-mode-switcher-menu [role="menuitem"], bard-mode-switcher-menu [role="menuitemradio"], [data-test-id*="bard-mode-option"]',
+      '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container [role="tab"], .cdk-overlay-container [role="radio"], .cdk-overlay-container [role="gridcell"], .cdk-overlay-container mat-button-toggle, .cdk-overlay-container button, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container [tabindex="0"], [role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] button, [role="listbox"] [role="option"], [role="dialog"] button, [role="dialog"] [role="tab"], [role="dialog"] [role="gridcell"], [role="dialog"] mat-button-toggle, .mat-mdc-menu-panel button, .mat-mdc-menu-panel [role="menuitem"], .mat-mdc-menu-panel [role="menuitemradio"], bard-mode-switcher-menu button, bard-mode-switcher-menu mat-button-toggle, bard-mode-switcher-menu [role="tab"], bard-mode-switcher-menu [role="gridcell"], bard-mode-switcher-menu [role="menuitem"], bard-mode-switcher-menu [role="menuitemradio"], [data-test-id*="bard-mode-option"]',
     );
     const allCandidates = Array.from(nodes);
     if (beforeButtons) {
-      document.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="option"]').forEach((el) => {
+      document.querySelectorAll(INTERACTIVE_MENU_CONTROLS_SELECTOR).forEach((el) => {
         if (!beforeButtons.has(el)) allCandidates.push(el);
       });
     }
@@ -694,13 +722,14 @@
       const selected = Boolean(
         el.getAttribute('aria-checked') === 'true' ||
         el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-pressed') === 'true' ||
+        hasActivePillClass(el) ||
         icons.some((t) => t === 'check' || t === 'done' || t === 'check_circle'),
       );
       const segments = extractMenuItemSegments(el);
       const fullText = normText(segments.join(' '));
       if (!fullText || fullText.length > 220) continue;
-      let label = segments.length >= 2 ? `${segments[0]} — ${segments[1]}` : (segments[0] || fullText);
-      label = normText(label).slice(0, 80);
+      const label = buildMenuItemLabel(segments, fullText);
       const key = label.toLowerCase();
       if (!label || seen.has(key)) continue;
       seen.add(key);
@@ -712,17 +741,17 @@
   function filterModelMenuItems(items) {
     return items.filter((it) => {
       const l = it.label.trim();
-      if (/^(full table|list view|close|dismiss|upgrade|unlock\b|learn more)/i.test(l)) return false;
-      if (/^\d{1,3}\s*—\s*[A-Z][a-z]?$/i.test(l)) return false;
+      if (NON_MODEL_MENU_CHROME_RE.test(l)) return false;
+      if (/^\d{1,3}\s*[—–-]\s*[A-Z][a-z]?$/i.test(l)) return false;
       return true;
     });
   }
 
-  async function openModelItems({ pollTimeoutMs = 1400, pollStepMs = 110 } = {}) {
+  async function openModelItems({ pollTimeoutMs = 1400, pollStepMs = 110, listSwitchWaitMs = 260 } = {}) {
     const btn = findModelPickerButton();
     if (!btn) return [];
     await closeMenus();
-    const before = new Set(document.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="option"]'));
+    const before = new Set(document.querySelectorAll(INTERACTIVE_MENU_CONTROLS_SELECTOR));
     dispatchRealClick(btn);
 
     const deadline = Date.now() + pollTimeoutMs;
@@ -744,23 +773,37 @@
     }
     if (!rawItems.length) return [];
 
-    const listView = rawItems.find((it) => /^list\s*view(?:\s|$|—)/i.test(it.label));
+    const listView = rawItems.find(
+      (it) => LIST_VIEW_TOGGLE_RE.test(it.label) || LIST_VIEW_TOGGLE_RE.test(it.description),
+    );
     if (listView) {
-      dispatchRealClick(listView.el);
-      await sleep(260);
-      const afterList = collectVisibleMenuItems(before);
+      const clickTarget = resolvePillControl(listView.el) || listView.el;
+      dispatchRealClick(clickTarget);
+      await sleep(listSwitchWaitMs);
+      let afterList = collectVisibleMenuItems(before);
+      if (!afterList.length) afterList = collectVisibleMenuItems(null);
       if (afterList.length) rawItems = afterList;
     }
 
     return filterModelMenuItems(rawItems);
   }
 
-  async function listModels(opts) {
+  async function listModels(opts = {}) {
     try {
+      if (
+        (opts.mode === 'chat' || opts.mode === 'task' || opts.mode === 'plan') &&
+        getUserQueryNodes().length === 0
+      ) {
+        await ensureChatOrTaskMode(opts.mode === 'chat' ? 'chat' : 'task', {
+          switchWaitMs: opts.switchWaitMs ?? 180,
+          pickerWaitMs: opts.pickerWaitMs ?? 600,
+        });
+      }
       const items = await openModelItems(opts);
       const unlocked = items.filter((it) => !it.locked);
       return {
         ok: true,
+        mode: opts.mode || null,
         selected: getActiveModelLabel(),
         thinkingLevel: getActiveThinkingLevel(),
         models: unlocked.map((it) => ({
@@ -897,29 +940,118 @@
     return { modelTarget: raw, thinkingTarget: normText(explicitThinking) };
   }
 
+  function stripModelDecoration(raw) {
+    return normText(raw)
+      .replace(/\s*[，,]\s*(?:选择模型|Select\s+model)\s*$/i, '')
+      .replace(/(?:[\s·—–(-]+)(?:Minimal|Low|Medium|High|Max|极简|低|中|高|最高)\)?$/i, '')
+      .trim();
+  }
+
+  function canonicalModelFamily(raw) {
+    const cleaned = stripModelDecoration(raw);
+    if (!cleaned) return '';
+    for (const family of ['carbon', 'neon', 'hydrogen', 'flash', 'pro']) {
+      const re = new RegExp(`(?:^|[\\s—–·,，、(-])(?:gemini\\s+)?(?:\\d+(?:\\.\\d+)*\\s+)?${family}(?:$|[\\s—–·,，、)-])`, 'i');
+      if (re.test(cleaned)) return family;
+    }
+    if (/(?:^|[\s—–·,，、(-])(?:auto|自动)(?:$|[\s—–·,，、)-])/i.test(cleaned)) return 'auto';
+    return '';
+  }
+
+  function modelMatches(candidate, requested) {
+    const cleanCand = stripModelDecoration(candidate);
+    const cleanReq = stripModelDecoration(requested);
+    if (!cleanCand || !cleanReq) return false;
+    if (cleanCand.toLowerCase() === cleanReq.toLowerCase()) return true;
+    const candFam = canonicalModelFamily(cleanCand);
+    const reqFam = canonicalModelFamily(cleanReq);
+    if (candFam && reqFam) return candFam === reqFam;
+    if (candFam || reqFam) return false;
+    return cleanCand.toLowerCase().includes(cleanReq.toLowerCase())
+      || cleanReq.toLowerCase().includes(cleanCand.toLowerCase());
+  }
+
   async function switchModelIfNeeded(targetSpec, explicitThinking = '', opts = {}) {
     const { modelTarget, thinkingTarget } = splitModelAndThinkingSpec(targetSpec, explicitThinking);
+    let modelOutcome = {
+      ok: true,
+      switched: false,
+      verified: true,
+      verifiedVia: 'default',
+      activeModel: getActiveModelLabel(),
+    };
+
     if (modelTarget && modelTarget !== 'default') {
       const current = getActiveModelLabel();
-      if (!current || !current.toLowerCase().includes(modelTarget.toLowerCase())) {
+      // Zero-popover fast-path: when active selector label already matches requested family/label, skip opening menu.
+      if (current && modelMatches(current, modelTarget)) {
+        modelOutcome = {
+          ok: true,
+          switched: false,
+          verified: true,
+          verifiedVia: 'selector_label',
+          activeModel: current,
+        };
+      } else {
         const items = await openModelItems(opts);
+        const unlocked = items.filter((it) => !it.locked);
         const tl = modelTarget.toLowerCase();
-        const match = items.find((it) => !it.locked && it.label.toLowerCase() === tl)
-          || items.find((it) => !it.locked && it.label.toLowerCase().includes(tl))
-          || items.find((it) => !it.locked && it.description.toLowerCase().includes(tl));
-        if (match) {
+        const match = unlocked.find((it) => it.label.toLowerCase() === tl)
+          || unlocked.find((it) => modelMatches(it.label, modelTarget))
+          || unlocked.find((it) => modelMatches(it.description, modelTarget))
+          || unlocked.find((it) => it.label.toLowerCase().includes(tl))
+          || unlocked.find((it) => it.description.toLowerCase().includes(tl));
+        if (!match) {
+          await closeMenus();
+          modelOutcome = {
+            ok: false,
+            switched: false,
+            verified: false,
+            verifiedVia: 'none',
+            reason: 'model_not_found',
+            activeModel: getActiveModelLabel(),
+            availableModels: unlocked.map((it) => it.label),
+          };
+        } else {
           dispatchRealClick(match.el);
-          await sleep(opts.pollStepMs || 320);
+          await sleep(opts.pollStepMs || 260);
+          await closeMenus();
+          const verifyTimeoutMs = opts.verifyTimeoutMs ?? 600;
+          const verifyStepMs = Math.min(100, opts.pollStepMs || 100);
+          const verifyDeadline = Date.now() + verifyTimeoutMs;
+          let afterLabel = getActiveModelLabel();
+          while (
+            Date.now() < verifyDeadline &&
+            !modelMatches(afterLabel, modelTarget) &&
+            !(afterLabel && afterLabel.toLowerCase().includes(tl))
+          ) {
+            await sleep(verifyStepMs);
+            afterLabel = getActiveModelLabel();
+          }
+          const verified = Boolean(
+            modelMatches(afterLabel, modelTarget) ||
+            (afterLabel && afterLabel.toLowerCase().includes(tl)),
+          );
+          modelOutcome = {
+            ok: verified,
+            switched: true,
+            verified,
+            verifiedVia: verified ? 'menu_click_verified' : 'menu_click_unverified',
+            ...(verified ? {} : { reason: 'selector_label_unchanged' }),
+            activeModel: afterLabel,
+          };
         }
-        await closeMenus();
       }
     }
+
     if (thinkingTarget) {
       const currentLevel = getActiveThinkingLevel();
       if (!currentLevel || currentLevel.toLowerCase() !== thinkingTarget.toLowerCase()) {
-        await switchThinkingLevel(thinkingTarget, opts);
+        const tlRes = await switchThinkingLevel(thinkingTarget, opts);
+        modelOutcome.thinking = tlRes;
       }
     }
+    return modelOutcome;
   }
 
   /* -------------------------------------- Composer Injection & Chips */
@@ -1659,46 +1791,72 @@
       };
     }
 
-    const extractSection = (labelRe, stopRe) => {
+    const fiveHourHeadingRe =
+      /(?:五小时限额|5\s*小时(?:限额|窗口|用量)?|Current\s+usage|5[- ]hour(?:\s+(?:window|limit|limits|usage))?|five[- ]hour(?:\s+(?:window|limit|limits|usage))?|当前用量|当前使用量)\s*[:：]?/i;
+    const weeklyHeadingRe =
+      /(?:每周限额|每周用量|周限额|Weekly\s+(?:limit|limits|usage))\s*[:：]?/i;
+    const footerBoundaryRe =
+      /(?:使用\s*AI\s*点数|高级设置|Get\s+\d+x|Upgrade|升级|AI\s+(?:Ultra|points|credits)|advanced\s+settings|learn\s+more)/i;
+
+    const extractSection = (labelRe, stopRes) => {
       const m = cleaned.match(labelRe);
-      if (!m) return { pct: null, reset: '' };
+      if (!m) return null;
       const startIdx = m.index + m[0].length;
-      let slice = cleaned.slice(startIdx, startIdx + 150);
-      if (stopRe) {
+      let slice = cleaned.slice(startIdx, startIdx + 200);
+      for (const stopRe of stopRes) {
         const sm = slice.match(stopRe);
-        if (sm) slice = slice.slice(0, sm.index);
+        if (sm && sm.index >= 0) {
+          slice = slice.slice(0, sm.index);
+        }
       }
-      const pctM = slice.match(/(\d{1,3})\s*%/);
-      const resetM = slice.match(/((?:Resets?|重置)[^%\n]{1,50}?)(?=\s+\d{1,3}\s*%|\s+Get\s|\s+Upgrade|\s+Updated|$)/i);
+
+      const clampPct = (v) => Math.min(100, Math.max(0, Number(v)));
+      const usedM = slice.match(/(?:已使用|已用)\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:used|已使用|已用)|\bused\s*(\d{1,3})\s*%/i);
+      const remM = slice.match(/(?:剩余|可用)\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:remaining|left|剩余)/i);
+      const bareM = (!usedM && !remM) ? slice.match(/(\d{1,3})\s*%/) : null;
+
+      let usedPct = usedM ? clampPct(usedM[1] ?? usedM[2] ?? usedM[3]) : null;
+      let remPct = remM ? clampPct(remM[1] ?? remM[2]) : null;
+      let remainingSource = 'unavailable';
+      if (remPct !== null) {
+        remainingSource = 'displayed';
+        if (usedPct === null) usedPct = Math.max(0, 100 - remPct);
+      } else if (usedPct !== null) {
+        remPct = Math.max(0, 100 - usedPct);
+        remainingSource = '100_minus_displayed_used_percent';
+      } else if (bareM) {
+        usedPct = clampPct(bareM[1]);
+        remPct = Math.max(0, 100 - usedPct);
+        remainingSource = 'inferred_from_bare_percent';
+      }
+
+      if (usedPct === null && remPct === null) return null;
+
+      const resetM = slice.match(
+        /(?:重置时间\s*[:：]?|恢复时间\s*[:：]?|Reset\s+time\s*:?|Resets?\s*(?:at|on|in|:)?)\s*([^%\n]{2,60}?)(?=\s+(?:已使用|已用|剩余|可用|\d{1,3}\s*%|Get\s|Upgrade|升级|使用\s*AI|高级设置|Updated)|$)/i,
+      );
+      const resetDisplay = resetM ? normText(resetM[1]) : '';
+      const rawResetHint = resetM ? normText(resetM[0]) : '';
+
       return {
-        pct: pctM ? Math.min(100, Math.max(0, Number(pctM[1]))) : null,
-        reset: resetM ? normText(resetM[1]) : '',
+        status: 'ready',
+        used_percent: usedPct,
+        remaining_percent: remPct,
+        remaining_source: remainingSource,
+        ...(rawResetHint ? { reset_hint: rawResetHint } : {}),
+        ...(resetDisplay ? { reset_display: resetDisplay } : {}),
       };
     };
 
-    const curSec = extractSection(/(?:Current\s+usage|5-hour(?:\s+window)?|当前用量|当前使用量)/i, /(?:Weekly\s+limit|每周限额|每周用量)/i);
-    const wkSec = extractSection(/(?:Weekly\s+limit|每周限额|每周用量)/i, /(?:Get\s+\d+x|Upgrade|升级|AI\s+Ultra)/i);
-    const found = curSec.pct !== null || wkSec.pct !== null;
+    const curSec = extractSection(fiveHourHeadingRe, [weeklyHeadingRe, footerBoundaryRe]);
+    const wkSec = extractSection(weeklyHeadingRe, [fiveHourHeadingRe, footerBoundaryRe]);
+    const found = Boolean(curSec || wkSec);
 
     return {
       ok: true,
       found,
-      five_hour: curSec.pct !== null
-        ? {
-            status: 'ready',
-            used_percent: curSec.pct,
-            remaining_percent: Math.max(0, 100 - curSec.pct),
-            ...(curSec.reset ? { reset_hint: curSec.reset } : {}),
-          }
-        : { status: 'unavailable' },
-      weekly: wkSec.pct !== null
-        ? {
-            status: 'ready',
-            used_percent: wkSec.pct,
-            remaining_percent: Math.max(0, 100 - wkSec.pct),
-            ...(wkSec.reset ? { reset_hint: wkSec.reset } : {}),
-          }
-        : { status: 'unavailable' },
+      five_hour: curSec || { status: 'unavailable' },
+      weekly: wkSec || { status: 'unavailable' },
       fetchedAt: new Date().toISOString(),
     };
   }
@@ -1730,7 +1888,7 @@
       clickByPatterns([/Settings\s*&?\s*help/i, /^Settings$/i, /设置与帮助/, /^设置$/]);
     }
     await sleep(stepSleepMs);
-    clickByPatterns([/Usage\s+limits/i, /用量限制/, /使用限额/, /使用限制/]);
+    clickByPatterns([/Usage\s+limits/i, /用量限额/, /用量限制/, /使用限额/, /使用限制/]);
 
     for (let i = 0; i < maxPolls; i += 1) {
       await sleep(Math.min(450, stepSleepMs));
@@ -2286,7 +2444,8 @@
       }
 
       if (msg.type === 'GWA_LIST_MODELS') {
-        listModels(msg.options || {})
+        const mergedOpts = { ...(msg.options || {}), ...(msg.mode ? { mode: msg.mode } : {}) };
+        listModels(mergedOpts)
           .then(sendResponse)
           .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
         return true;
@@ -2344,6 +2503,8 @@
     ensureKeepalivePort,
     getActiveModelLabel,
     getActiveThinkingLevel,
+    canonicalModelFamily,
+    modelMatches,
     listModels,
     switchModelIfNeeded,
     switchThinkingLevel,

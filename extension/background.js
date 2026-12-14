@@ -901,6 +901,7 @@
         const res = await sendTabMessageWithRetry(rec.tabId, {
           type: 'GWA_LIST_MODELS',
           mode: payload.mode || 'task',
+          options: { ...(payload.options || {}), mode: payload.mode || 'task' },
         });
         replyOk(res);
         return;
@@ -1056,29 +1057,6 @@
           dispatchGwaEvent();
         } else {
           void ensurePoolHydrated().then(dispatchGwaEvent);
-        }
-        sendResponse({ ok: true });
-        return false;
-      }
-
-      if (msg.type === 'AA_EVENT') {
-        const dispatchAaEvent = () => {
-          const boundSessionId = (tabId && tabSessions.get(tabId)) || msg.sessionId || null;
-          if (!boundSessionId) return;
-          const rec = sessionTabs.get(boundSessionId);
-          wsSend({
-            type: 'AA_APPROVED',
-            sessionId: boundSessionId,
-            turnId: rec?.activeTurnId || null,
-            label: msg.text || 'Allow',
-            count: msg.stats?.clicks || 1,
-            ts: Date.now(),
-          });
-        };
-        if (hydrationComplete) {
-          dispatchAaEvent();
-        } else {
-          void ensurePoolHydrated().then(dispatchAaEvent);
         }
         sendResponse({ ok: true });
         return false;

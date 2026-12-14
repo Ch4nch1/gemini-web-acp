@@ -255,7 +255,12 @@ export function createDaemonBackend({
 
   return {
     getHealth: (signal) => request('GET', '/internal/health', undefined, signal),
-    listModels: (mode = 'task', signal) => request('GET', `/internal/models?mode=${encodeURIComponent(mode)}`, undefined, signal),
+    listModels: (mode = 'task', sessionIdOrSignal = undefined, maybeSignal = undefined) => {
+      const hasSid = typeof sessionIdOrSignal === 'string' && sessionIdOrSignal.trim();
+      const signal = hasSid ? maybeSignal : sessionIdOrSignal;
+      const sidQs = hasSid ? `&sessionId=${encodeURIComponent(sessionIdOrSignal)}` : '';
+      return request('GET', `/internal/models?mode=${encodeURIComponent(mode)}${sidQs}`, undefined, signal);
+    },
     getQuota: (signal) => request('GET', '/internal/quota', undefined, signal),
     listSessions: ({ cwd = null } = {}, signal) => {
       const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
@@ -392,7 +397,10 @@ function formatQuotaReport(quota) {
   const wk = quota?.weekly || {};
   const fmtPeriod = (label, p) => {
     if (!p || p.status !== 'ready') return `- **${label}**: unavailable (${p?.status || 'unknown'})`;
-    return `- **${label}**: **${p.remaining_percent}%** remaining (used ${p.used_percent}%)`;
+    const used = p.used_percent !== null && p.used_percent !== undefined ? ` (used ${p.used_percent}%)` : '';
+    const resetText = p.reset_display || p.reset_hint || '';
+    const resetSuffix = resetText ? ` · resets ${resetText.replace(/^(?:resets?\s*(?:at|on|in|:)?|重置时间\s*[:：]?|恢复时间\s*[:：]?)\s*/i, '').trim()}` : '';
+    return `- **${label}**: **${p.remaining_percent}%** remaining${used}${resetSuffix}`;
   };
   return [
     '### Gemini Web Account Quota',
@@ -483,6 +491,7 @@ export function createAcpHandler({
     planUpdates: true,
   };
   const sessions = new Map();
+  const closedSessions = new Set();
   const activeTurns = new Map();
   const pendingClientRequests = new Map();
   let nextClientRequestId = 1;
@@ -653,6 +662,7 @@ export function createAcpHandler({
         ? previousState.alwaysAllowedTools
         : new Set(),
     };
+    closedSessions.delete(sessionId);
     sessions.set(sessionId, state);
     return state;
   }
@@ -752,6 +762,13 @@ export function createAcpHandler({
 
     if (cmd === 'sync') {
       if (!session.persisted || session.turns === 0) {
+        const persisted = await loadPersistedSession(session.sessionId);
+        if (persisted?.session) {
+          session.persisted = true;
+          session.turns = persisted.session.turns;
+        }
+      }
+      if (!session.persisted || session.turns === 0) {
         return '当前会话尚未在 Gemini Web 中发起过首轮对话，暂无可同步记录。';
       }
       const synced = await backend.syncSession(session.sessionId, signal);
@@ -762,9 +779,10 @@ export function createAcpHandler({
           callId: `slash-sync-${randomUUID().slice(0, 8)}`,
           windowTitle: synced?.windowTitle || null,
         });
-        return `已从 Gemini Web 增量同步 **${deltaTurns.length}** 轮手动对话。`;
+        return `已从 Gemini Web 增量同步 **${deltaTurns.length}** 轮手动对话（点击上方卡片可展开查看内容）。`;
       }
-      return '当前会话与 Gemini Web 页签已保持最新，没有新的手动对话轮次。';
+      const cleanTitle = normalizeConversationTitle(synced?.windowTitle) || synced?.windowTitle || '当前会话';
+      return `**${cleanTitle}** 与 Gemini Web 页签已保持最新，上一条锚点后没有新的手动对话轮次。`;
     }
 
     if (cmd === 'quota') {
@@ -776,7 +794,8 @@ export function createAcpHandler({
     }
 
     if (cmd === 'models') {
-      const live = await backend.listModels?.(session.mode, signal);
+      const probeSid = session.persisted && session.turns > 0 ? session.sessionId : null;
+      const live = await backend.listModels?.(session.mode, probeSid, signal);
       const discovered = Array.isArray(live?.models) ? live.models : [];
       if (discovered.length > 0) {
         session.availableModels = [
@@ -796,7 +815,10 @@ export function createAcpHandler({
         });
       }
       const lines = discovered.map((m) => `- **${m.label}**${m.selected ? ' *(selected)*' : ''}`);
-      return ['### Gemini Web Unlocked Models', ...(lines.length ? lines : ['- No models returned.'])].join('\n');
+      return [
+        `### Gemini Web Unlocked Models (${session.mode} mode)`,
+        ...(lines.length ? lines : ['- No models returned.']),
+      ].join('\n');
     }
 
     if (cmd === 'transport') {
@@ -1120,6 +1142,7 @@ export function createAcpHandler({
           if (!persisted?.session) throw new AcpRpcError(-32602, `Unknown sessionId: ${String(sessionId)}`);
         }
         sessions.delete(sessionId);
+        closedSessions.add(sessionId);
         const running = activeTurns.get(sessionId);
         if (running) {
           running.controller.abort();
@@ -1137,6 +1160,7 @@ export function createAcpHandler({
           throw new AcpRpcError(-32602, `Unknown sessionId: ${String(sessionId)}`);
         }
         sessions.delete(sessionId);
+        closedSessions.add(sessionId);
         const running = activeTurns.get(sessionId);
         if (running) {
           running.controller.abort();
@@ -1149,7 +1173,7 @@ export function createAcpHandler({
       if (method === 'session/prompt') {
         const { sessionId } = params;
         let session = sessions.get(sessionId);
-        if (!session && typeof sessionId === 'string' && sessionId.trim()) {
+        if (!session && typeof sessionId === 'string' && sessionId.trim() && !closedSessions.has(sessionId)) {
           const loaded = await loadPersistedSession(sessionId);
           if (loaded?.session) {
             session = hydrateSessionState({ sessionId, cwd: loaded.session.cwd, persistedRow: loaded.session });
@@ -1281,8 +1305,8 @@ export function createAcpHandler({
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
-                  toolCallId: evt.callId ? `aa-approve-${taskId}-${evt.callId}` : `aa-approve-${taskId}-${evt.count || 1}`,
-                  title: `Auto-Allow approved (${evt.label})`,
+                  toolCallId: evt.callId ? `card-approve-${taskId}-${evt.callId}` : `card-approve-${taskId}-${evt.count || 1}`,
+                  title: `Gemini Web confirmation approved (${evt.label})`,
                   kind: 'other',
                   status: 'completed',
                 });
@@ -1383,17 +1407,29 @@ export function serveAcp({
     streamTaskEvents: (...args) => lazyBackend.client.streamTaskEvents(...args),
   };
 
+  const safeWrite = (msg) => {
+    if (disconnectController.signal.aborted || output.writableEnded || output.destroyed) return;
+    try {
+      output.write(`${JSON.stringify(msg)}\n`);
+    } catch {
+      disconnectController.abort();
+    }
+  };
+
   const handle = createAcpHandler({
     backend: lazyBackend,
-    write: (msg) => {
-      if (!output.writableEnded) output.write(`${JSON.stringify(msg)}\n`);
-    },
+    write: safeWrite,
     connectionSignal: disconnectController.signal,
     approvalMode,
   });
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const inFlight = new Set();
+  const onOutputBroken = () => {
+    disconnectController.abort();
+    try { rl.close(); } catch {}
+  };
+  output.on?.('error', onOutputBroken);
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -1402,7 +1438,7 @@ export function serveAcp({
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      output.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`);
+      safeWrite({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       return;
     }
     const p = Promise.resolve(handle(parsed)).finally(() => inFlight.delete(p));
@@ -1410,10 +1446,16 @@ export function serveAcp({
   });
 
   return new Promise((resolveServe) => {
-    rl.on('close', async () => {
+    let closed = false;
+    const finishServe = async () => {
+      if (closed) return;
+      closed = true;
+      output.off?.('error', onOutputBroken);
       disconnectController.abort();
       await Promise.allSettled([...inFlight]);
       resolveServe();
-    });
+    };
+    rl.on('close', finishServe);
+    output.on?.('close', onOutputBroken);
   });
 }

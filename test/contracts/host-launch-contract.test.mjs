@@ -39,11 +39,13 @@ import {
 const CLI_SOURCE = fileURLToPath(new URL('../../src/cli.mjs', import.meta.url));
 const CFT_SUFFIX = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
 
-test('native approval script is not automatically injected', () => {
+test('native approval script is removed and never injected or referenced by background worker', () => {
   const manifest = JSON.parse(readFileSync(join(extensionDir(), 'manifest.json'), 'utf8'));
   const background = readFileSync(join(extensionDir(), 'background.js'), 'utf8');
+  assert.equal(existsSync(join(extensionDir(), 'auto-allow.js')), false);
   assert.ok(manifest.content_scripts.every((script) => !script.js.includes('auto-allow.js')));
   assert.ok(!background.includes("'auto-allow.js'"));
+  assert.ok(!background.includes('AA_EVENT'));
 });
 
 test('a live non-browser SingletonLock PID is never treated as a managed browser', () => {

@@ -33,6 +33,7 @@ const ROOT_RELEASE_FILES = [
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'README.md',
+  'DESIGN.md',
   'CONTRIBUTING.md',
   'AGENTS.md',
 ];

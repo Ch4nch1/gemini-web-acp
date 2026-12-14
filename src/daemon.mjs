@@ -465,19 +465,6 @@ export class WebTaskCoordinator {
       return;
     }
 
-    if (evt.type === 'AA_APPROVED') {
-      const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
-      if (waiter) {
-        this.emitTaskEvent(waiter.taskId, {
-          type: 'approval',
-          label: evt.label || 'Allow',
-          count: evt.count || 1,
-          ts: evt.ts || this.now(),
-        });
-      }
-      return;
-    }
-
     const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
     if (!waiter) return;
 

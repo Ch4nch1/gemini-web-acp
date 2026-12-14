@@ -119,7 +119,15 @@
         "slot": "gemini",
         "settingsOverrideKey": "agentCmdOverrides.gemini",
         "minimumReportedCliVersion": "0.68.0",
-        "spawnFlags": ["--acp", "--experimental-acp"],
+        "spawnFlags": ["--acp", "--approval-mode", "default"],
+        "acceptedPolymorphicFlags": [
+          "--acp",
+          "--experimental-acp",
+          "--approval-mode",
+          "--yolo",
+          "--model",
+          "acp"
+        ],
         "protocolVersion": 1,
         "requiresLazySessionNew": true
       }

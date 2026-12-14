@@ -121,7 +121,7 @@ export function auditRepositoryHygiene({
   }
 
   if (requireRootDocs) {
-    for (const requiredFile of ['LICENSE', 'THIRD_PARTY_NOTICES.md', '.gitignore', 'AGENTS.md', 'CONTRIBUTING.md']) {
+    for (const requiredFile of ['LICENSE', 'THIRD_PARTY_NOTICES.md', '.gitignore', 'AGENTS.md', 'CONTRIBUTING.md', 'DESIGN.md']) {
       if (!existsSync(join(resolvedRoot, requiredFile))) {
         issues.push(`Missing required open-source root file: ${requiredFile}`);
       }
