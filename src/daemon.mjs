@@ -1365,10 +1365,20 @@ export class WebTaskCoordinator {
         waiter?.reject(new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499));
       }
       if (this.wsHub.isOnline()) {
-        await this.wsHub.request('CANCEL_TURN', {
+        // The page reports `settled` only after the Stop button and cancel dialog are gone.
+        // Wait for it so a replacement prompt is not submitted mid-answer.
+        const res = await this.wsHub.request('CANCEL_TURN', {
           sessionId: slot.sessionId || taskId,
           turnId: cancelledTurnId,
-        }, { timeoutMs: 4_000 }).catch(() => {});
+        }, { timeoutMs: 12_000 }).catch(() => null);
+        if (res && res.settled === false) {
+          this.log({
+            event: 'cancel_did_not_settle',
+            taskId,
+            sessionId: slot.sessionId || null,
+            detail: String(res.reason || '').slice(0, 120),
+          });
+        }
       }
     }
     this.emitTaskEvent(taskId, { type: 'terminal', status: 'cancelled', task: cancelled });

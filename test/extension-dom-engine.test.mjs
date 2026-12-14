@@ -1407,3 +1407,45 @@ test('ensureSessionTab refuses a managed tab that left its bound conversation', 
   // The binding is preserved rather than adopted from the drifted tab.
   assert.equal(bg.sessionTabs.get('sess').conversationUrl, 'https://gemini.google.com/app/bound0001');
 });
+
+test('a new turn never submits while the previous answer is still stopping', async () => {
+  const { dom, doc, body } = loadContentEngine();
+  // The page still shows Stop, and a pending confirmation dialog asks whether to cancel.
+  const stop = h('button', { 'aria-label': 'Stop response', class: 'send-button' }, []);
+  body.appendChild(stop);
+  const dismiss = h('button', {}, ['Wait']);
+  dismiss.onclick = () => { dismiss.clicked = true; };
+  body.appendChild(h('div', { role: 'dialog' }, [
+    h('p', {}, ['Cancel generating a response?']),
+    dismiss,
+  ]));
+
+  assert.equal(dom.isStopButtonVisible(), true);
+  assert.equal(dom.hasPendingCancelDialog(), true);
+
+  const idle = await dom.waitForComposerIdle({ timeoutMs: 300, pollMs: 20 });
+  assert.equal(idle.ok, false);
+  assert.equal(idle.reason, 'still_generating');
+  assert.equal(dismiss.clicked, true, 'the cancel dialog must be dismissed safely');
+  assert.equal(stop.clicked, undefined, 'the stop button itself is never pressed to force idle');
+});
+
+test('an idle composer starts immediately and the cancel dialog is never force-confirmed', async () => {
+  const { dom, body } = loadContentEngine();
+  const started = Date.now();
+  const idle = await dom.waitForComposerIdle({ timeoutMs: 5000, pollMs: 20 });
+  assert.equal(idle.ok, true);
+  assert.ok(Date.now() - started < 1000, 'idle page must not wait out the timeout');
+
+  // Only a destructive "Cancel" button: the dialog must not be clicked by the bridge.
+  const destructive = h('button', {}, ['Cancel']);
+  destructive.onclick = () => { destructive.clicked = true; };
+  body.appendChild(h('div', { role: 'dialog' }, [
+    h('p', {}, ['Cancel generating a response?']),
+    destructive,
+  ]));
+  assert.equal(dom.hasPendingCancelDialog(), true);
+  const closed = dom.dismissCancelDialog();
+  assert.equal(closed.dismissed, false);
+  assert.equal(destructive.clicked, undefined);
+});

@@ -558,3 +558,35 @@ test('STALLED_READ_LOOP fires after 3 fruitless read batches and proactive conte
     store.close();
   }
 });
+
+test('cancel waits for the page to settle instead of returning after the stop click', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const requested = [];
+  wsHub.request = async (command, payload) => {
+    requested.push({ command, payload });
+    if (command === 'SEND_TURN') return { accepted: true };
+    if (command === 'CANCEL_TURN') return { cancelled: true, clickedStop: true, settled: false, reason: 'still_generating' };
+    return {};
+  };
+  const logs = [];
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000, log: (e) => logs.push(e) });
+  try {
+    coordinator.submit({ taskId: 'c1', prompt: 'go', mode: 'task', directory: process.cwd() });
+    for (let i = 0; i < 100 && !requested.some((r) => r.command === 'SEND_TURN'); i += 1) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+    }
+    await coordinator.cancel('c1');
+    const cancel = requested.find((r) => r.command === 'CANCEL_TURN');
+    assert.ok(cancel);
+    assert.ok(logs.some((entry) => entry.event === 'cancel_did_not_settle'));
+    assert.equal(store.get('c1').status, 'cancelled');
+    // Let the cancelled task fiber finish before the database closes.
+    for (let i = 0; i < 200 && coordinator.inFlightTasks.size > 0; i += 1) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+    }
+  } finally {
+    store.close();
+  }
+});

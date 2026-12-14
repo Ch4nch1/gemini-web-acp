@@ -202,6 +202,52 @@
     return false;
   }
 
+  // Gemini shows this dialog when a new prompt arrives before the previous answer stops.
+  function hasPendingCancelDialog() {
+    const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
+    for (const node of nodes) {
+      if (!isCssVisible(node)) continue;
+      const text = normText(node.innerText || node.textContent || '');
+      if (/(cancel\s+(generating|the\s+response)|stop\s+generating|取消生成|取消回答|停止生成)/i.test(text)) return true;
+    }
+    return false;
+  }
+
+  // Closes the cancel dialog by choosing wait/dismiss. It never presses a destructive button.
+  function dismissCancelDialog() {
+    const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
+    for (const node of nodes) {
+      if (!isCssVisible(node)) continue;
+      const text = normText(node.innerText || node.textContent || '');
+      if (!/(cancel\s+(generating|the\s+response)|stop\s+generating|取消生成|取消回答|停止生成)/i.test(text)) continue;
+      for (const btn of node.querySelectorAll('button')) {
+        if (!isCssVisible(btn) || btn.disabled) continue;
+        const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+        if (/(wait|keep\s+generating|继续|等待|稍后|保留|关闭|dismiss|d\s*'accord)/i.test(label)) {
+          dispatchRealClick(btn);
+          return { dismissed: true, label };
+        }
+      }
+    }
+    return { dismissed: false };
+  }
+
+  // A new turn may start only after the previous answer stops. It never forces a stop;
+  // when the page stays busy the caller reports it instead of submitting into a dialog.
+  async function waitForComposerIdle({ timeoutMs = 20_000, pollMs = 200 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (hasPendingCancelDialog()) dismissCancelDialog();
+      if (!isStopButtonVisible() && !hasPendingCancelDialog()) return { ok: true, reason: '' };
+      await sleep(Math.min(pollMs, Math.max(5, deadline - Date.now())));
+    }
+    if (hasPendingCancelDialog()) dismissCancelDialog();
+    return {
+      ok: !isStopButtonVisible() && !hasPendingCancelDialog(),
+      reason: 'still_generating',
+    };
+  }
+
   function findSendButton() {
     const selectors = [
       'button.send-button',
@@ -1709,6 +1755,7 @@
       settleMs = 950,
       ackTimeoutMs = 6000,
       sendWaitMs = 5000,
+      idleWaitMs = 20000,
       timeoutMs = 540000,
     } = payload;
 
@@ -1742,6 +1789,18 @@
     };
 
     try {
+      // A replacement turn must wait until the previous answer stops, or Gemini opens its
+      // "cancel generating?" dialog and the new prompt lands mid-answer.
+      const idle = await waitForComposerIdle({ timeoutMs: idleWaitMs, pollMs: 200 });
+      if (state.cancelled) return;
+      if (!idle.ok) {
+        emitTurnError(
+          'ERR_COMPOSER_BUSY',
+          'The previous Gemini Web answer is still generating; the new prompt was not submitted.',
+        );
+        return;
+      }
+
       const editor = findEditor();
       if (!editor) {
         emitTurnError(
@@ -2144,8 +2203,12 @@
             break;
           }
         }
-        sendResponse({ ok: true, clickedStop });
-        return false;
+        // Report only after the page leaves the generating state, so a later prompt is not
+        // submitted into Gemini's "cancel generating?" dialog.
+        waitForComposerIdle({ timeoutMs: 8000, pollMs: 150 })
+          .then((idle) => sendResponse({ ok: true, clickedStop, settled: idle.ok, reason: idle.reason }))
+          .catch(() => sendResponse({ ok: true, clickedStop, settled: false }));
+        return true;
       }
 
       if (msg.type === 'GWA_LIST_MODELS') {
@@ -2199,6 +2262,10 @@
     ensureChatOrTaskMode,
     getDomStatus,
     getTurnState,
+    isStopButtonVisible,
+    hasPendingCancelDialog,
+    dismissCancelDialog,
+    waitForComposerIdle,
     ensureKeepalivePort,
     getActiveModelLabel,
     getActiveThinkingLevel,
