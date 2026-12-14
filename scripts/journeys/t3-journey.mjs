@@ -27,7 +27,7 @@ function usage() {
 async function createFixtureEnvironment() {
   const workDir = mkdtempSync(join(tmpdir(), 'gwa-t3-wt-'));
   const stateDir = mkdtempSync(join(tmpdir(), 'gwa-t3-state-'));
-  const token = ensureToken(join(stateDir, 'token'));
+  const token = ensureToken(tokenPath({ GEMINI_WEB_ACP_DIR: stateDir }));
   const store = new TaskStore({ dbPath: join(stateDir, 'tasks.sqlite3') });
   const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
   const daemon = createDaemonServer({
