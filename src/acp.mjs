@@ -187,18 +187,91 @@ export function createDaemonBackend({
   };
 }
 
-function extractPromptText(blocks) {
+export const SUPPORTED_PROMPT_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+export const MAX_PROMPT_IMAGES = 4;
+export const MAX_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function normalizePromptImageBlock({ rawBase64, rawMimeType, rawUri, index }) {
+  const mimeType = typeof rawMimeType === 'string' ? rawMimeType.trim().toLowerCase() : '';
+  if (!SUPPORTED_PROMPT_IMAGE_MIMES.has(mimeType)) {
+    throw new AcpRpcError(-32602, `Unsupported image MIME type: ${String(rawMimeType || 'missing')}`);
+  }
+  if (typeof rawBase64 !== 'string') {
+    throw new AcpRpcError(-32602, 'Image block requires a base64 string payload.');
+  }
+  const stripped = rawBase64
+    .replace(/^data:[^;,]+;base64,/i, '')
+    .replace(/\s+/g, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  if (!stripped || stripped.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+    throw new AcpRpcError(-32602, 'Invalid base64 image data.');
+  }
+  const padded = stripped.padEnd(stripped.length + ((4 - (stripped.length % 4)) % 4), '=');
+  const decoded = Buffer.from(padded, 'base64');
+  if (decoded.length === 0) {
+    throw new AcpRpcError(-32602, 'Image payload must not be empty.');
+  }
+  if (decoded.length > MAX_PROMPT_IMAGE_BYTES) {
+    throw new AcpRpcError(-32602, `Image exceeds 10 MiB limit (${decoded.length} bytes).`);
+  }
+  const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
+  let filename = `prompt-image-${index + 1}.${ext}`;
+  if (typeof rawUri === 'string' && rawUri.trim()) {
+    const tail = rawUri.trim().split(/[/?#]/).filter(Boolean).pop() || '';
+    if (/^[A-Za-z0-9._-]{1,72}\.(?:png|jpe?g|webp|gif)$/i.test(tail)) {
+      filename = tail;
+    }
+  }
+  return {
+    mimeType,
+    dataBase64: decoded.toString('base64'),
+    filename,
+  };
+}
+
+export function extractPromptPayload(blocks) {
   if (!Array.isArray(blocks) || blocks.length === 0) {
     throw new AcpRpcError(-32602, 'Expected a non-empty prompt block array.');
   }
   const parts = [];
+  const images = [];
   for (const block of blocks) {
     if (!isPlainObject(block)) throw new AcpRpcError(-32602, 'Invalid prompt block.');
     if (block.type === 'text' && typeof block.text === 'string') {
       parts.push(block.text);
-    } else if (block.type === 'resource' && isPlainObject(block.resource) && typeof block.resource.text === 'string') {
-      const uri = typeof block.resource.uri === 'string' ? `${block.resource.uri}\n` : '';
-      parts.push(`${uri}${block.resource.text}`);
+    } else if (block.type === 'image') {
+      if (images.length >= MAX_PROMPT_IMAGES) {
+        throw new AcpRpcError(-32602, `At most ${MAX_PROMPT_IMAGES} images are supported per prompt.`);
+      }
+      images.push(normalizePromptImageBlock({
+        rawBase64: block.data,
+        rawMimeType: block.mimeType,
+        rawUri: block.uri,
+        index: images.length,
+      }));
+    } else if (block.type === 'resource' && isPlainObject(block.resource)) {
+      if (typeof block.resource.text === 'string') {
+        const uri = typeof block.resource.uri === 'string' ? `${block.resource.uri}\n` : '';
+        parts.push(`${uri}${block.resource.text}`);
+      } else if (typeof block.resource.blob === 'string') {
+        if (images.length >= MAX_PROMPT_IMAGES) {
+          throw new AcpRpcError(-32602, `At most ${MAX_PROMPT_IMAGES} images are supported per prompt.`);
+        }
+        images.push(normalizePromptImageBlock({
+          rawBase64: block.resource.blob,
+          rawMimeType: block.resource.mimeType,
+          rawUri: block.resource.uri,
+          index: images.length,
+        }));
+      } else {
+        throw new AcpRpcError(-32602, 'Unsupported resource prompt block.');
+      }
     } else if (block.type === 'resource_link' && typeof block.uri === 'string') {
       parts.push(block.uri);
     } else {
@@ -206,8 +279,18 @@ function extractPromptText(blocks) {
     }
   }
   const joined = parts.join('\n\n').trim();
-  if (!joined) throw new AcpRpcError(-32602, 'Prompt text must not be blank.');
-  return joined;
+  if (!joined && images.length === 0) {
+    throw new AcpRpcError(-32602, 'Prompt text must not be blank.');
+  }
+  return {
+    text: joined || 'Analyze the attached image(s).',
+    hasUserText: Boolean(joined),
+    images,
+  };
+}
+
+export function extractPromptText(blocks) {
+  return extractPromptPayload(blocks).text;
 }
 
 function formatQuotaReport(quota) {
@@ -595,7 +678,7 @@ export function createAcpHandler({
           agentCapabilities: {
             loadSession: true,
             promptCapabilities: {
-              image: false,
+              image: true,
               audio: false,
               embeddedContext: true,
             },
@@ -800,7 +883,7 @@ export function createAcpHandler({
         if (!session) throw new AcpRpcError(-32602, `Unknown sessionId: ${String(sessionId)}`);
         if (activeTurns.has(sessionId)) throw new AcpRpcError(-32603, 'This session already has an active turn.');
 
-        const text = extractPromptText(params.prompt);
+        const { text, images } = extractPromptPayload(params.prompt);
         const limit = isAgenticMode(session.mode) ? 64_000 : 16_000;
         if (text.length > limit) {
           throw new AcpRpcError(-32602, `Prompt exceeds ${limit} character limit for ${session.mode} mode.`);
@@ -813,7 +896,7 @@ export function createAcpHandler({
         activeTurns.set(sessionId, { taskId, controller, settled });
 
         try {
-          const slashReply = await handleSlashCommand(session, text, signal);
+          const slashReply = images.length === 0 ? await handleSlashCommand(session, text, signal) : null;
           if (slashReply !== null) {
             sendNotification(sessionId, {
               sessionUpdate: 'agent_message_chunk',
@@ -845,6 +928,7 @@ export function createAcpHandler({
             taskId,
             sessionId,
             prompt: text,
+            ...(images.length > 0 ? { images } : {}),
             mode: session.mode,
             ...(session.model && session.model !== 'default' ? { model: session.model } : {}),
             directory: session.turns === 0 ? firstTurnDir : null,

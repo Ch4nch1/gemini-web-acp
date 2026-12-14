@@ -232,12 +232,26 @@ class MockElement {
     return copy;
   }
 
+  matches(selectorList) {
+    return matchesSelectorList(this, selectorList);
+  }
+
   getBoundingClientRect() {
     return { left: 10, top: 10, width: 100, height: 32 };
   }
 
   focus() {}
-  dispatchEvent() { return true; }
+  addEventListener(type, listener) {
+    if (!this._listeners) this._listeners = new Map();
+    const arr = this._listeners.get(type) || [];
+    arr.push(listener);
+    this._listeners.set(type, arr);
+  }
+  dispatchEvent(evt) {
+    const arr = this._listeners?.get(evt?.type) || [];
+    for (const fn of arr) fn(evt);
+    return true;
+  }
   click() {
     if (typeof this.onclick === 'function') this.onclick(this);
   }
@@ -272,6 +286,11 @@ function loadContentEngine() {
     Date,
     Math,
     URL,
+    Uint8Array,
+    Buffer,
+    atob,
+    Blob,
+    File,
     Event: class { constructor(type) { this.type = type; } },
     InputEvent: class { constructor(type) { this.type = type; } },
     KeyboardEvent: class { constructor(type) { this.type = type; } },
@@ -279,7 +298,13 @@ function loadContentEngine() {
     PointerEvent: class { constructor(type) { this.type = type; } },
     ClipboardEvent: class { constructor(type, init = {}) { this.type = type; this.clipboardData = init.clipboardData || null; } },
     DataTransfer: class {
-      constructor() { this._data = new Map(); }
+      constructor() {
+        this._data = new Map();
+        this.files = [];
+        this.items = {
+          add: (file) => { this.files.push(file); },
+        };
+      }
       setData(kind, value) { this._data.set(kind, String(value)); }
       getData(kind) { return this._data.get(kind) ?? ''; }
     },
@@ -991,4 +1016,149 @@ test('Mangled Google code-filename links unwrap cleanly and unclosed code fences
   assert.ok(doneEvt);
   assert.equal(dom.hasUnclosedFence(doneEvt.finalText), false);
   assert.ok(doneEvt.finalText.endsWith('```'));
+});
+
+test('Image attachment pastes File via DataTransfer, waits for upload spinner before clicking Send, and falls back to <input type="file">', async () => {
+  const TINY_PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+
+  // 1) Primary DataTransfer ClipboardEvent('paste') path + upload spinner wait + prompt text preservation
+  {
+    const { dom, body, events } = loadContentEngine();
+    const composerBox = h('div', { class: 'input-area-container' }, []);
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    composerBox.appendChild(editor);
+
+    const pastedFiles = [];
+    let spinnerClearedBeforeSend = false;
+    let spinnerEl = null;
+
+    editor.addEventListener('paste', (evt) => {
+      const files = evt.clipboardData?.files || [];
+      if (files.length > 0) {
+        for (const f of files) pastedFiles.push(f);
+        spinnerEl = h('mat-progress-spinner', {}, []);
+        const preview = h('uploader-file-preview', {}, [spinnerEl]);
+        composerBox.appendChild(preview);
+        setTimeout(() => {
+          spinnerEl.remove();
+        }, 70);
+      }
+      const plain = evt.clipboardData?.getData?.('text/plain') || '';
+      if (plain) {
+        editor.textContent = (editor.textContent || '') + plain;
+      }
+    });
+
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        spinnerClearedBeforeSend = !dom.hasUploadSpinner();
+        const submittedText = editor.textContent;
+        editor.textContent = '';
+        body.appendChild(h('user-query', {}, [submittedText]));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['Inspected pasted UI screenshot.'])]),
+        ]));
+      },
+    }, ['Send']);
+    body.appendChild(composerBox);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_img_paste',
+      sessionId: 's_img_paste',
+      text: '[gwa:aabbcc112233]\nCheck layout alignment',
+      images: [{ mimeType: 'image/png', dataBase64: TINY_PNG_B64, filename: 'shot.png' }],
+      imagePreviewWaitMs: 250,
+      imageUploadTimeoutMs: 600,
+      pasteWaitMs: 60,
+      sendWaitMs: 80,
+      ackTimeoutMs: 300,
+      settleMs: 50,
+      timeoutMs: 1500,
+    });
+
+    assert.equal(pastedFiles.length, 1);
+    assert.equal(pastedFiles[0].name, 'shot.png');
+    assert.equal(pastedFiles[0].type, 'image/png');
+    assert.equal(pastedFiles[0].size, 8);
+    assert.equal(spinnerClearedBeforeSend, true, 'Send must wait until composer upload spinner disappears');
+    assert.match(body.querySelector('user-query').textContent, /Check layout alignment/);
+    const done = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_img_paste');
+    assert.ok(done);
+    assert.equal(done.finalText, 'Inspected pasted UI screenshot.');
+  }
+
+  // 2) Fallback <input type="file"> path when paste produces no preview chip
+  {
+    const { dom, body, events } = loadContentEngine();
+    const composerBox = h('div', { class: 'input-area-container' }, []);
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const fileInput = h('input', { type: 'file', accept: 'image/*' }, []);
+    let inputChangeCount = 0;
+    fileInput.addEventListener('change', () => {
+      inputChangeCount += 1;
+      composerBox.appendChild(h('div', { class: 'file-preview' }, []));
+    });
+    composerBox.appendChild(editor);
+    composerBox.appendChild(fileInput);
+
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        const submittedText = editor.textContent;
+        editor.textContent = '';
+        body.appendChild(h('user-query', {}, [submittedText]));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['Uploaded via file input fallback.'])]),
+        ]));
+      },
+    }, ['Send']);
+    body.appendChild(composerBox);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_img_input_fallback',
+      sessionId: 's_img_input_fallback',
+      text: '[gwa:ccdd44556677]\nDescribe fallback image',
+      images: [{ mimeType: 'image/jpeg', dataBase64: TINY_PNG_B64, filename: 'photo.jpg' }],
+      imagePreviewWaitMs: 90,
+      imageUploadTimeoutMs: 400,
+      pasteWaitMs: 25,
+      sendWaitMs: 80,
+      ackTimeoutMs: 300,
+      settleMs: 50,
+      timeoutMs: 1500,
+    });
+
+    assert.equal(inputChangeCount, 1);
+    assert.equal(fileInput.files.length, 1);
+    assert.equal(fileInput.files[0].name, 'photo.jpg');
+    const done = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_img_input_fallback');
+    assert.ok(done);
+    assert.equal(done.finalText, 'Uploaded via file input fallback.');
+  }
+
+  // 3) Counterexample: when neither paste preview nor <input type="file"> accepts the attachment, fail closed with ERR_IMAGE_UPLOAD_FAILED
+  {
+    const { dom, body, events } = loadContentEngine();
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', { class: 'send-button' }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_img_fail_closed',
+      sessionId: 's_img_fail_closed',
+      text: 'Should not send silently without image',
+      images: [{ mimeType: 'image/png', dataBase64: TINY_PNG_B64 }],
+      imagePreviewWaitMs: 60,
+      imageUploadTimeoutMs: 150,
+      timeoutMs: 600,
+    });
+
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_img_fail_closed');
+    assert.ok(errEvt);
+    assert.equal(errEvt.code, 'ERR_IMAGE_UPLOAD_FAILED');
+  }
 });

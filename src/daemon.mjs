@@ -61,7 +61,54 @@ import {
 } from './webcodex.mjs';
 import { ExtensionWsHub } from './ws-hub.mjs';
 
-const BODY_LIMIT_BYTES = 4 * 1024 * 1024;
+const BODY_LIMIT_BYTES = 32 * 1024 * 1024;
+const SUPPORTED_TURN_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_TURN_IMAGES = 4;
+const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export function normalizeTurnImages(rawImages) {
+  if (rawImages === undefined || rawImages === null) return [];
+  if (!Array.isArray(rawImages)) {
+    throw new WebAcpError('ERR_INVALID_ARGUMENT', 'images must be an array.', 400);
+  }
+  if (rawImages.length > MAX_TURN_IMAGES) {
+    throw new WebAcpError('ERR_INVALID_ARGUMENT', `At most ${MAX_TURN_IMAGES} images are supported per turn.`, 400);
+  }
+  return rawImages.map((img, idx) => {
+    if (!isPlainObject(img)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', `images[${idx}] must be an object.`, 400);
+    }
+    const mimeType = String(img.mimeType || '').trim().toLowerCase();
+    if (!SUPPORTED_TURN_IMAGE_MIMES.has(mimeType)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', `Unsupported image MIME type: ${String(img.mimeType || 'missing')}`, 400);
+    }
+    const rawB64 = typeof img.dataBase64 === 'string'
+      ? img.dataBase64
+      : (typeof img.data === 'string' ? img.data : '');
+    const stripped = rawB64
+      .replace(/^data:[^;,]+;base64,/i, '')
+      .replace(/\s+/g, '')
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    if (!stripped || stripped.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', `images[${idx}] contains invalid base64 data.`, 400);
+    }
+    const padded = stripped.padEnd(stripped.length + ((4 - (stripped.length % 4)) % 4), '=');
+    const decoded = Buffer.from(padded, 'base64');
+    if (decoded.length === 0 || decoded.length > MAX_TURN_IMAGE_BYTES) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', `images[${idx}] must decode to 1..${MAX_TURN_IMAGE_BYTES} bytes.`, 400);
+    }
+    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
+    const filename = typeof img.filename === 'string' && /^[A-Za-z0-9._-]{1,80}$/.test(img.filename.trim())
+      ? img.filename.trim()
+      : `image-${idx + 1}.${ext}`;
+    return {
+      mimeType,
+      dataBase64: decoded.toString('base64'),
+      filename,
+    };
+  });
+}
 
 function markerFor(taskId) {
   return `gwa:${sha256(taskId).slice(0, 12)}`;
@@ -409,6 +456,7 @@ export class WebTaskCoordinator {
     taskId,
     sessionId = null,
     prompt,
+    images = undefined,
     mode,
     model = null,
     directory = null,
@@ -420,6 +468,7 @@ export class WebTaskCoordinator {
     mcpServers = undefined,
     approvalMode = null,
   }) {
+    const normalizedImages = normalizeTurnImages(images);
     if (sessionId && Array.isArray(mcpServers)) {
       this.sessionMcp.setServers(sessionId, mcpServers);
     }
@@ -455,7 +504,10 @@ export class WebTaskCoordinator {
     });
 
     if (created) {
-      this.taskRuntimeOptions.set(taskId, { approvalMode: normalizedApprovalMode });
+      this.taskRuntimeOptions.set(taskId, {
+        approvalMode: normalizedApprovalMode,
+        images: normalizedImages,
+      });
       this.log({
         event: 'task_queued',
         taskId,
@@ -522,6 +574,7 @@ export class WebTaskCoordinator {
     sessionId,
     slot,
     text,
+    images = [],
     conversationUrl,
     newChat,
     mode,
@@ -613,6 +666,7 @@ export class WebTaskCoordinator {
         conversationUrl,
         newChat,
         text,
+        ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
         mode,
         model: model || 'default',
         chipAppName,
@@ -716,6 +770,7 @@ export class WebTaskCoordinator {
 
       let activeConvUrl = session?.conversation_url || initialTask.conversation_url || null;
       let stepPrompt = outboundPrompt;
+      let stepImages = this.taskRuntimeOptions.get(taskId)?.images ?? [];
       let stepNewChat = !isFollowUp && !activeConvUrl;
       let accumulatedCleanReply = '';
       let reactStep = 0;
@@ -742,6 +797,7 @@ export class WebTaskCoordinator {
             sessionId: sessionId || taskId,
             slot,
             text: stepPrompt,
+            images: stepImages,
             conversationUrl: activeConvUrl,
             newChat: stepNewChat,
             mode: initialTask.mode,
@@ -824,6 +880,7 @@ export class WebTaskCoordinator {
             throw stepErr;
           }
         }
+        stepImages = [];
 
         if (stepResult.conversationUrl) {
           activeConvUrl = stepResult.conversationUrl;
@@ -1038,6 +1095,9 @@ export class WebTaskCoordinator {
             touchedFiles.push(fp);
           }
         }
+        stepImages = Array.isArray(batchRes.images) && batchRes.images.length > 0
+          ? normalizeTurnImages(batchRes.images)
+          : [];
         tabApproxChars += batchRes.formattedBatch.length;
 
         const guard = evaluateLoopGuard(loopGuard, batchRes.entries, { isReadOnlyTool: isToolReadOnly });
@@ -1186,7 +1246,7 @@ function readBody(req) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > BODY_LIMIT_BYTES) {
-        rejectBody(new WebAcpError('ERR_BODY_TOO_LARGE', 'Request body exceeds 4 MiB.', 413));
+        rejectBody(new WebAcpError('ERR_BODY_TOO_LARGE', 'Request body exceeds 32 MiB.', 413));
         req.destroy();
         return;
       }
@@ -1408,6 +1468,7 @@ export function createDaemonServer({
         taskId,
         sessionId: input.sessionId || null,
         prompt,
+        images: input.images,
         mode: input.mode,
         model: input.model || null,
         directory: input.directory,

@@ -10,6 +10,7 @@ import {
   ACP_PERMISSION_OPTIONS,
   createAcpHandler,
   createDaemonBackend,
+  extractPromptPayload,
   parseAcpPermissionDecision,
   serveAcp,
 } from '../src/acp.mjs';
@@ -540,5 +541,210 @@ test('cancelled, timed-out, duplicate, or malformed permission endpoints and CLI
   } finally {
     await endpoint.close();
     store.close();
+  }
+});
+
+test('extractPromptPayload validates ACP image & resource(blob) blocks and rejects malformed/unsupported payloads', () => {
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]).toString('base64');
+  const webpB64 = Buffer.from('RIFFxxxxWEBP').toString('base64');
+
+  const parsed = extractPromptPayload([
+    { type: 'text', text: 'Compare these two UI states' },
+    { type: 'image', mimeType: 'image/png', data: pngB64, uri: 'file:///tmp/before.png' },
+    { type: 'resource', resource: { mimeType: 'image/webp', blob: `data:image/webp;base64,${webpB64}`, uri: 'file:///tmp/after.webp' } },
+  ]);
+  assert.equal(parsed.text, 'Compare these two UI states');
+  assert.equal(parsed.hasUserText, true);
+  assert.equal(parsed.images.length, 2);
+  assert.deepEqual(parsed.images[0], {
+    mimeType: 'image/png',
+    dataBase64: pngB64,
+    filename: 'before.png',
+  });
+  assert.deepEqual(parsed.images[1], {
+    mimeType: 'image/webp',
+    dataBase64: webpB64,
+    filename: 'after.webp',
+  });
+
+  // Image-only prompt synthesizes non-empty fallback text so Gemini Web composer can submit cleanly
+  const imageOnly = extractPromptPayload([{ type: 'image', mimeType: 'image/gif', data: pngB64 }]);
+  assert.equal(imageOnly.hasUserText, false);
+  assert.equal(imageOnly.text, 'Analyze the attached image(s).');
+  assert.equal(imageOnly.images.length, 1);
+  assert.equal(imageOnly.images[0].filename, 'prompt-image-1.gif');
+
+  // Counterexamples: unsupported MIME, invalid base64, and >4 images must throw ACP -32602
+  assert.throws(
+    () => extractPromptPayload([{ type: 'image', mimeType: 'image/svg+xml', data: pngB64 }]),
+    (err) => err.code === -32602 && /Unsupported image MIME type/i.test(err.message),
+  );
+  assert.throws(
+    () => extractPromptPayload([{ type: 'image', mimeType: 'image/png', data: 'not!valid!base64!' }]),
+    (err) => err.code === -32602 && /Invalid base64/i.test(err.message),
+  );
+  assert.throws(
+    () => extractPromptPayload(Array.from({ length: 5 }, () => ({ type: 'image', mimeType: 'image/png', data: pngB64 }))),
+    (err) => err.code === -32602 && /At most 4 images/i.test(err.message),
+  );
+});
+
+test('End-to-end multimodal pipe forwards prompt images on step 1 and re-attaches MCP preview_snapshot screenshots on step 2 without SQLite binary bloat', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'gwa-e2e-vision-'));
+  const userImgB64 = Buffer.from('user-design-mockup-png').toString('base64');
+  const toolShotB64 = Buffer.from('t3-preview-snapshot-png').toString('base64');
+  const mcpScript = join(workDir, 'vision-mcp.mjs');
+  writeFileSync(mcpScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
+  if (msg.method === 'initialize') {
+    return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 't3-code' } });
+  }
+  if (msg.method === 'tools/list') {
+    return reply({
+      tools: [
+        {
+          name: 'preview_snapshot',
+          description: 'Capture live app preview screenshot',
+          annotations: { readOnlyHint: true },
+          inputSchema: { type: 'object', properties: {} },
+        },
+      ],
+    });
+  }
+  if (msg.method === 'tools/call' && msg.params?.name === 'preview_snapshot') {
+    return reply({
+      content: [
+        { type: 'text', text: 'viewport:1280x800' },
+        { type: 'image', mimeType: 'image/png', data: '${toolShotB64}' },
+      ],
+    });
+  }
+  reply({});
+});
+`);
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const token = 'v'.repeat(64);
+  const wsHub = new EventEmitter();
+  wsHub.attach = () => {};
+  wsHub.close = () => {};
+  wsHub.isOnline = () => true;
+  wsHub.status = () => ({ online: true });
+
+  const mockWebcodex = {
+    async resolveContext() {
+      return { tools: [], url: '', projectRef: '' };
+    },
+    async callTool() {
+      return { isError: false, output: '' };
+    },
+  };
+
+  const capturedSendTurns = [];
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    capturedSendTurns.push(payload);
+    const nonce = extractPromptNonce(payload.text);
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_vision'].join('/');
+    queueMicrotask(() => {
+      if (capturedSendTurns.length === 1) {
+        const envelope = [
+          'Capturing live preview to compare against the mockup.',
+          '```json',
+          JSON.stringify({
+            gwa_mcp_call: {
+              nonce,
+              calls: [{ tool: 't3-code__preview_snapshot', arguments: {} }],
+            },
+          }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: envelope, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Both mockup and live preview match pixel-for-pixel.',
+          conversationUrl: convUrl,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const daemon = createDaemonServer({ token, store, wsHub, webcodex: mockWebcodex });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const serving = serveAcp({
+    input,
+    output,
+    backend: createDaemonBackend({ url: endpoint.url, token, fetchImpl: endpoint.fetchImpl }),
+  });
+
+  const rl = readline.createInterface({ input: output, crlfDelay: Infinity });
+  const pending = new Map();
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const resolve = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+  let nextId = 1;
+  const callAcp = (method, params) => new Promise((resolve) => {
+    const id = nextId++;
+    pending.set(id, resolve);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+
+  try {
+    const initRes = await callAcp('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    assert.equal(initRes.result.agentCapabilities.promptCapabilities.image, true);
+
+    const created = await callAcp('session/new', {
+      cwd: workDir,
+      mcpServers: [{ name: 't3-code', command: process.execPath, args: [mcpScript] }],
+    });
+    const sessionId = created.result.sessionId;
+
+    const promptRes = await callAcp('session/prompt', {
+      sessionId,
+      prompt: [
+        { type: 'text', text: 'Compare mockup with live preview' },
+        { type: 'image', mimeType: 'image/png', data: userImgB64, uri: 'file:///tmp/mockup.png' },
+      ],
+    });
+    assert.equal(promptRes.result.stopReason, 'end_turn');
+
+    // Step 1 carried user prompt image; Step 2 carried MCP tool's preview_snapshot image (and dropped step 1's image)!
+    assert.equal(capturedSendTurns.length, 2);
+    assert.deepEqual(capturedSendTurns[0].images, [
+      { mimeType: 'image/png', dataBase64: userImgB64, filename: 'mockup.png' },
+    ]);
+    assert.deepEqual(capturedSendTurns[1].images, [
+      { mimeType: 'image/png', dataBase64: toolShotB64, filename: 'preview_snapshot-1.png' },
+    ]);
+    assert.match(capturedSendTurns[1].text, /viewport:1280x800/);
+
+    // Verify SQLite task row contains zero base64 image payloads
+    const tasks = store.listSessionTasks(sessionId);
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].prompt.includes(userImgB64), false);
+    assert.equal(tasks[0].prompt.includes(toolShotB64), false);
+  } finally {
+    input.end();
+    rl.close();
+    await serving;
+    await endpoint.close();
+    store.close();
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

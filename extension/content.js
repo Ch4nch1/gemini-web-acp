@@ -860,6 +860,165 @@
     try { editor.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
   }
 
+  function base64ToFile(dataBase64, mimeType = 'image/png', filename = 'image.png') {
+    const clean = String(dataBase64 || '')
+      .replace(/^data:[^;,]+;base64,/i, '')
+      .replace(/\s+/g, '');
+    let bytes;
+    if (typeof atob === 'function') {
+      const bin = atob(clean);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    } else if (typeof Buffer === 'function') {
+      bytes = new Uint8Array(Buffer.from(clean, 'base64'));
+    } else {
+      bytes = new Uint8Array(0);
+    }
+    if (typeof File === 'function') {
+      return new File([bytes], filename, { type: mimeType });
+    }
+    return { name: filename, type: mimeType, size: bytes.byteLength, _bytes: bytes };
+  }
+
+  function countAttachmentPreviews() {
+    return document.querySelectorAll(
+      'uploader-file-preview, .file-preview, .image-preview, .attachment-preview, [data-test-id="file-preview"], [data-test-id*="attachment"], .input-area-container img[src^="blob:"], .input-area-container img[src^="data:"], rich-textarea img[src^="blob:"], rich-textarea img[src^="data:"]',
+    ).length;
+  }
+
+  function hasUploadSpinner() {
+    const scopes = [
+      ...document.querySelectorAll('input-area-v2, .input-area-container, rich-textarea, form, uploader-file-preview, .file-preview, .image-preview, .attachment-preview'),
+    ];
+    for (const scope of scopes) {
+      if (scope.matches?.('.uploading, .upload-progress') && isCssVisible(scope)) return true;
+      const spinners = scope.querySelectorAll(
+        'mat-progress-spinner, mat-progress-bar, [role="progressbar"], .uploading, .upload-progress',
+      );
+      for (const sp of spinners) {
+        if (isCssVisible(sp)) return true;
+      }
+    }
+    return false;
+  }
+
+  function buildFileDataTransfer(files) {
+    if (typeof DataTransfer === 'function') {
+      const dt = new DataTransfer();
+      if (dt.items && typeof dt.items.add === 'function') {
+        for (const f of files) dt.items.add(f);
+      } else if (Array.isArray(dt.files)) {
+        for (const f of files) dt.files.push(f);
+      } else {
+        dt.files = files;
+      }
+      return dt;
+    }
+    return {
+      files,
+      items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+      getData: () => '',
+      setData: () => {},
+    };
+  }
+
+  async function attachImages(editor, images, {
+    previewWaitMs = 900,
+    previewPollMs = 45,
+    uploadTimeoutMs = 15000,
+    uploadPollMs = 80,
+  } = {}) {
+    if (!Array.isArray(images) || images.length === 0) {
+      return { attached: 0, method: 'none' };
+    }
+    const files = images.map((img, idx) => {
+      const mimeType = String(img?.mimeType || 'image/png').trim().toLowerCase();
+      const ext = mimeType === 'image/jpeg' ? 'jpg' : (mimeType.split('/')[1] || 'png');
+      const filename = typeof img?.filename === 'string' && img.filename.trim()
+        ? img.filename.trim()
+        : `image-${idx + 1}.${ext}`;
+      const raw = typeof img?.dataBase64 === 'string' ? img.dataBase64 : (img?.data || '');
+      return base64ToFile(raw, mimeType, filename);
+    });
+
+    const beforeCount = countAttachmentPreviews();
+    let method = 'none';
+    editor?.focus?.();
+
+    try {
+      const dt = buildFileDataTransfer(files);
+      const pasteEvt = typeof ClipboardEvent === 'function'
+        ? new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+        : Object.assign(new Event('paste'), { bubbles: true, cancelable: true, clipboardData: dt });
+      editor.dispatchEvent(pasteEvt);
+    } catch {}
+
+    const pasteDeadline = Date.now() + previewWaitMs;
+    while (Date.now() < pasteDeadline) {
+      if (countAttachmentPreviews() > beforeCount) {
+        method = 'paste';
+        break;
+      }
+      await sleep(Math.min(previewPollMs, Math.max(10, pasteDeadline - Date.now())));
+    }
+
+    if (method === 'none') {
+      const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+      const fileInput = inputs.find((inp) => {
+        const accept = String(inp.getAttribute?.('accept') || '');
+        return !accept || /image|\*/i.test(accept);
+      }) || inputs[0] || null;
+
+      if (fileInput) {
+        const dt2 = buildFileDataTransfer(files);
+        const targetFiles = dt2.files || files;
+        try {
+          fileInput.files = targetFiles;
+        } catch {
+          try {
+            Object.defineProperty(fileInput, 'files', { configurable: true, value: targetFiles });
+          } catch {}
+        }
+        try { fileInput.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
+        try { fileInput.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
+
+        const inputDeadline = Date.now() + Math.min(previewWaitMs, 600);
+        while (Date.now() < inputDeadline) {
+          if (countAttachmentPreviews() > beforeCount) {
+            method = 'file_input';
+            break;
+          }
+          await sleep(Math.min(previewPollMs, Math.max(10, inputDeadline - Date.now())));
+        }
+        if (method === 'none' && fileInput.files && fileInput.files.length >= files.length) {
+          method = 'file_input';
+        }
+      }
+    }
+
+    if (method === 'none') {
+      throw Object.assign(
+        new Error('Gemini Web composer did not accept image attachment via paste or file input.'),
+        { code: 'ERR_IMAGE_UPLOAD_FAILED' },
+      );
+    }
+
+    if (uploadPollMs > 0) {
+      await sleep(Math.min(60, uploadPollMs));
+    }
+    const uploadDeadline = Date.now() + uploadTimeoutMs;
+    while (hasUploadSpinner()) {
+      if (Date.now() >= uploadDeadline) {
+        throw Object.assign(
+          new Error('Timed out waiting for Gemini Web image upload to finish.'),
+          { code: 'ERR_IMAGE_UPLOAD_TIMEOUT' },
+        );
+      }
+      await sleep(Math.min(uploadPollMs, Math.max(15, uploadDeadline - Date.now())));
+    }
+    return { attached: files.length, method };
+  }
+
   async function injectChipIfRequested(editor, chipAppName) {
     if (!chipAppName) return;
     const shortQuery = chipAppName.split(/\s+/)[0];
@@ -1023,7 +1182,7 @@
     const ignoreLabelRe = /^(show\s*thinking|hide\s*thinking|thinking|thinking\s*it\s*through\.{0,3}|thought\s*for\s*\d+.*|显示思考过程|隐藏思考过程|思考过程|已思考.*|gemini\s*(?:said|说)\s*[:：]?)$/i;
 
     const pushLine = (raw) => {
-      const txt = normText(raw);
+      const txt = normText(raw).replace(/^(?:gemini\s*(?:said|说)\s*[:：]?\s*)+/i, '').trim();
       if (!txt || txt.length < 3 || txt.length > 360 || ignoreLabelRe.test(txt)) return;
       if (seen.has(txt)) return;
       seen.add(txt);
@@ -1346,6 +1505,7 @@
       turnId,
       sessionId,
       text,
+      images = [],
       mode = 'task',
       model = 'default',
       thinkingLevel = '',
@@ -1353,6 +1513,8 @@
       newChat = false,
       conversationUrl = null,
       pasteWaitMs = 350,
+      imagePreviewWaitMs = 900,
+      imageUploadTimeoutMs = 15000,
       resendAfterMs,
       maxUnclosedFenceWaitMs = 8000,
       settleMs = 950,
@@ -1419,6 +1581,13 @@
       if (state.cancelled) return;
 
       clearEditor(editor);
+      if (Array.isArray(images) && images.length > 0) {
+        await attachImages(editor, images, {
+          previewWaitMs: imagePreviewWaitMs,
+          uploadTimeoutMs: imageUploadTimeoutMs,
+        });
+      }
+      if (state.cancelled) return;
       if (chipAppName) {
         await injectChipIfRequested(editor, chipAppName);
       }
@@ -1822,6 +1991,10 @@
     listModels,
     switchModelIfNeeded,
     switchThinkingLevel,
+    base64ToFile,
+    countAttachmentPreviews,
+    hasUploadSpinner,
+    attachImages,
     unwrapMangledWebCodeUrl,
     hasUnclosedFence,
     extractTableMarkdown,
