@@ -878,6 +878,7 @@ test('Async paste lands without double-writing and dropped first Send click auto
     sendWaitMs: 50,
     resendAfterMs: 70,
     ackTimeoutMs: 400,
+    finishedChromeGraceMs: 50,
     settleMs: 50,
     timeoutMs: 1500,
   });
@@ -952,7 +953,8 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
       pasteWaitMs: 15,
       sendWaitMs: 40,
       ackTimeoutMs: 300,
-      settleMs: 80,
+      finishedChromeGraceMs: 50,
+    settleMs: 80,
       timeoutMs: 1200,
     });
 
@@ -1030,6 +1032,7 @@ test('Mangled Google code-filename links unwrap cleanly and unclosed code fences
     pasteWaitMs: 15,
     sendWaitMs: 40,
     ackTimeoutMs: 250,
+    finishedChromeGraceMs: 50,
     settleMs: 50,
     maxUnclosedFenceWaitMs: 400,
     timeoutMs: 1500,
@@ -1097,7 +1100,8 @@ test('Image attachment pastes File via DataTransfer, waits for upload spinner be
       pasteWaitMs: 60,
       sendWaitMs: 80,
       ackTimeoutMs: 300,
-      settleMs: 50,
+      finishedChromeGraceMs: 50,
+    settleMs: 50,
       timeoutMs: 1500,
     });
 
@@ -1150,6 +1154,7 @@ test('Image attachment pastes File via DataTransfer, waits for upload spinner be
       pasteWaitMs: 25,
       sendWaitMs: 80,
       ackTimeoutMs: 300,
+      finishedChromeGraceMs: 50,
       settleMs: 50,
       timeoutMs: 1500,
     });
@@ -1448,4 +1453,44 @@ test('an idle composer starts immediately and the cancel dialog is never force-c
   const closed = dom.dismissCancelDialog();
   assert.equal(closed.dismissed, false);
   assert.equal(destructive.clicked, undefined);
+});
+
+test('a mid-answer re-render without the stop button never ends the turn early', async () => {
+  const { dom, body, events } = loadContentEngine();
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  body.appendChild(editor);
+
+  const paragraph = h('p', {}, ['第一行']);
+  const sendBtn = h('button', {
+    class: 'send-button',
+    onclick: () => {
+      body.appendChild(h('user-query', {}, ['写两行']));
+      const response = h('model-response', {}, [h('message-content', {}, [paragraph])]);
+      body.appendChild(response);
+      // The stop button is gone for a beat while the page re-renders, and the second line has
+      // not been written yet. The old idle window (50ms) would have finished here.
+      setTimeout(() => {
+        paragraph.textContent = '第一行\n第二行';
+        // Only now does Gemini attach its evaluation chrome.
+        response.appendChild(h('button', { 'aria-label': '复制' }, []));
+      }, 300);
+    },
+  }, ['Send']);
+  body.appendChild(sendBtn);
+
+  await dom.runTurn({
+    turnId: 't_no_early_end',
+    sessionId: 's_no_early_end',
+    text: '写两行',
+    pasteWaitMs: 15,
+    sendWaitMs: 40,
+    ackTimeoutMs: 250,
+    // Keep the default 8s grace: the point is that a 50ms idle window cannot end the answer.
+    settleMs: 50,
+    timeoutMs: 2000,
+  });
+
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_no_early_end');
+  assert.ok(doneEvt, 'turn should finish');
+  assert.ok(doneEvt.finalText.includes('第二行'), `answer was cut short: ${JSON.stringify(doneEvt.finalText)}`);
 });

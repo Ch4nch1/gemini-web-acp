@@ -202,6 +202,25 @@
     return false;
   }
 
+  // Answers without evaluation chrome may only finish by the idle fallback after this grace,
+  // which is long enough that a re-render or a model switch cannot end a live answer.
+  const DEFAULT_FINISHED_CHROME_GRACE_MS = 8000;
+
+  // A finished answer gains its evaluation chrome (good/bad/regenerate/copy). Unlike the stop
+  // button this is a semantic state, so re-renders and model switches cannot fake it.
+  function hasFinishedAnswerChrome(container) {
+    if (!container) return false;
+    const buttons = container.querySelectorAll('button, [role="button"]');
+    for (const btn of buttons) {
+      if (!isCssVisible(btn)) continue;
+      const label = normText(
+        btn.getAttribute('aria-label') || btn.getAttribute('mattooltip') || btn.innerText || btn.textContent || '',
+      );
+      if (/^(答得好|答得不好|重做|复制|good\s+response|bad\s+response|regenerate|copy)$/i.test(label)) return true;
+    }
+    return false;
+  }
+
   // Gemini shows this dialog when a new prompt arrives before the previous answer stops.
   function hasPendingCancelDialog() {
     const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
@@ -1752,7 +1771,8 @@
       imageUploadTimeoutMs = 15000,
       resendAfterMs,
       maxUnclosedFenceWaitMs = 8000,
-      settleMs = 950,
+      settleMs = 4000,
+      finishedChromeGraceMs = DEFAULT_FINISHED_CHROME_GRACE_MS,
       ackTimeoutMs = 6000,
       sendWaitMs = 5000,
       idleWaitMs = 20000,
@@ -2066,7 +2086,13 @@
           const idleMs = Date.now() - lastChangeAt;
           const elapsed = Date.now() - startedAt;
           const fenceHold = hasUnclosedFence(lastRaw) && idleMs < Math.max(settleMs, maxUnclosedFenceWaitMs);
-          if (!stopVis && !pendingCards && (seenActivity || elapsed > 4000) && lastRaw && idleMs >= settleMs && !fenceHold) {
+          const quiet = !stopVis && !pendingCards && (seenActivity || elapsed > 4000) && Boolean(lastRaw) && !fenceHold;
+          // The evaluation chrome is the real evidence that the answer ended. The idle window is
+          // only a fallback for answers that carry no chrome: it never fires before the chrome
+          // grace period, so a re-render cannot end a live answer even with a small settleMs.
+          const idleSettled = idleMs >= settleMs && idleMs >= finishedChromeGraceMs;
+          const settled = quiet && (hasFinishedAnswerChrome(targetResp) || idleSettled);
+          if (settled) {
             finish(null, extractResponseMarkdown(targetResp) || lastRaw);
           } else if (
             !stopVis &&
