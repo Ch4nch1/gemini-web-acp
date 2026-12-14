@@ -26,11 +26,13 @@ import { ExtensionWsHub } from '../../src/ws-hub.mjs';
 import {
   ManagedBrowserController,
   buildChromiumLaunchArgs,
+  buildMacOpenBackgroundArgs,
   detectChromiumTarget,
   isExtensionInstalledInProfile,
   matchesManagedBrowserProcessInfo,
   readProfileSingletonLockPid,
   recoverManagedBrowserProcess,
+  resolveMacAppBundlePath,
   verifyManagedBrowserProcess,
 } from '../../src/browser.mjs';
 
@@ -431,4 +433,33 @@ test('a second daemon exits before opening SQLite when this package already serv
     if (foreign.listening) await new Promise((resolveClose) => foreign.close(resolveClose));
     rmSync(state, { recursive: true, force: true });
   }
+});
+
+test('macOS background launch resolves .app bundle paths and builds open -g -j -n arguments without stealing focus', () => {
+  assert.equal(
+    resolveMacAppBundlePath('/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
+    '/Applications/Google Chrome for Testing.app',
+  );
+  assert.equal(
+    resolveMacAppBundlePath('/Users/test/Library/Caches/ms-playwright/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
+    '/Users/test/Library/Caches/ms-playwright/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app',
+  );
+  // Non-bundle binaries (Linux/Windows or synthetic test scripts) return null so direct spawn is used.
+  assert.equal(resolveMacAppBundlePath('/tmp/fake-cft'), null);
+  assert.equal(resolveMacAppBundlePath(''), null);
+
+  const args = buildMacOpenBackgroundArgs({
+    appBundlePath: '/Applications/Microsoft Edge.app',
+    chromiumArgs: ['--user-data-dir=/Users/test/p', '--no-first-run'],
+  });
+  assert.deepEqual(args, [
+    '-g',
+    '-j',
+    '-n',
+    '-a',
+    '/Applications/Microsoft Edge.app',
+    '--args',
+    '--user-data-dir=/Users/test/p',
+    '--no-first-run',
+  ]);
 });

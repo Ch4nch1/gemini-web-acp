@@ -304,6 +304,19 @@ export function recoverManagedBrowserProcess(meta, profileDir) {
   return { alive: true, ...info, recovered: true };
 }
 
+export function resolveMacAppBundlePath(executablePath) {
+  if (typeof executablePath !== 'string' || !executablePath) return null;
+  const match = executablePath.match(/^(.+\.app)\/Contents\/MacOS\/[^/]+$/);
+  return match ? match[1] : null;
+}
+
+export function buildMacOpenBackgroundArgs({ appBundlePath, chromiumArgs = [] } = {}) {
+  if (typeof appBundlePath !== 'string' || !appBundlePath) {
+    throw new Error('appBundlePath is required.');
+  }
+  return ['-g', '-j', '-n', '-a', appBundlePath, '--args', ...chromiumArgs];
+}
+
 export function hideManagedBrowserOnMac(pid) {
   if (process.platform !== 'darwin' || !Number.isInteger(pid) || pid <= 1) return false;
   const script = `tell application "System Events"
@@ -314,6 +327,25 @@ export function hideManagedBrowserOnMac(pid) {
   end tell`;
   const res = spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 3_000 });
   return res.status === 0;
+}
+
+function waitForManagedBrowserPid(metaSeed, profileDir, maxWaitMs = 4_000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const recovered = recoverManagedBrowserProcess(metaSeed, profileDir);
+    if (recovered.alive && recovered.pid) {
+      return { pid: recovered.pid, pgid: recovered.pgid || null };
+    }
+    const lockPid = readProfileSingletonLockPid(profileDir);
+    if (lockPid) {
+      const info = inspectProcess(lockPid);
+      if (!info || matchesManagedBrowserProcessInfo({ ...metaSeed, pid: lockPid, pgid: info.pgid }, info, profileDir)) {
+        return { pid: lockPid, pgid: info?.pgid || null };
+      }
+    }
+    spawnSync('sleep', ['0.1']);
+  }
+  return { pid: null, pgid: null };
 }
 
 function waitForProfileUnlock(profileDir, maxWaitMs = 4_000) {
@@ -490,6 +522,41 @@ export class ManagedBrowserController {
       supportsUnpackedExtension: Boolean(target.supportsUnpackedExtension),
       startUrl,
     });
+
+    const appBundlePath = (hidden && process.platform === 'darwin')
+      ? resolveMacAppBundlePath(target.executable)
+      : null;
+    if (appBundlePath && existsSync(appBundlePath)) {
+      const openRes = spawnSync(
+        '/usr/bin/open',
+        buildMacOpenBackgroundArgs({ appBundlePath, chromiumArgs: args }),
+        { encoding: 'utf8', timeout: 8_000 },
+      );
+      if (openRes.status === 0) {
+        const metaSeed = {
+          profileDir: this.profileDir,
+          executable: target.executable,
+          appName: target.appName,
+        };
+        const discovered = waitForManagedBrowserPid(metaSeed, this.profileDir, 4_000);
+        const meta = {
+          pid: discovered.pid,
+          pgid: discovered.pgid,
+          ...metaSeed,
+          startedAt: Date.now(),
+        };
+        writeFileSync(this.metaPath, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+        const latest = this.status();
+        return {
+          ...latest,
+          pid: latest.pid ?? discovered.pid,
+          running: latest.running || Boolean(discovered.pid),
+          reused: false,
+          launchedViaMacOpen: true,
+          replacedBrandedChrome: Boolean(current.shouldReplaceWithUnpacked),
+        };
+      }
+    }
 
     const child = spawn(target.executable, args, {
       detached: true,

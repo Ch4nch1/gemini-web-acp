@@ -1494,3 +1494,110 @@ test('a mid-answer re-render without the stop button never ends the turn early',
   assert.ok(doneEvt, 'turn should finish');
   assert.ok(doneEvt.finalText.includes('第二行'), `answer was cut short: ${JSON.stringify(doneEvt.finalText)}`);
 });
+
+test('post-reload multi-tab window adoption and minimized/active tab guards never spawn extra windows or unminimize Dock windows', async () => {
+  const appBase = ['https:', '', 'gemini.google.com', 'app'].join('/');
+  const extUrl = ['chrome:', '', 'extensions'].join('/');
+  let windowCreateCalls = 0;
+  let windowState = 'normal';
+  let nextId = 50;
+  const tabUpdatePatches = [];
+  const tabs = new Map([
+    [11, { id: 11, windowId: 7, url: `${appBase}/existing_conv_01`, active: false, status: 'complete' }],
+    [12, { id: 12, windowId: 7, url: extUrl, active: true, status: 'complete' }],
+  ]);
+  const injected = new Set([11, 12]);
+
+  const chromeMock = {
+    runtime: { getURL: (p) => p, onMessage: { addListener() {} }, onInstalled: { addListener() {} } },
+    storage: { local: { async get() { return {}; } }, session: { async get() { return {}; }, async set() {} } },
+    alarms: { create() {}, onAlarm: { addListener() {} } },
+    windows: {
+      async get(id) { return { id, state: windowState, focused: false }; },
+      async getAll() { return [{ id: 7, state: windowState, focused: false, tabs: [...tabs.values()] }]; },
+      async create({ url }) {
+        windowCreateCalls += 1;
+        const id = ++nextId;
+        const t = { id, windowId: 99, url, active: true, status: 'complete' };
+        tabs.set(id, t);
+        return { id: 99, focused: false, tabs: [t] };
+      },
+      async update(id, patch) { return { id, ...patch }; },
+    },
+    scripting: { async executeScript({ target }) { injected.add(target.tabId); } },
+    tabs: {
+      onUpdated: { addListener() {}, removeListener() {} },
+      onRemoved: { addListener() {} },
+      async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); },
+      async query({ active } = {}) {
+        const list = [...tabs.values()];
+        return active === undefined ? list : list.filter((t) => Boolean(t.active) === active);
+      },
+      async create({ windowId = 7, url, active = true }) {
+        const id = ++nextId;
+        if (active) {
+          for (const item of tabs.values()) item.active = false;
+        }
+        const t = { id, windowId, url, active, status: 'complete' };
+        tabs.set(id, t);
+        injected.add(id);
+        return t;
+      },
+      async update(id, patch) {
+        const cur = tabs.get(id);
+        if (!cur) throw new Error('No tab');
+        tabUpdatePatches.push({ id, patch: { ...patch } });
+        if (patch.active) {
+          for (const item of tabs.values()) item.active = false;
+        }
+        Object.assign(cur, patch);
+        return cur;
+      },
+      async remove(id) { tabs.delete(id); },
+      async sendMessage(tabId, msg) {
+        if (!injected.has(tabId)) throw new Error('No content script');
+        if (msg.type === 'GWA_DOM_STATUS') {
+          return { ok: true, url: tabs.get(tabId)?.url || '', editorReady: true, userTurns: 0, responseCount: 0, stopVisible: false };
+        }
+        return { ok: true, echoed: msg.type };
+      },
+    },
+  };
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    chrome: chromeMock,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(readFileSync(join(extensionDir(), 'background.js'), 'utf8'), sandbox, { filename: 'background.js' });
+  const bg = sandbox.GeminiWebAcpBackground;
+
+  // 1) After extension reload, managedTabIds is empty while window 7 has 2 tabs (Gemini + chrome://extensions).
+  // Opening a new session must adopt window 7 instead of calling chrome.windows.create, and must preserve tab 11.
+  const sessA = await bg.ensureSessionTab({ sessionId: 'sess_after_reload', newChat: false });
+  assert.equal(windowCreateCalls, 0, 'existing multi-tab window must be adopted without spawning a new window');
+  assert.equal(tabs.get(11).url, `${appBase}/existing_conv_01`, 'existing conversation tab must not be clobbered');
+  assert.equal(tabs.get(sessA.tabId).windowId, 7);
+  assert.equal(tabs.get(sessA.tabId).active, true);
+
+  // 2) Calling activateTabQuietly on an already-active tab performs zero chrome.tabs.update calls.
+  const updatesBefore = tabUpdatePatches.length;
+  const activatedAgain = await bg.activateTabQuietly(sessA.tabId);
+  assert.equal(activatedAgain, false);
+  assert.equal(tabUpdatePatches.length, updatesBefore);
+
+  // 3) When the user minimizes window 7 to the Dock, opening another session creates a background tab (active: false)
+  // and activateTabQuietly refuses to unminimize the window.
+  windowState = 'minimized';
+  const sessB = await bg.ensureSessionTab({ sessionId: 'sess_while_minimized', newChat: false });
+  assert.equal(windowCreateCalls, 0);
+  assert.equal(tabs.get(sessB.tabId).active, false, 'new tab in minimized window must stay active: false');
+  assert.equal(await bg.activateTabQuietly(sessB.tabId), false, 'minimized window must not be activated');
+});

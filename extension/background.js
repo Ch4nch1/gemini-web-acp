@@ -287,6 +287,37 @@
 
   /* ------------------------------ Multi-Tab 2200ms Background Rotation */
 
+  async function isWindowMinimized(windowId) {
+    if (!Number.isInteger(windowId) || typeof chrome.windows?.get !== 'function') return false;
+    try {
+      const win = await chrome.windows.get(windowId);
+      return win?.state === 'minimized';
+    } catch {
+      return false;
+    }
+  }
+
+  // Activates a tab within its own background browser window ONLY when it is not already
+  // active and its window is not minimized in the macOS Dock (preventing OS unminimize/focus steal).
+  async function activateTabQuietly(tabId) {
+    if (!Number.isInteger(tabId)) return false;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab || tab.active) return false;
+      if (await isWindowMinimized(tab.windowId)) return false;
+      await chrome.tabs.update(tabId, { active: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function navigateTabQuietly(tab, url) {
+    if (!tab?.id) return;
+    const wantActive = !tab.active && !(await isWindowMinimized(tab.windowId));
+    await chrome.tabs.update(tab.id, wantActive ? { url, active: true } : { url });
+  }
+
   function ensureRotationLoop() {
     if (rotateTimer) return;
     rotateTimer = setInterval(async () => {
@@ -295,6 +326,7 @@
 
       try {
         if (managedWindowId) {
+          if (await isWindowMinimized(managedWindowId)) return;
           const activeTabs = await chrome.tabs.query({ windowId: managedWindowId, active: true });
           const currentActive = activeTabs?.[0];
           if (currentActive && !managedTabIds.has(currentActive.id)) {
@@ -305,9 +337,7 @@
 
       lastRotateIndex = (lastRotateIndex + 1) % generatingEntries.length;
       const target = generatingEntries[lastRotateIndex];
-      try {
-        await chrome.tabs.update(target.tabId, { active: true });
-      } catch {}
+      await activateTabQuietly(target.tabId);
     }, TAB_ROTATE_INTERVAL_MS);
   }
 
@@ -409,13 +439,32 @@
         managedWindowId = win.id;
         return { windowId: win.id, initialTabId: null };
       }
+    }
+
+    // Reuse a sole blank startup tab without clobbering any existing /app/<conversationId> tab.
+    for (const win of allWindows) {
+      const tabs = win.tabs || [];
       if (tabs.length === 1 && !managedTabIds.has(tabs[0].id)) {
         const u = tabs[0].url || '';
-        if (u.startsWith('https://gemini.google.com/') || u === 'about:blank' || u.startsWith('chrome://newtab')) {
+        if (isBlankNewChatUrl(u) || u === 'about:blank' || u.startsWith('chrome://newtab')) {
           managedWindowId = win.id;
           return { windowId: win.id, initialTabId: tabs[0].id };
         }
       }
+    }
+
+    // After an extension reload in chrome://extensions, chrome.storage.session is cleared while
+    // the managed window already holds >=2 tabs (e.g. Gemini + chrome://extensions). Adopt that
+    // existing window instead of calling chrome.windows.create and stealing OS focus.
+    if (allWindows.length > 0) {
+      const preferred = allWindows.find((win) =>
+        (win.tabs || []).some((t) => {
+          const u = t.url || '';
+          return u.startsWith('https://gemini.google.com/') || u.startsWith('chrome://extensions');
+        }),
+      ) || allWindows[0];
+      managedWindowId = preferred.id;
+      return { windowId: preferred.id, initialTabId: null };
     }
 
     const created = await chrome.windows.create({
@@ -425,6 +474,11 @@
       width: 1100,
       height: 820,
     });
+    if (created?.id && created.focused && typeof chrome.windows?.update === 'function') {
+      try {
+        await chrome.windows.update(created.id, { focused: false });
+      } catch {}
+    }
     managedWindowId = created.id;
     const firstTabId = created.tabs && created.tabs[0] ? created.tabs[0].id : null;
     return { windowId: created.id, initialTabId: firstTabId };
@@ -483,7 +537,7 @@
         const liveTab = await chrome.tabs.get(existing.tabId);
         if (liveTab?.id) {
           if (newChat) {
-            await chrome.tabs.update(liveTab.id, { url: appHomeUrl, active: true });
+            await navigateTabQuietly(liveTab, appHomeUrl);
             await waitForTabComplete(liveTab.id);
             const verified = await waitForBlankTabReady(liveTab.id, { timeoutMs: blankTimeoutMs });
             if (verified.clean) {
@@ -495,7 +549,8 @@
             // SPA kept stale conversation DOM mounted on /app: isolate into a brand-new tab!
             const staleTabId = liveTab.id;
             const { windowId } = await ensureManagedWindow(appHomeUrl);
-            const freshTab = await chrome.tabs.create({ windowId, url: appHomeUrl, active: true });
+            const freshActive = !(await isWindowMinimized(windowId));
+            const freshTab = await chrome.tabs.create({ windowId, url: appHomeUrl, active: freshActive });
             await waitForTabComplete(freshTab.id);
             managedTabIds.add(freshTab.id);
             tabSessions.set(freshTab.id, sessionId);
@@ -522,11 +577,11 @@
           }
 
           if (conversationUrl && parseConversationId(liveTab.url) !== parseConversationId(conversationUrl)) {
-            await chrome.tabs.update(liveTab.id, { url: conversationUrl, active: true });
+            await navigateTabQuietly(liveTab, conversationUrl);
             await waitForTabComplete(liveTab.id);
             existing.conversationUrl = conversationUrl;
           } else if (!newChat && !conversationUrl && parseConversationId(liveTab.url)) {
-            await chrome.tabs.update(liveTab.id, { url: appHomeUrl, active: true });
+            await navigateTabQuietly(liveTab, appHomeUrl);
             await waitForTabComplete(liveTab.id);
             existing.conversationUrl = appHomeUrl;
           }
@@ -549,13 +604,14 @@
     if (tabId && !managedTabIds.has(tabId)) {
       const initialTab = await chrome.tabs.get(tabId);
       if ((initialTab.url || '') !== desiredUrl) {
-        await chrome.tabs.update(tabId, { url: desiredUrl, active: true });
+        await navigateTabQuietly(initialTab, desiredUrl);
       }
     } else {
+      const createActive = !(await isWindowMinimized(windowId));
       const createdTab = await chrome.tabs.create({
         windowId,
         url: desiredUrl,
-        active: true,
+        active: createActive,
       });
       tabId = createdTab.id;
     }
@@ -647,9 +703,7 @@
           ensureRotationLoop();
           await persistPoolToSessionStorage();
 
-          try {
-            await chrome.tabs.update(rec.tabId, { active: true });
-          } catch {}
+          await activateTabQuietly(rec.tabId);
 
           const ack = await sendTabMessageWithRetry(rec.tabId, {
             type: 'GWA_RUN_TURN',
@@ -716,9 +770,7 @@
           conversationUrl: payload.conversationUrl || null,
           newChat: false,
         });
-        try {
-          await chrome.tabs.update(rec.tabId, { active: true });
-        } catch {}
+        await activateTabQuietly(rec.tabId);
         const res = await sendTabMessageWithRetry(rec.tabId, {
           type: 'GWA_LIST_MODELS',
           mode: payload.mode || 'task',
@@ -734,9 +786,7 @@
           conversationUrl: payload.conversationUrl || null,
           newChat: false,
         });
-        try {
-          await chrome.tabs.update(rec.tabId, { active: true });
-        } catch {}
+        await activateTabQuietly(rec.tabId);
         const res = await sendTabMessageWithRetry(rec.tabId, {
           type: 'GWA_SWITCH_THINKING',
           target: payload.target || '',
@@ -969,7 +1019,10 @@
     safeCloseTab,
     sendTabMessageWithRetry,
     waitForBlankTabReady,
+    ensureManagedWindow,
     ensureSessionTab,
+    activateTabQuietly,
+    isWindowMinimized,
     boundConversationId,
     isExpectedConversationMigration,
     readOfficialQuota,
