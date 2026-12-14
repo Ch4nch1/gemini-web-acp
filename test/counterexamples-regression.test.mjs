@@ -202,26 +202,26 @@ test('GWA-CE-002: Google Search/URL shells unwrap encodeURI subagent t3-thread (
   ].join('/');
   const googleWrappedSubagent = `${gSearch}?q=${encodeURI(subagentUri)}`;
   assert.ok(googleWrappedSubagent.includes('command%253Amcp'));
-  assert.deepEqual(dom.unwrapGoogleWrappedUrl(googleWrappedSubagent), {
+  assert.deepEqual({ ...dom.unwrapGoogleWrappedUrl(googleWrappedSubagent) }, {
     target: subagentUri,
     kind: 'custom_uri',
   });
 
   const cppHttp = `${docsBase}/lang/c++?x=1&y=2#part`;
-  assert.deepEqual(dom.unwrapGoogleWrappedUrl(`${gSearch}?q=${encodeURI(cppHttp)}`), {
+  assert.deepEqual({ ...dom.unwrapGoogleWrappedUrl(`${gSearch}?q=${encodeURI(cppHttp)}`) }, {
     target: cppHttp,
     kind: 'http',
   });
 
   const guideHttp = `${docsBase}/guide?a=1&b=2`;
   const redirectHttp = `${gUrl}?q=${encodeURIComponent(guideHttp)}&sa=D&sntz=1&usg=AOvVaw123`;
-  assert.deepEqual(dom.unwrapGoogleWrappedUrl(redirectHttp), {
+  assert.deepEqual({ ...dom.unwrapGoogleWrappedUrl(redirectHttp) }, {
     target: guideHttp,
     kind: 'http',
   });
 
   const multiLayer = `${gUrl}?q=${encodeURIComponent(googleWrappedSubagent)}&sa=D&usg=AOvVaw789`;
-  assert.deepEqual(dom.unwrapGoogleWrappedUrl(multiLayer), {
+  assert.deepEqual({ ...dom.unwrapGoogleWrappedUrl(multiLayer) }, {
     target: subagentUri,
     kind: 'custom_uri',
   });
