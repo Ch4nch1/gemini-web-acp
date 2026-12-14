@@ -166,7 +166,7 @@ export class WebTaskCoordinator {
     this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
     this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
     this.pendingPermissions = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
-    this.taskRuntimeOptions = new Map(); // taskId -> { approvalMode }
+    this.taskRuntimeOptions = new Map(); // taskId -> { approvalMode, images }
     this.disconnectGraceTimer = null;
     this.events = new EventEmitter();
     this.events.setMaxListeners(200);
@@ -199,7 +199,8 @@ export class WebTaskCoordinator {
     return this.taskEventHistory.get(taskId) ?? [];
   }
 
-  // Mutating tools run under the ACP host's policy. Missing, denied, timed-out, or cancelled answers never execute.
+  // Mutating tools and native Gemini confirmation cards run under the ACP host's policy.
+  // Missing, denied, timed-out, or cancelled answers never execute.
   requestToolPermission(taskId, {
     callId,
     name,
@@ -256,14 +257,6 @@ export class WebTaskCoordinator {
     return true;
   }
 
-  requestHostToolPermission(taskId, options) {
-    return this.requestToolPermission(taskId, { ...options, source: options?.source || 'host_mcp' });
-  }
-
-  answerHostToolPermission(taskId, payload) {
-    return this.answerToolPermission(taskId, payload);
-  }
-
   #clearPendingPermissionsForTask(taskId) {
     for (const [key, entry] of [...this.pendingPermissions.entries()]) {
       if (entry.taskId === taskId) {
@@ -289,6 +282,39 @@ export class WebTaskCoordinator {
           windowTitle: evt.title ?? null,
         });
       }
+      return;
+    }
+
+    if (evt.type === 'APPROVAL_REQUEST') {
+      const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+      if (!waiter) return;
+      const { taskId } = waiter;
+      const callId = `card-${evt.fingerprint || 'native'}`;
+      void this.requestToolPermission(taskId, {
+        callId,
+        name: 'gemini_native_confirmation',
+        source: 'native_card',
+        kind: 'other',
+        title: `Gemini Web native confirmation: ${String(evt.label || 'Allow')}`,
+        _meta: { kind: 'native_confirmation' },
+        args: { labels: evt.label || '', text: String(evt.text || '').slice(0, 400) },
+        signal: this.inFlightTasks.get(taskId)?.abortController?.signal,
+      }).then(async (allowed) => {
+        if (!allowed) {
+          this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
+          return;
+        }
+        const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
+        if (!sessionId) return;
+        const res = await this.wsHub.request('APPROVE_CARD', { sessionId, turnId: evt.turnId }, { timeoutMs: 4_000 }).catch(() => ({ clicked: false }));
+        this.emitTaskEvent(taskId, {
+          type: 'approval',
+          callId,
+          allowed: Boolean(res?.clicked),
+          label: res?.label || evt.label || 'Allow',
+          ts: this.now(),
+        });
+      });
       return;
     }
 
@@ -716,8 +742,18 @@ export class WebTaskCoordinator {
       let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
       const taskApprovalMode = this.taskRuntimeOptions.get(taskId)?.approvalMode ?? null;
+      const resolveMcpMeta = (toolName) => {
+        if (!sessionId) return null;
+        if (typeof this.sessionMcp.describeTool === 'function') {
+          return this.sessionMcp.describeTool(sessionId, toolName);
+        }
+        if (typeof this.sessionMcp.ownsTool === 'function' && this.sessionMcp.ownsTool(sessionId, toolName)) {
+          return { server: 'host', tool: toolName, readOnlyHint: false };
+        }
+        return null;
+      };
       const isToolReadOnly = (toolName) => {
-        const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, toolName) : null;
+        const mcpMeta = resolveMcpMeta(toolName);
         if (mcpMeta) return mcpMeta.readOnlyHint === true;
         return isReadOnlyWebCodexTool(toolName);
       };
@@ -736,6 +772,7 @@ export class WebTaskCoordinator {
             detail: String(err?.message || err),
           });
         }
+        // Host-supplied MCP tools do not depend on WebCodex being available for this cwd.
         const hostTools = sessionId
           ? await this.sessionMcp.listTools(sessionId, { signal }).catch(() => [])
           : [];
@@ -860,6 +897,7 @@ export class WebTaskCoordinator {
                   projectRef: loopbackProjectRef,
                   nonce: toolNonce,
                   mode: initialTask.mode,
+                  hostTools: hostToolNames,
                 })
               : '';
             stepPrompt = promptWithMarker(
@@ -934,6 +972,7 @@ export class WebTaskCoordinator {
                     projectRef: loopbackProjectRef,
                     nonce: toolNonce,
                     mode: initialTask.mode,
+                    hostTools: hostToolNames,
                   }),
                   initialTask.prompt.slice(0, 2_000),
                 ].join('\n\n');
@@ -971,6 +1010,7 @@ export class WebTaskCoordinator {
                 projectRef: loopbackProjectRef,
                 nonce: toolNonce,
                 mode: initialTask.mode,
+                hostTools: hostToolNames,
               }),
               'Re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.',
             ].join('\n\n');
@@ -1003,7 +1043,7 @@ export class WebTaskCoordinator {
           signal: slot.abortController.signal,
           createCallId: () => `wc_${randomUUID().slice(0, 8)}`,
           onToolStart: ({ callId, name, arguments: callArgs }) => {
-            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
+            const mcpMeta = resolveMcpMeta(name);
             const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
             const desc = describeToolCall({
               name,
@@ -1026,7 +1066,7 @@ export class WebTaskCoordinator {
             });
           },
           onToolEnd: ({ callId, name, isError, summary }) => {
-            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
+            const mcpMeta = resolveMcpMeta(name);
             executedToolsHistory.push({ name, isError, summary });
             this.emitTaskEvent(taskId, {
               type: 'tool_end',
@@ -1038,7 +1078,7 @@ export class WebTaskCoordinator {
             });
           },
           executeCall: async (name, callArgs, { signal, callId }) => {
-            const mcpMeta = sessionId ? this.sessionMcp.describeTool(sessionId, name) : null;
+            const mcpMeta = resolveMcpMeta(name);
             const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
             const desc = describeToolCall({
               name,
@@ -1395,7 +1435,7 @@ export function createDaemonServer({
         toolTransport: input.toolTransport || effectiveCoordinator.defaultTransport,
         attachDirectory: input.attachDirectory,
       });
-      if (Array.isArray(input.mcpServers)) {
+      if (input.mcpServers !== undefined) {
         effectiveCoordinator.sessionMcp.setServers(session.session_id, input.mcpServers);
       }
       sendJson(res, 200, { ok: true, session });
@@ -1442,7 +1482,7 @@ export function createDaemonServer({
         toolTransport: input.toolTransport,
         attachDirectory: input.attachDirectory,
       });
-      if (Array.isArray(input.mcpServers)) {
+      if (input.mcpServers !== undefined) {
         effectiveCoordinator.sessionMcp.setServers(sessionId, input.mcpServers);
       }
       sendJson(res, 200, { ok: true, session });
@@ -1766,6 +1806,7 @@ export async function startDaemon(env = process.env) {
     stopping = true;
     log({ event: 'daemon_stopping', signal, pid: process.pid });
     rmSync(pidFile, { force: true });
+    coordinator.sessionMcp.closeAll();
     await daemon?.close();
     store.close();
     process.exit(0);

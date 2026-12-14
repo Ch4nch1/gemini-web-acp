@@ -612,6 +612,20 @@
         return;
       }
 
+      if (command === 'APPROVE_CARD') {
+        const rec = sessionTabs.get(payload.sessionId);
+        if (!rec) {
+          replyOk({ clicked: false, reason: 'no_bound_tab' });
+          return;
+        }
+        const res = await sendTabMessageWithRetry(rec.tabId, {
+          type: 'GWA_APPROVE_CARD',
+          turnId: payload.turnId || null,
+        }, { maxWaitMs: 4000 }).catch((err) => ({ clicked: false, reason: String(err?.message || err) }));
+        replyOk(res);
+        return;
+      }
+
       if (command === 'CANCEL_TURN') {
         const rec = sessionTabs.get(payload.sessionId);
         if (!rec) {

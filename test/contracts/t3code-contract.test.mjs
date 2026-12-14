@@ -85,9 +85,13 @@ test('host MCP descriptors cannot trigger backend operations during session setu
     await peer.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
     const result = await peer.call('session/new', {
       cwd: '/tmp',
-      mcpServers: [{ type: 'acp', name: 't3-code', serverId: 't3-code' }],
+      mcpServers: [{
+        name: 't3-code', command: '/test/t3', args: ['acp-mcp-bridge'],
+        env: [{ name: 'T3_ACP_MCP_AUTHORIZATION', value: 'test-only-secret' }],
+      }],
     });
     assert.ok(result.result.sessionId);
+    assert.ok(!JSON.stringify(result).includes('test-only-secret'));
     assert.deepEqual(calls, []);
   } finally {
     peer.close();
@@ -123,5 +127,62 @@ test('T3 Code settings installer registers gemini-web-acp non-destructively with
     assert.deepEqual(updated.providerInstances['gemini-web-acp'].config.commandArgs, ['acp']);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('host permission honours the ACP nested outcome and rejects everything else', async () => {
+  const cases = [
+    [{ outcome: { outcome: 'selected', optionId: 'allow-once' } }, true],
+    [{ outcome: { outcome: 'selected', optionId: 'allow-always' } }, true],
+    [{ outcome: { outcome: 'selected', optionId: 'reject-once' } }, false],
+    [{ outcome: { outcome: 'cancelled' } }, false],
+    [{ outcome: 'selected', optionId: 'allow-once' }, false],
+    [null, false],
+  ];
+  for (const [result, expected] of cases) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const peer = createRpcPeer(input, output);
+    let answered = null;
+    const backend = {
+      createSession: async () => ({ ok: true }),
+      updateSession: async () => {},
+      closeSession: async () => {},
+      submitTask: async () => {},
+      cancelTask: async () => {},
+      answerToolPermission: (_taskId, payload) => { answered = payload; },
+      async *streamTaskEvents() {
+        yield { type: 'permission_request', callId: 'c1', name: 'host__t3_project_list', args: {} };
+        yield { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'done' } };
+      },
+    };
+    const { serveAcp } = await import('../../src/acp.mjs');
+    const serving = serveAcp({ input, output, backend });
+    try {
+      await peer.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      const sess = await peer.call('session/new', { cwd: '/tmp', mcpServers: [] });
+      const rl = readline.createInterface({ input: output, crlfDelay: Infinity });
+      const prompt = peer.call('session/prompt', {
+        sessionId: sess.result.sessionId,
+        prompt: [{ type: 'text', text: 'go' }],
+      });
+      const permission = await new Promise((resolvePermission, rejectPermission) => {
+        const timer = setTimeout(() => rejectPermission(new Error('no permission request')), 3000);
+        rl.on('line', (line) => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'session/request_permission') {
+            clearTimeout(timer);
+            resolvePermission(msg);
+          }
+        });
+      });
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: permission.id, result })}\n`);
+      await prompt;
+      assert.equal(answered?.allowed, expected, JSON.stringify(result));
+      rl.close();
+    } finally {
+      peer.close();
+      await serving;
+    }
   }
 });

@@ -10,7 +10,7 @@
    - 独立 `--user-data-dir` 浏览器 Profile（绝不碰日常浏览器）+ `browser.mjs` 三重 PGID 归属校验与 macOS `System Events visible=false` 静默隐藏。
    - 浏览器优先级对齐上游 `start-engine.sh`：优先选用原生支持 `--load-extension` 的 `Microsoft Edge` / `Brave` / `Chromium`；若本机仅安装品牌版 `Google Chrome 137+`（该版本起忽略 `--load-extension`），不注入 `--disable-extensions-except`，首次在独立窗口打开 `chrome://extensions` 开启开发者模式并点击「加载已解压的扩展程序」指向本仓库 `extension/` 目录，即在独立 Profile 内永久生效。
    - `/ws/extension` RFC 6455 持久长连接（替代 ZeroG 的 `350ms` HTTP 轮询）。
-   - 原生 MCP 授权卡片默认不自动点击；用户须自行确认。`auto-allow.js` 保留为未启用的历史实现。
+   - 页面可见的 Gemini 原生 `remy-confirmation-card-v2` 授权卡片不再盲目自动点击，而是通过 `APPROVAL_REQUEST -> session/request_permission -> APPROVE_CARD` 交给宿主编排器（T3 Code / Orca）按当前会话权限策略统一裁决，仅在宿主允许后才点击允许按钮（`DENY_LABEL_RE` 双重防误触保护）。`auto-allow.js` 保留为未启用的历史实现。
    - `extension/content.js`：兼容 Gemini 4 元素周期表模型菜单（自动切 `List view`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）—— 唯一本地文件/终端/测试工具后端（零 Tailnet 默认直连 + 按 `cwd` 自动托管）**：
    - **默认 `loopback` 模式（零公网暴露、无需 Tailnet、无需手贴临时 Token、不挑账号地区与界面语言）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（默认绑定项目并暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`，nonce 必须与本轮提示一致，参数由 WebCodex 校验；普通 JSON 代码块始终作为文本显示。
@@ -22,7 +22,7 @@
 4. **极薄宿主编排管道（T3 Code / Orca 原生能力直通，零重复造轮子）**：
    - **宿主 Stdio MCP 内存桥（`src/mcp-stdio.mjs`）**：在 `session/new`、`session/load`、`session/resume` 中按会话内存态挂载宿主下发的 stdio `mcpServers`（如 T3 Code 的 `delegate_task`、`t3_thread_fork`、`t3_worktree_handoff`、`preview_snapshot`），按 `<server>__<tool>` 注入同一 `gwa_mcp_call` ReAct 循环；凭据绝不落盘 SQLite，会话关闭即回收子进程。
    - **多模态图片输入与截图回传（`promptCapabilities.image: true`）**：支持 ACP `image` 与 `resource(blob)` 图片块（`png`/`jpeg`/`webp`/`gif`，单轮最多 4 张、单张上限 10 MiB），并将宿主 MCP 工具返回的截图自动在下一步 ReAct 粘贴回 Gemini Web（`DataTransfer` 粘贴 + `<input type="file">` 兜底 + 上传 Spinner 等待，零自建 `MediaStore`）。
-   - **真实 ACP v1 权限回调（`session/request_permission`）**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、`allow_once` / `allow_always` / `reject_once` 三选项及未折叠软链 `locations` 映射，把写操作审批、软链越界拦截与文件检查点回滚完整交给 T3 Code `clientPolicy.ts` 与 Orca `--approval-mode default|auto-edit|yolo`。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
+   - **真实 ACP v1 权限回调（`session/request_permission`）**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、`allow_once` / `allow_always` / `reject_once` 三选项及未折叠软链 `locations` 映射，统一接管 WebCodex 写工具、宿主非只读 MCP 工具与页面原生 `remy-confirmation-card-v2` 确认卡片，把写操作审批、软链越界拦截与文件检查点回滚完整交给 T3 Code `clientPolicy.ts` 与 Orca `--approval-mode default|auto-edit|yolo`。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
 
 ## 目录结构
 

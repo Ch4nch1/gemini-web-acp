@@ -181,8 +181,6 @@ export function createDaemonBackend({
     cancelTask: (taskId) => request('POST', `/internal/task/${encodeURIComponent(taskId)}/cancel`),
     answerToolPermission: (taskId, payload) =>
       request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
-    answerHostToolPermission: (taskId, payload) =>
-      request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
     streamTaskEvents,
   };
 }
@@ -432,26 +430,36 @@ export function createAcpHandler({
   }
 
   async function requestToolPermissionFromHost(session, evt, signal) {
+    const isNativeCard = evt.name === 'gemini_native_confirmation' || evt.source === 'native_card';
     const grantKey = `${evt.source || 'tool'}:${evt.name}`;
-    if (session.alwaysAllowedTools?.has(grantKey)) {
+    if (!isNativeCard && session.alwaysAllowedTools?.has(grantKey)) {
       return true;
     }
     try {
+      const title = evt.title || (isNativeCard
+        ? `Gemini Web native confirmation: ${String(evt.args?.labels || 'Allow')}`
+        : (evt.source === 'host_mcp' ? `Host MCP tool: ${evt.name}` : `WebCodex MCP: ${evt.name}`));
+      const rawInput = isNativeCard
+        ? { kind: 'native_confirmation', label: evt.args?.labels, text: evt.args?.text }
+        : evt.args;
+      const meta = isPlainObject(evt._meta)
+        ? evt._meta
+        : (isNativeCard ? { kind: 'native_confirmation' } : undefined);
       const result = await requestClient('session/request_permission', {
         sessionId: session.sessionId,
         toolCall: {
           toolCallId: evt.callId,
-          title: evt.title || (evt.source === 'host_mcp' ? `Host MCP tool: ${evt.name}` : `WebCodex MCP: ${evt.name}`),
-          kind: evt.kind || 'other',
+          title,
+          kind: isNativeCard ? 'other' : (evt.kind || 'other'),
           status: 'pending',
-          rawInput: evt.args,
+          rawInput,
           ...(Array.isArray(evt.locations) && evt.locations.length > 0 ? { locations: evt.locations } : {}),
-          ...(isPlainObject(evt._meta) ? { _meta: evt._meta } : {}),
+          ...(meta ? { _meta: meta } : {}),
         },
         options: ACP_PERMISSION_OPTIONS,
       }, { signal });
       const decision = parseAcpPermissionDecision(result);
-      if (decision.allowed && decision.scope === 'session') {
+      if (!isNativeCard && decision.allowed && decision.scope === 'session') {
         session.alwaysAllowedTools?.add(grantKey);
       }
       return decision.allowed;
@@ -738,6 +746,9 @@ export function createAcpHandler({
           mcpServers: params.mcpServers,
           previousState: existingInMem || null,
         });
+        if (state.persisted && Array.isArray(params.mcpServers) && typeof backend.updateSession === 'function') {
+          await backend.updateSession(sessionId, { mcpServers: state.mcpServers });
+        }
 
         if (method === 'session/load' && Array.isArray(loaded?.tasks)) {
           for (const task of loaded.tasks) {
@@ -976,15 +987,14 @@ export function createAcpHandler({
                 });
               } else if (evt.type === 'permission_request') {
                 const answered = await requestToolPermissionFromHost(session, evt, signal);
-                const answerFn = backend.answerToolPermission || backend.answerHostToolPermission;
-                answerFn?.(taskId, {
+                backend.answerToolPermission?.(taskId, {
                   callId: evt.callId,
                   allowed: answered,
                 })?.catch?.(() => {});
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
-                  toolCallId: `aa-approve-${taskId}-${evt.count}`,
+                  toolCallId: evt.callId ? `aa-approve-${taskId}-${evt.callId}` : `aa-approve-${taskId}-${evt.count || 1}`,
                   title: `Auto-Allow approved (${evt.label})`,
                   kind: 'other',
                   status: 'completed',
@@ -1077,10 +1087,7 @@ export function serveAcp({
     deleteSession: (...args) => lazyBackend.client.deleteSession?.(...args),
     submitTask: (...args) => lazyBackend.client.submitTask(...args),
     cancelTask: (...args) => lazyBackend.client.cancelTask(...args),
-    answerToolPermission: (...args) =>
-      (lazyBackend.client.answerToolPermission || lazyBackend.client.answerHostToolPermission)?.(...args),
-    answerHostToolPermission: (...args) =>
-      (lazyBackend.client.answerHostToolPermission || lazyBackend.client.answerToolPermission)?.(...args),
+    answerToolPermission: (...args) => lazyBackend.client.answerToolPermission?.(...args),
     streamTaskEvents: (...args) => lazyBackend.client.streamTaskEvents(...args),
   };
 

@@ -89,7 +89,6 @@ test('parseAcpPermissionDecision strictly enforces ACP v1 nested outcome and rej
     ['allow_once', 'allow_always', 'reject_once'],
   );
 
-  // Real ACP v1 / T3 Code wire shapes
   assert.deepEqual(
     parseAcpPermissionDecision({ outcome: { outcome: 'selected', optionId: 'allow-once' } }),
     { allowed: true, scope: 'once', reason: 'selected' },
@@ -127,7 +126,6 @@ test('describeToolCall preserves uncollapsed symlink paths for T3 clientPolicy.t
     },
   });
   assert.equal(editDesc.kind, 'edit');
-  // Uncollapsed `link/..` segment must remain intact so T3 Code's `realpathSync.native` detects symlink escape!
   assert.deepEqual(editDesc.locations, [
     { path: '/workspace/repo/src/index.ts' },
     { path: '/workspace/repo/link/../escape.ts' },
@@ -198,7 +196,6 @@ test('ACP session/request_permission supports allow-once, session-cached allow-a
     const created = await peer.next((m) => m.id === 2);
     const sessionId = created.result.sessionId;
 
-    // Turn 1: call-flat responds with non-spec flat payload (must deny!), call-always responds with nested allow-always
     currentEvents = [
       {
         type: 'permission_request',
@@ -234,14 +231,12 @@ test('ACP session/request_permission supports allow-once, session-cached allow-a
     assert.equal(req1.params.toolCall.toolCallId, 'call-flat');
     assert.deepEqual(req1.params.toolCall._meta, { serverId: 't3-code', toolName: 'delegate_task' });
     assert.deepEqual(req1.params.options.map((o) => o.kind), ['allow_once', 'allow_always', 'reject_once']);
-    // Non-spec flat outcome -> rejected!
     peer.send({ jsonrpc: '2.0', id: req1.id, result: { outcome: 'selected', optionId: 'allow-once' } });
 
     const req2 = await peer.next((m) => m.method === 'session/request_permission');
     assert.equal(req2.params.toolCall.toolCallId, 'call-edit-1');
     assert.equal(req2.params.toolCall.kind, 'edit');
     assert.deepEqual(req2.params.toolCall.locations, [{ path: '/tmp/a.ts' }]);
-    // Real nested allow-always -> approved AND cached for the session!
     peer.send({
       jsonrpc: '2.0',
       id: req2.id,
@@ -255,7 +250,6 @@ test('ACP session/request_permission supports allow-once, session-cached allow-a
     assert.equal(answers[1].callId, 'call-edit-1');
     assert.equal(answers[1].allowed, true);
 
-    // Turn 2 on same session: edit_project_files is already cached via allow-always -> zero permission prompt!
     currentEvents = [
       {
         type: 'permission_request',
@@ -282,6 +276,117 @@ test('ACP session/request_permission supports allow-once, session-cached allow-a
   } finally {
     inRl.close();
     peer.close();
+  }
+});
+
+test('host MCP tools are injected even when WebCodex has no project for the cwd', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const sent = [];
+  wsHub.request = async (_command, payload) => {
+    sent.push(payload);
+    queueMicrotask(() => wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'ok' }));
+    return { accepted: true };
+  };
+  const webcodex = {
+    async resolveContext() { throw new Error('no webcodex project here'); },
+    async callTool() { throw new Error('must not run'); },
+  };
+  const sessionMcp = {
+    async listTools() {
+      return [{ name: 'host__project_list', description: 'List projects', inputSchema: { type: 'object', properties: {} } }];
+    },
+    ownsTool: () => false,
+  };
+  const coordinator = new WebTaskCoordinator({ store, wsHub, webcodex, sessionMcp, timeoutMs: 800, retryDelayMs: 10 });
+  try {
+    store.upsertSession({ sessionId: 's1', cwd: process.cwd(), mode: 'task' });
+    coordinator.submit({ taskId: 'h1', sessionId: 's1', prompt: 'go', mode: 'task', directory: process.cwd() });
+    for (let i = 0; i < 100 && store.get('h1')?.status !== 'completed'; i += 1) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 5));
+    }
+    assert.ok(sent[0].text.includes('host__project_list'));
+    assert.ok(sent[0].text.includes('Call nonce'));
+  } finally {
+    store.close();
+  }
+});
+
+test('session/load re-registers mcpServers with the existing daemon session', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  const calls = [];
+  const backend = {
+    async getSession() {
+      return { session: { session_id: 'loaded-1', cwd: '/tmp', mode: 'task', model: 'default', turns: 0 } };
+    },
+    async updateSession(sessionId, payload) { calls.push({ sessionId, payload }); },
+    async createSession() { calls.push({ create: true }); },
+  };
+  const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+  const inRl = pump(handle, input);
+  try {
+    await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    const servers = [{ name: 'host', command: '/usr/bin/env', args: [], env: [] }];
+    handle({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'session/load',
+      params: { sessionId: 'loaded-1', cwd: '/tmp', mcpServers: servers },
+    });
+    await peer.next((m) => m.id === 2);
+    const update = calls.find((c) => c.payload?.mcpServers);
+    assert.equal(update.sessionId, 'loaded-1');
+    assert.deepEqual(update.payload.mcpServers, servers);
+    assert.equal(calls.some((c) => c.create), false);
+  } finally {
+    inRl.close();
+    peer.close();
+    input.end();
+  }
+});
+
+test('native confirmation card clicks only after the host allows, and never on deny', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const requests = [];
+  wsHub.request = async (command, payload) => {
+    requests.push({ command, payload });
+    return { clicked: true, label: 'Allow once' };
+  };
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
+  const events = [];
+  coordinator.events.on('task:ct', (evt) => events.push(evt));
+  const settle = async (allow) => {
+    const callId = `card-fp-${allow}`;
+    coordinator.inFlightTasks.set('ct', { sessionId: 's-card', currentTurnId: 'turn-1', abortController: new AbortController() });
+    coordinator.turnWaiters.set('turn-1', { taskId: 'ct', sessionId: 's-card', onDelta() {}, onThought() {}, resolve() {}, reject() {} });
+    wsHub.emit('event', { type: 'APPROVAL_REQUEST', turnId: 'turn-1', fingerprint: `fp-${allow}`, label: 'Allow once', text: 'card text' });
+    for (let i = 0; i < 100 && !coordinator.pendingPermissions.has(`ct:${callId}`); i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    coordinator.answerToolPermission('ct', { callId, allowed: allow });
+    for (let i = 0; i < 100 && !events.some((e) => e.type === (allow ? 'approval' : 'approval_declined')); i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  };
+  try {
+    await settle(false);
+    assert.equal(requests.some((r) => r.command === 'APPROVE_CARD'), false);
+    assert.ok(events.some((e) => e.type === 'approval_declined'));
+    requests.length = 0;
+    events.length = 0;
+    await settle(true);
+    const click = requests.find((r) => r.command === 'APPROVE_CARD');
+    assert.ok(click, 'allow must click the card');
+    assert.equal(click.payload.sessionId, 's-card');
+    assert.equal(click.payload.turnId, 'turn-1');
+    assert.ok(events.some((e) => e.type === 'approval' && e.allowed === true));
+  } finally {
+    store.close();
   }
 });
 
@@ -329,7 +434,6 @@ rl.on('line', (line) => {
 `);
 
   const store = new TaskStore({ dbPath: ':memory:' });
-  // Pre-seed a persisted SQLite session to simulate daemon restart before session/load!
   store.upsertSession({
     sessionId: 'persisted-t3-sess',
     cwd: workDir,
@@ -365,7 +469,6 @@ rl.on('line', (line) => {
     const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_hostmcp'].join('/');
     queueMicrotask(() => {
       if (browserStep === 1) {
-        // Both WebCodex and Host MCP tools must appear in prompt header!
         assert.match(payload.text, /t3-code__t3_worktree_status/);
         assert.match(payload.text, /t3-code__delegate_task/);
         const envelope = [
@@ -444,7 +547,6 @@ rl.on('line', (line) => {
 
   try {
     await callAcp('initialize', { protocolVersion: 1, clientCapabilities: {} });
-    // Load persisted session WITH mcpServers (simulates T3 Code activateSession -> loadSession)
     const loaded = await callAcp('session/load', {
       sessionId: 'persisted-t3-sess',
       cwd: workDir,
@@ -458,8 +560,6 @@ rl.on('line', (line) => {
     });
     assert.equal(promptRes.result.stopReason, 'end_turn');
 
-    // readOnlyHint: true (`t3_worktree_status`) did NOT trigger session/request_permission;
-    // readOnlyHint: false (`delegate_task`) DID trigger session/request_permission!
     assert.equal(permissionRequests.length, 1);
     assert.equal(permissionRequests[0].toolCall.title, 'delegate_task (t3-code MCP Server)');
     assert.deepEqual(permissionRequests[0].toolCall._meta, {
@@ -516,9 +616,9 @@ test('cancelled, timed-out, duplicate, or malformed permission endpoints and CLI
     });
     assert.equal(timedOut, false);
 
-    // Concurrent permission checks on distinct callIds do not overwrite each other
     const p1 = coordinator.requestToolPermission('task-c', { callId: 'c-first', name: 'edit_project_files', args: {} });
     const p2 = coordinator.requestToolPermission('task-c', { callId: 'c-second', name: 'run_shell', args: {} });
+    assert.equal(coordinator.answerToolPermission('task-c', { callId: 'wrong', allowed: true }), false);
     assert.equal(coordinator.answerToolPermission('task-c', { callId: 'c-first', allowed: true }), true);
     assert.equal(coordinator.answerToolPermission('task-c', { callId: 'c-second', allowed: false }), true);
     assert.equal(await p1, true);
@@ -567,14 +667,12 @@ test('extractPromptPayload validates ACP image & resource(blob) blocks and rejec
     filename: 'after.webp',
   });
 
-  // Image-only prompt synthesizes non-empty fallback text so Gemini Web composer can submit cleanly
   const imageOnly = extractPromptPayload([{ type: 'image', mimeType: 'image/gif', data: pngB64 }]);
   assert.equal(imageOnly.hasUserText, false);
   assert.equal(imageOnly.text, 'Analyze the attached image(s).');
   assert.equal(imageOnly.images.length, 1);
   assert.equal(imageOnly.images[0].filename, 'prompt-image-1.gif');
 
-  // Counterexamples: unsupported MIME, invalid base64, and >4 images must throw ACP -32602
   assert.throws(
     () => extractPromptPayload([{ type: 'image', mimeType: 'image/svg+xml', data: pngB64 }]),
     (err) => err.code === -32602 && /Unsupported image MIME type/i.test(err.message),
@@ -621,8 +719,7 @@ rl.on('line', (line) => {
       content: [
         { type: 'text', text: 'viewport:1280x800' },
         { type: 'image', mimeType: 'image/png', data: '${toolShotB64}' },
-      ],
-    });
+      ],\n    });
   }
   reply({});
 });
@@ -724,7 +821,6 @@ rl.on('line', (line) => {
     });
     assert.equal(promptRes.result.stopReason, 'end_turn');
 
-    // Step 1 carried user prompt image; Step 2 carried MCP tool's preview_snapshot image (and dropped step 1's image)!
     assert.equal(capturedSendTurns.length, 2);
     assert.deepEqual(capturedSendTurns[0].images, [
       { mimeType: 'image/png', dataBase64: userImgB64, filename: 'mockup.png' },
@@ -734,7 +830,6 @@ rl.on('line', (line) => {
     ]);
     assert.match(capturedSendTurns[1].text, /viewport:1280x800/);
 
-    // Verify SQLite task row contains zero base64 image payloads
     const tasks = store.listSessionTasks(sessionId);
     assert.equal(tasks.length, 1);
     assert.equal(tasks[0].prompt.includes(userImgB64), false);

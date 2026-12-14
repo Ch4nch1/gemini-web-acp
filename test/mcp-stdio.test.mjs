@@ -102,6 +102,7 @@ test('SessionMcpRegistry preserves readOnlyHint, extracts MCP image blocks, sani
       't3-code__preview_snapshot',
       't3-code__fail',
     ]);
+    assert.equal(registry.ownsTool('session-a', 't3-code__thread_list'), true);
     assert.equal(registry.describeTool('session-a', 't3-code__thread_list')?.readOnlyHint, true);
     assert.equal(registry.describeTool('session-a', 't3-code__preview_snapshot')?.readOnlyHint, false);
     assert.equal(registry.describeTool('session-a', 't3-code__fail')?.readOnlyHint, false);
@@ -156,7 +157,6 @@ test('replacing or closing a session stops its MCP child processes cleanly', asy
     registry.setServers('s', [{ name: 'a', command: process.execPath, args: [file] }]);
     await registry.listTools('s');
     assert.equal(clients.length, 1);
-    // Identical server descriptor signature is a no-op and does not respawn
     registry.setServers('s', [{ name: 'a', command: process.execPath, args: [file] }]);
     assert.equal(clients[0].closed, false);
 

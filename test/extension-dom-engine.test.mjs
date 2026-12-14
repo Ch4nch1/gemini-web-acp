@@ -360,6 +360,7 @@ test('DOM engine extracts tables, blockquotes, language-* code fences, and dedup
       h('div', { class: 'thoughts-content' }, [
         h('p', {}, ['Inspecting project layout and verifying table schema first.']),
         h('p', {}, ['Gemini 说']),
+        h('p', {}, ['Another thought.\nGemini 说']),
       ]),
     ]),
     h('message-content', {}, [
@@ -396,7 +397,7 @@ test('DOM engine extracts tables, blockquotes, language-* code fences, and dedup
   assert.equal(toggleClicked, true);
 
   const thought = dom.extractThinkingText(resp);
-  assert.equal(thought, 'Inspecting project layout and verifying table schema first.');
+  assert.equal(thought, 'Inspecting project layout and verifying table schema first.\nAnother thought.');
 
   const md = dom.extractResponseMarkdown(resp);
   assert.ok(!md.includes('Inspecting project layout'));
@@ -1161,4 +1162,40 @@ test('Image attachment pastes File via DataTransfer, waits for upload spinner be
     assert.ok(errEvt);
     assert.equal(errEvt.code, 'ERR_IMAGE_UPLOAD_FAILED');
   }
+});
+
+test('native confirmation cards report their labels and click only an allow button', () => {
+  const { dom, body } = loadContentEngine();
+  const allow = h('button', {}, ['Allow once']);
+  const deny = h('button', {}, ['Deny']);
+  allow.onclick = () => { allow.clicked = true; };
+  deny.onclick = () => { deny.clicked = true; };
+  const card = h('remy-confirmation-card-v2', {}, [
+    h('div', { class: 'button-group' }, [deny, allow]),
+  ]);
+  body.appendChild(card);
+
+  const described = dom.describeConfirmationCards();
+  assert.equal(described.allowLabel, 'Allow once');
+  assert.ok(described.labels.includes('Deny'));
+
+  const clicked = dom.clickConfirmationCard();
+  assert.equal(clicked.clicked, true);
+  assert.equal(clicked.label, 'Allow once');
+  assert.equal(allow.clicked, true);
+  assert.equal(deny.clicked, undefined);
+});
+
+test('a card with only a deny button is never clicked and reports nothing', () => {
+  const { dom, body } = loadContentEngine();
+  const onlyDeny = h('button', {}, ['拒绝']);
+  onlyDeny.onclick = () => { onlyDeny.clicked = true; };
+  body.appendChild(h('remy-confirmation-card-v2', {}, [
+    h('div', { class: 'button-group' }, [h('button', {}, ['不允许']), onlyDeny]),
+  ]));
+
+  assert.equal(dom.describeConfirmationCards(), null);
+  const clicked = dom.clickConfirmationCard();
+  assert.equal(clicked.clicked, false);
+  assert.equal(onlyDeny.clicked, undefined);
 });

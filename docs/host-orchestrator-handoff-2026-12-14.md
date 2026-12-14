@@ -59,15 +59,18 @@
   - 当宿主 MCP 工具（如 T3 的 `preview_snapshot`、`device_screenshot`）在 `tools/call` 结果中返回 `type: 'image'` 或 `resource.blob` 图片块时，`src/mcp-stdio.mjs` -> `src/harness.mjs` -> `src/daemon.mjs` 会自动把最多 4 张截图挂到下一步 ReAct 的 `SEND_TURN.images`。
   - `extension/content.js` 在 `clearEditor` 之后、`insertText` 之前执行 `attachImages`：优先通过 `DataTransfer` + `ClipboardEvent('paste')` 粘贴 `File` 并等待预览节点出现；若未出现预览则回退到 `<input type="file">`，并等待输入框内上传 Spinner 完全消失后再点击发送。若两条路径均未挂载成功则立即报 `ERR_IMAGE_UPLOAD_FAILED`（上传超时报 `ERR_IMAGE_UPLOAD_TIMEOUT`），绝不静默丢图发送。
 
-## 三、给并行会话（`feat/t3-acp-mcp`）的交接与合入提示
+### 7. 页面原生 `remy-confirmation-card-v2` 确认卡片宿主路由
 
-主工作树 `/Users/example/Desktop/gemini-web-acp` 上的并行分支 `feat/t3-acp-mcp` 存在未提交草稿；本分支 `feat/thin-host-pipes`（独立工作树 `/Users/example/Desktop/gemini-web-acp-wt-pipes`）从同一基线提交 `38e1988` 分叉，完整覆盖了并行草稿的目标功能，并额外修正了草稿中的 3 个真实协议缺陷：
+- **机制**：当 Gemini Web 页面弹出可见的 `remy-confirmation-card-v2` 确认卡片且包含非拒绝按钮（由 `DENY_LABEL_RE` 排除 `deny|decline|cancel|reject|拒绝|取消|不允许`）时，`extension/content.js` 不会自主点击，而是按指纹去重上报 `APPROVAL_REQUEST`。
+- **强约束**：`WebTaskCoordinator` 将其统一路由到 `requestToolPermission`（`source: 'native_card'`、`_meta: { kind: 'native_confirmation' }`），且在 `src/acp.mjs` 中**永不跨不同卡片指纹做 `allow-always` 会话级免审缓存**；仅当宿主返回允许后才下发 `APPROVE_CARD -> GWA_APPROVE_CARD` 点击允许按钮，宿主拒绝或超时则绝不触碰页面按钮。
 
-1. **修正扁平 `RequestPermissionResponse` 假绿**：并行草稿判断 `result?.outcome === 'selected'` 并用扁平对象写单测，在真实 T3 Code / ACP v1 嵌套结构 `{ outcome: { outcome: 'selected', optionId } }` 下会 100% 误判为拒绝；`feat/thin-host-pipes` 已对齐真实嵌套结构并加入扁平结构反例单测。
-2. **补齐 `allow_always` 与 WebCodex `kind` / 未折叠 `locations`**：并行草稿仅对 `host_mcp` 请求权限且只给 `allow_once` / `reject_once`、`kind: 'other'`；`feat/thin-host-pipes` 已统一覆盖 WebCodex 写工具与宿主非只读 MCP 工具，支持 Orca `--approval-mode default|auto-edit|yolo` 与 T3 `clientPolicy.ts`。
-3. **补齐 `session/load` / `session/resume` 的 `mcpServers` 重挂载与 Pipe 2 多模态闭环**：解决了 SQLite 持久化会话恢复后丢失 `mcpServers` 的问题，并完成了图片粘贴与 MCP 截图视觉回传。
+## 三、并行分支（`feat/t3-acp-mcp` 与 `feat/thin-host-pipes`）合入闭环记录
 
-合入建议：在主工作树保存或清理未提交草稿（例如 `git stash push -u -m "wip: parallel draft before thin-host-pipes"`）后，直接快进合入 `feat/thin-host-pipes` 到 `main`（或当前开发分支），随后删除临时工作树 `/Users/example/Desktop/gemini-web-acp-wt-pipes`。
+两个从 `38e1988` 分叉的并行分支已完成逐项人工合入与全量契约校验：
+
+1. **完整保留 `feat/t3-acp-mcp` (`41ac851`) 的增量能力**：思考文本 `Gemini 说` 内联说话人标签剥离（`bca96fe`）、`session/load` 立即调用 `backend.updateSession(sessionId, { mcpServers })` 热重挂（`ac29fbc`）、无 WebCodex 项目目录时依然注入宿主 MCP 工具提示词、以及页面原生 `remy-confirmation-card-v2` 确认卡片宿主审批路由（`a9d1e5b`）。
+2. **完整保留 `feat/thin-host-pipes` (`9a28365`) 的三条极薄管道与反假绿加固**：`matchesManagedBrowserProcessInfo` 纯谓词无条件反例单测、严格嵌套 `RequestPermissionResponse`（扁平负载一律 fail-closed）、`allow_once` / `allow_always` / `reject_once` 三选项、WebCodex `kind` + 未折叠软链 `locations` 映射、`readOnlyHint` 免审、以及 Pipe 2 多模态图片输入与 MCP 截图自动视觉回传（`f566a05`）。
+3. **清理重复 API 别名**：按交接清单删除了冗余的 `answerHostToolPermission` / `requestHostToolPermission`，统一收敛至单一的 `answerToolPermission` / `requestToolPermission`。
 
 ## 四、反假绿验证矩阵
 
@@ -76,14 +79,14 @@
 | 验证项 | 沙箱内无条件单测覆盖 | 宿主机终端必跑验证 |
 |---|---|---|
 | 托管浏览器进程归属校验 | `matchesManagedBrowserProcessInfo` 覆盖路径含空格、`/default` vs `/default-other` 前缀碰撞、`--type=renderer` 子进程排除、`pgid`/`pid`/`executable` 不匹配反例 | 在非沙箱终端跑 `npm test`，确认 `/bin/ps` 真实进程表探针不再 skip |
-| ACP v1 嵌套权限审批与软链路径透传 | `parseAcpPermissionDecision` 嵌套正例 + 扁平假绿反例、`allow-always` 会话缓存、`describeToolCall` `link/..` 未折叠路径断言 | 在 T3 Code 中触发一次文件编辑与「Accept for Session」验证真实审批交互 |
-| 宿主 Stdio MCP 挂载与恢复 | `test/mcp-stdio.test.mjs` + `test/acp-host-mcp.test.mjs` 真实子进程 JSON-RPC 握手、`readOnlyHint` 免审、密钥脱敏、`session/load` 重挂载 | 在 T3 Code 线程内调用 `t3_worktree_status` 或 `delegate_task` |
-| 多模态图片输入与 MCP 截图回传 | `extractPromptPayload` 正反例、端到端 `preview_snapshot` 截图二次回传断言、`content.js` `DataTransfer` 粘贴 + `<input type="file">` 兜底 + Spinner 等待 + `ERR_IMAGE_UPLOAD_FAILED` 熔断 | 重启守护进程并刷新 Chrome 158 扩展后，在 T3 Code 发送带截图提问，确认 Gemini Web 输入框出现缩略图且回复准确描述图片内容 |
+| ACP v1 嵌套权限审批、软链透传与原生卡片路由 | `parseAcpPermissionDecision` 嵌套正例 + 扁平假绿反例、`allow-always` 会话缓存（排除 `native_card`）、`describeToolCall` `link/..` 未折叠路径断言、`APPROVE_CARD` 仅在允许后点击 + 纯拒绝按钮防误触 | 在 T3 Code 中触发一次文件编辑与「Accept for Session」验证真实审批交互 |
+| 宿主 Stdio MCP 挂载与恢复 | `test/mcp-stdio.test.mjs` + `test/acp-host-mcp.test.mjs` 真实子进程 JSON-RPC 握手、`readOnlyHint` 免审、密钥脱敏、`session/load` 重挂载、无 WebCodex 项目时独立注入 | 在 T3 Code 线程内调用 `t3_project_list`、`t3_worktree_status` 或 `delegate_task` |
+| 多模态图片输入与 MCP 截图回传 | `extractPromptPayload` 正反例、端到端 `preview_snapshot` 截图二次回传断言、`content.js` `DataTransfer` 粘贴 + `<input type="file">` 兜底 + Spinner 等待 + `ERR_IMAGE_UPLOAD_FAILED` 熔断 | `launchctl kickstart` 重启守护进程并刷新 Chrome 158 扩展后，在 T3 Code 发送带截图提问，确认 Gemini Web 输入框出现缩略图且回复准确描述图片内容 |
 
-宿主机非沙箱全绿回归命令（预期 `0 skipped, 0 fail`）：
+宿主机非沙箱全绿回归与 `launchd` 托管重启命令（预期 `68 pass, 0 skipped, 0 fail`）：
 
 ```bash
 cd /Users/example/Desktop/gemini-web-acp
 npm test
-node --no-warnings src/cli.mjs restart-daemon
+launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon
 ```
