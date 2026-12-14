@@ -273,7 +273,7 @@ export async function executeLoopbackToolBatch(calls, {
       output = `[Plan Mode Read-Only Gate] Tool "${call.name}" is blocked in plan mode. Use read-only inspection tools (${[...READ_ONLY_WEBCODEX_TOOLS].join(', ')}) to analyze the repository and present your plan without mutating files or running shell commands.`;
     } else {
       try {
-        const res = await executeCall(call.name, call.arguments, { signal, idx });
+        const res = await executeCall(call.name, call.arguments, { signal, idx, callId });
         isError = Boolean(res?.isError);
         output = String(res?.output ?? '');
       } catch (err) {

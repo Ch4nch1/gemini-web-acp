@@ -179,6 +179,8 @@ export function createDaemonBackend({
     deleteSession: (sessionId) => request('DELETE', `/internal/session/${encodeURIComponent(sessionId)}`),
     submitTask: (payload, signal) => request('POST', '/internal/task/submit', payload, signal),
     cancelTask: (taskId) => request('POST', `/internal/task/${encodeURIComponent(taskId)}/cancel`),
+    answerHostToolPermission: (taskId, payload) =>
+      request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
     streamTaskEvents,
   };
 }
@@ -266,6 +268,57 @@ export function createAcpHandler({
   let initialized = false;
   const sessions = new Map();
   const activeTurns = new Map();
+  const pendingClientRequests = new Map();
+  let nextClientRequestId = 1;
+
+  // Agent-to-client request. The host answers with a JSON-RPC result on the same id.
+  function requestClient(method, params, { timeoutMs = 120_000 } = {}) {
+    const id = `agent-${nextClientRequestId++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingClientRequests.delete(id);
+        reject(new AcpRpcError(-32603, `Host did not answer ${method} in time.`));
+      }, timeoutMs);
+      timer.unref?.();
+      pendingClientRequests.set(id, {
+        resolve: (message) => {
+          clearTimeout(timer);
+          pendingClientRequests.delete(id);
+          if (message.error) {
+            reject(new AcpRpcError(-32603, message.error.message || `Host rejected ${method}.`));
+          } else {
+            resolve(message.result ?? null);
+          }
+        },
+      });
+      write({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  // Default is deny: only an explicit allow option from the host permits the call.
+  async function requestHostPermission(sessionId, evt) {
+    const allowIds = ['allow-once', 'allow-always'];
+    try {
+      const result = await requestClient('session/request_permission', {
+        sessionId,
+        toolCall: {
+          toolCallId: evt.callId,
+          title: `Host MCP tool: ${evt.name}`,
+          kind: 'other',
+          status: 'pending',
+          rawInput: evt.args,
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      const outcome = isPlainObject(result?.outcome) ? result.outcome : result;
+      return outcome?.outcome === 'selected' && allowIds.includes(outcome.optionId);
+    } catch {
+      return false;
+    }
+  }
 
   function sendNotification(sessionId, update) {
     write({
@@ -291,7 +344,7 @@ export function createAcpHandler({
     });
   }
 
-  function hydrateSessionState({ sessionId, cwd, additionalDirectories = [], persistedRow = null }) {
+  function hydrateSessionState({ sessionId, cwd, additionalDirectories = [], persistedRow = null, mcpServers = [] }) {
     const normalizedCwd = resolve(cwd || persistedRow?.cwd || process.cwd());
     const storedRoots = Array.isArray(persistedRow?.roots) ? persistedRow.roots : [];
     const mergedAdditional = [...new Set([
@@ -316,6 +369,7 @@ export function createAcpHandler({
       availableModels,
       turns: persistedRow?.turns ?? 0,
       persisted: Boolean(persistedRow),
+      mcpServers: Array.isArray(mcpServers) ? mcpServers : [],
     };
     sessions.set(sessionId, state);
     return state;
@@ -424,6 +478,12 @@ export function createAcpHandler({
 
     const { id, method, params = {} } = message;
 
+    if (id !== undefined && method === undefined) {
+      const pending = pendingClientRequests.get(id);
+      if (pending) pending.resolve(message);
+      return;
+    }
+
     if (id === undefined) {
       if (method === 'session/cancel' && typeof params?.sessionId === 'string') {
         const active = activeTurns.get(params.sessionId);
@@ -491,7 +551,13 @@ export function createAcpHandler({
         }
         const additionalDirectories = parseAdditionalDirectories(params);
         const sessionId = randomUUID();
-        const state = hydrateSessionState({ sessionId, cwd: params.cwd, additionalDirectories, persistedRow: null });
+        const state = hydrateSessionState({
+          sessionId,
+          cwd: params.cwd,
+          additionalDirectories,
+          persistedRow: null,
+          mcpServers: params.mcpServers,
+        });
 
         respondResult({
           sessionId,
@@ -699,6 +765,7 @@ export function createAcpHandler({
               model: session.model,
               toolTransport: session.toolTransport,
               attachDirectory: firstTurnDir,
+              mcpServers: session.mcpServers,
             });
             session.persisted = true;
             if (typeof created?.session?.turns === 'number') session.turns = created.session.turns;
@@ -749,6 +816,12 @@ export function createAcpHandler({
                   status: evt.isError ? 'failed' : 'completed',
                   rawOutput: evt.summary,
                 });
+              } else if (evt.type === 'permission_request') {
+                const answered = await requestHostPermission(sessionId, evt);
+                backend.answerHostToolPermission?.(taskId, {
+                  callId: evt.callId,
+                  allowed: answered,
+                }).catch(() => {});
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
@@ -844,6 +917,7 @@ export function serveAcp({
     deleteSession: (...args) => lazyBackend.client.deleteSession?.(...args),
     submitTask: (...args) => lazyBackend.client.submitTask(...args),
     cancelTask: (...args) => lazyBackend.client.cancelTask(...args),
+    answerHostToolPermission: (...args) => lazyBackend.client.answerHostToolPermission(...args),
     streamTaskEvents: (...args) => lazyBackend.client.streamTaskEvents(...args),
   };
 

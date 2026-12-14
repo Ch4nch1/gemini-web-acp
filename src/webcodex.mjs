@@ -397,7 +397,7 @@ function formatCompactToolSignature(tool, projectRef = '') {
   return `${tool.name}({ ${propEntries} })`;
 }
 
-export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task' } = {}) {
+export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [] } = {}) {
   const sigs = tools.slice(0, 16).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
   const modeLine = mode === 'plan'
     ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool).'
@@ -408,10 +408,11 @@ export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce =
     `To call local tools, emit one fenced \`\`\`json object and stop: {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`,
     `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Do not use any other format.`,
     ...(sigs ? [`Tools: ${sigs}`] : []),
+    ...(hostTools.length ? [`Host tools require host approval before each call: ${hostTools.join(', ')}`] : []),
   ].join('\n');
 }
 
-export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task' }) {
+export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task', hostTools = [] }) {
   const compactTools = tools.slice(0, 16).map((t) => {
     const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
@@ -432,6 +433,9 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     'Put the object in a fenced ```json block. A fenced JSON example without a valid envelope is ordinary text.',
     'Available tools:',
     ...compactTools,
+    ...(hostTools.length
+      ? [`Host MCP tools need host approval on every call, so expect a pause before results: ${hostTools.join(', ')}`]
+      : []),
     'When citing local files in your final answer, write inline backticks like `src/index.ts:42` (never Markdown links).',
   ].join('\n');
 }

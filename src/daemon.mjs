@@ -46,6 +46,7 @@ import {
   isTransientErrorReply,
   shouldProactiveRollover,
 } from './harness.mjs';
+import { SessionMcpRegistry } from './mcp-stdio.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
   LoopbackWebCodexClient,
@@ -74,6 +75,7 @@ export class WebTaskCoordinator {
     wsHub,
     webcodex = new LoopbackWebCodexClient(),
     browser = new ManagedBrowserController(),
+    sessionMcp = new SessionMcpRegistry(),
     defaultTransport = defaultToolTransport(),
     nativeChipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
@@ -93,6 +95,7 @@ export class WebTaskCoordinator {
     this.wsHub = wsHub;
     this.webcodex = webcodex;
     this.browser = browser;
+    this.sessionMcp = sessionMcp;
     this.defaultTransport = defaultTransport;
     this.nativeChipAppName = nativeChipAppName;
     this.timeoutMs = timeoutMs;
@@ -118,6 +121,7 @@ export class WebTaskCoordinator {
     this.taskEventHistory = new Map();
     this.pumping = false;
     this.idleWaiters = [];
+    this.pendingPermissions = new Map(); // taskId -> { callId, resolve }
 
     this.wsHub.on('event', (evt) => this.#onExtensionEvent(evt));
     this.wsHub.on('disconnected', () => this.#onExtensionDisconnected());
@@ -142,6 +146,42 @@ export class WebTaskCoordinator {
 
   getTaskEvents(taskId) {
     return this.taskEventHistory.get(taskId) ?? [];
+  }
+
+  // Host MCP tools run under the host's policy. The turn blocks until the ACP host
+  // answers session/request_permission. Missing, denied, or cancelled answers never execute.
+  requestHostToolPermission(taskId, { callId, name, args, signal, timeoutMs = 120_000 }) {
+    return new Promise((resolve) => {
+      const settle = (allowed) => {
+        clearTimeout(timer);
+        const entry = this.pendingPermissions.get(taskId);
+        if (entry && entry.callId === callId) this.pendingPermissions.delete(taskId);
+        resolve(allowed);
+      };
+      const onAbort = () => settle(false);
+      const timer = setTimeout(() => settle(false), timeoutMs);
+      timer.unref?.();
+      if (signal?.aborted) {
+        settle(false);
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      this.pendingPermissions.set(taskId, {
+        callId,
+        resolve: (allowed) => {
+          signal?.removeEventListener?.('abort', onAbort);
+          settle(allowed);
+        },
+      });
+      this.emitTaskEvent(taskId, { type: 'permission_request', callId, name, args });
+    });
+  }
+
+  answerHostToolPermission(taskId, { callId, allowed }) {
+    const entry = this.pendingPermissions.get(taskId);
+    if (!entry || entry.callId !== callId) return false;
+    entry.resolve(allowed === true);
+    return true;
   }
 
   #onExtensionEvent(evt) {
@@ -569,46 +609,46 @@ export class WebTaskCoordinator {
       let loopbackToolsEnabled = false;
       let loopbackTools = [];
       let loopbackProjectRef = '';
+      let hostToolNames = [];
       let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
 
       if (transport === 'loopback' && isAgenticMode(initialTask.mode)) {
+        const signal = slot.abortController.signal;
+        let wcTools = [];
         try {
-          const wcCtx = await this.webcodex.resolveContext({
-            cwd: taskCwd,
-            signal: slot.abortController.signal,
-          });
-          if (wcCtx.tools.length > 0) {
-            loopbackToolsEnabled = true;
-            loopbackTools = wcCtx.tools;
-            loopbackProjectRef = wcCtx.projectRef || '';
-            toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
-            if (!isFollowUp) {
-              const header = buildLoopbackToolSystemHeader({
-                cwd: taskCwd,
-                sid: shortSid(sessionId || taskId),
-                tools: loopbackTools,
-                projectRef: loopbackProjectRef,
-                nonce: toolNonce,
-                mode: initialTask.mode,
-              });
-              outboundPrompt = `${promptWithMarker(header, initialTask.marker)}\n\n${initialTask.prompt}`;
-            } else {
-              const reminder = buildLoopbackToolReminder({
-                tools: loopbackTools,
-                projectRef: loopbackProjectRef,
-                nonce: toolNonce,
-                mode: initialTask.mode,
-              });
-              outboundPrompt = `${promptWithMarker(reminder, initialTask.marker)}\n\n${initialTask.prompt}`;
-            }
-          }
+          const wcCtx = await this.webcodex.resolveContext({ cwd: taskCwd, signal });
+          wcTools = wcCtx.tools;
+          loopbackProjectRef = wcCtx.projectRef || '';
         } catch (err) {
           this.log({
             event: 'webcodex_loopback_unavailable_fallback',
             taskId,
             detail: String(err?.message || err),
           });
+        }
+        // Host-supplied MCP tools do not depend on WebCodex being available for this cwd.
+        const hostTools = sessionId
+          ? await this.sessionMcp.listTools(sessionId, { signal }).catch(() => [])
+          : [];
+        loopbackTools = [...wcTools, ...hostTools];
+        hostToolNames = hostTools.map((tool) => tool.name);
+        if (loopbackTools.length > 0) {
+          loopbackToolsEnabled = true;
+          toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+          const headerOptions = {
+            cwd: taskCwd,
+            sid: shortSid(sessionId || taskId),
+            tools: loopbackTools,
+            projectRef: loopbackProjectRef,
+            nonce: toolNonce,
+            mode: initialTask.mode,
+            hostTools: hostToolNames,
+          };
+          const prompt = !isFollowUp
+            ? buildLoopbackToolSystemHeader(headerOptions)
+            : buildLoopbackToolReminder(headerOptions);
+          outboundPrompt = `${promptWithMarker(prompt, initialTask.marker)}\n\n${initialTask.prompt}`;
         }
       }
 
@@ -710,6 +750,7 @@ export class WebTaskCoordinator {
                   projectRef: loopbackProjectRef,
                   nonce: toolNonce,
                   mode: initialTask.mode,
+                  hostTools: hostToolNames,
                 })
               : '';
             stepPrompt = promptWithMarker(
@@ -783,6 +824,7 @@ export class WebTaskCoordinator {
                     projectRef: loopbackProjectRef,
                     nonce: toolNonce,
                     mode: initialTask.mode,
+                    hostTools: hostToolNames,
                   }),
                   initialTask.prompt.slice(0, 2_000),
                 ].join('\n\n');
@@ -820,6 +862,7 @@ export class WebTaskCoordinator {
                 projectRef: loopbackProjectRef,
                 nonce: toolNonce,
                 mode: initialTask.mode,
+                hostTools: hostToolNames,
               }),
               'Re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.',
             ].join('\n\n');
@@ -870,8 +913,24 @@ export class WebTaskCoordinator {
               summary,
             });
           },
-          executeCall: (name, callArgs, { signal }) =>
-            this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal }),
+          executeCall: async (name, callArgs, { signal, callId }) => {
+            if (!(sessionId && this.sessionMcp.ownsTool(sessionId, name))) {
+              return this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal });
+            }
+            const allowed = await this.requestHostToolPermission(taskId, {
+              callId,
+              name,
+              args: callArgs,
+              signal,
+            });
+            if (!allowed) {
+              return {
+                isError: true,
+                output: `[Host permission denied] The host did not approve "${name}". The tool did not run.`,
+              };
+            }
+            return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
+          },
         });
 
         for (const fp of extractTouchedFilesFromBatch(batchRes.entries)) {
@@ -920,6 +979,9 @@ export class WebTaskCoordinator {
             projectRef: loopbackProjectRef,
             nonce: toolNonce,
             mode: initialTask.mode,
+
+            nonce: toolNonce,
+                hostTools: hostToolNames,
           });
           stepPrompt = promptWithMarker(
             buildContextRolloverPrompt({
@@ -947,6 +1009,9 @@ export class WebTaskCoordinator {
               projectRef: loopbackProjectRef,
               nonce: toolNonce,
               mode: initialTask.mode,
+
+              nonce: toolNonce,
+                hostTools: hostToolNames,
             }),
             'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
           ].join('\n\n');
@@ -968,6 +1033,11 @@ export class WebTaskCoordinator {
     if (TERMINAL_STATUSES.has(current.status)) return current;
 
     const cancelled = this.store.cancel(taskId);
+    const pendingPermission = this.pendingPermissions.get(taskId);
+    if (pendingPermission) {
+      this.pendingPermissions.delete(taskId);
+      pendingPermission.resolve(false);
+    }
     const slot = this.inFlightTasks.get(taskId);
     if (slot) {
       const cancelledTurnId = slot.currentTurnId;
@@ -991,6 +1061,7 @@ export class WebTaskCoordinator {
   async deleteSessionAndTab(sessionId) {
     const active = this.store.activeTaskForSession(sessionId);
     if (active) await this.cancel(active.task_id);
+    this.sessionMcp.closeSession(sessionId);
     this.store.deleteSession(sessionId);
     if (this.wsHub.isOnline()) {
       await this.wsHub.request('CLOSE_TAB', { sessionId }, { timeoutMs: 3_000 }).catch(() => {});
@@ -1168,6 +1239,7 @@ export function createDaemonServer({
         toolTransport: input.toolTransport || effectiveCoordinator.defaultTransport,
         attachDirectory: input.attachDirectory,
       });
+      effectiveCoordinator.sessionMcp.setServers(session.session_id, input.mcpServers);
       sendJson(res, 200, { ok: true, session });
       return;
     }
@@ -1184,6 +1256,7 @@ export function createDaemonServer({
       const sessionId = decodeURIComponent(sessionCloseMatch[1]);
       const active = store.activeTaskForSession(sessionId);
       if (active) await effectiveCoordinator.cancel(active.task_id);
+      effectiveCoordinator.sessionMcp.closeSession(sessionId);
       // Non-destructive close: keeps SQLite session & conversation_url intact for instant URL re-entry!
       sendJson(res, 200, { ok: true, closed: sessionId, session: store.getSession(sessionId) });
       return;
@@ -1244,6 +1317,21 @@ export function createDaemonServer({
         roots: input.roots || null,
       });
       sendJson(res, created ? 202 : 200, { ok: true, created, task });
+      return;
+    }
+
+    const permissionMatch = pathname.match(/^\/internal\/task\/([^/]+)\/permission$/);
+    if (permissionMatch && req.method === 'POST') {
+      const taskId = decodeURIComponent(permissionMatch[1]);
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input) || typeof input.callId !== 'string') {
+        throw new WebAcpError('ERR_INVALID_ARGUMENT', 'callId is required.');
+      }
+      const answered = effectiveCoordinator.answerHostToolPermission(taskId, {
+        callId: input.callId,
+        allowed: input.allowed === true,
+      });
+      sendJson(res, answered ? 200 : 409, { ok: answered, answered });
       return;
     }
 
@@ -1513,6 +1601,7 @@ export async function startDaemon(env = process.env) {
     stopping = true;
     log({ event: 'daemon_stopping', signal, pid: process.pid });
     rmSync(pidFile, { force: true });
+    coordinator.sessionMcp.closeAll();
     await daemon?.close();
     store.close();
     process.exit(0);
