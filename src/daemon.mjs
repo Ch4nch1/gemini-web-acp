@@ -203,6 +203,35 @@ export class WebTaskCoordinator {
       return;
     }
 
+    if (evt.type === 'APPROVAL_REQUEST') {
+      const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+      if (!waiter) return;
+      const { taskId } = waiter;
+      const callId = `card-${evt.fingerprint || 'native'}`;
+      void this.requestHostToolPermission(taskId, {
+        callId,
+        name: 'gemini_native_confirmation',
+        args: { labels: evt.label || '', text: String(evt.text || '').slice(0, 400) },
+        signal: this.inFlightTasks.get(taskId)?.abortController?.signal,
+      }).then(async (allowed) => {
+        if (!allowed) {
+          this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
+          return;
+        }
+        const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
+        if (!sessionId) return;
+        const res = await this.wsHub.request('APPROVE_CARD', { sessionId, turnId: evt.turnId }, { timeoutMs: 4_000 }).catch(() => ({ clicked: false }));
+        this.emitTaskEvent(taskId, {
+          type: 'approval',
+          callId,
+          allowed: Boolean(res?.clicked),
+          label: res?.label || evt.label || 'Allow',
+          ts: this.now(),
+        });
+      });
+      return;
+    }
+
     if (evt.type === 'AA_APPROVED') {
       const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
       if (waiter) {

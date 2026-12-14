@@ -993,3 +993,39 @@ test('Mangled Google code-filename links unwrap cleanly and unclosed code fences
   assert.equal(dom.hasUnclosedFence(doneEvt.finalText), false);
   assert.ok(doneEvt.finalText.endsWith('```'));
 });
+
+test('native confirmation cards report their labels and click only an allow button', () => {
+  const { dom, body } = loadContentEngine();
+  const allow = h('button', {}, ['Allow once']);
+  const deny = h('button', {}, ['Deny']);
+  allow.onclick = () => { allow.clicked = true; };
+  deny.onclick = () => { deny.clicked = true; };
+  const card = h('remy-confirmation-card-v2', {}, [
+    h('div', { class: 'button-group' }, [deny, allow]),
+  ]);
+  body.appendChild(card);
+
+  const described = dom.describeConfirmationCards();
+  assert.equal(described.allowLabel, 'Allow once');
+  assert.ok(described.labels.includes('Deny'));
+
+  const clicked = dom.clickConfirmationCard();
+  assert.equal(clicked.clicked, true);
+  assert.equal(clicked.label, 'Allow once');
+  assert.equal(allow.clicked, true);
+  assert.equal(deny.clicked, undefined);
+});
+
+test('a card with only a deny button is never clicked and reports nothing', () => {
+  const { dom, body } = loadContentEngine();
+  const onlyDeny = h('button', {}, ['拒绝']);
+  onlyDeny.onclick = () => { onlyDeny.clicked = true; };
+  body.appendChild(h('remy-confirmation-card-v2', {}, [
+    h('div', { class: 'button-group' }, [h('button', {}, ['不允许']), onlyDeny]),
+  ]));
+
+  assert.equal(dom.describeConfirmationCards(), null);
+  const clicked = dom.clickConfirmationCard();
+  assert.equal(clicked.clicked, false);
+  assert.equal(onlyDeny.clicked, undefined);
+});

@@ -299,14 +299,19 @@ export function createAcpHandler({
   async function requestHostPermission(sessionId, evt) {
     const allowIds = ['allow-once', 'allow-always'];
     try {
+      const isNativeCard = evt.name === 'gemini_native_confirmation';
       const result = await requestClient('session/request_permission', {
         sessionId,
         toolCall: {
           toolCallId: evt.callId,
-          title: `Host MCP tool: ${evt.name}`,
+          title: isNativeCard
+            ? `Gemini Web native confirmation: ${String(evt.args?.labels || 'Allow')}`
+            : `Host MCP tool: ${evt.name}`,
           kind: 'other',
           status: 'pending',
-          rawInput: evt.args,
+          rawInput: isNativeCard
+            ? { kind: 'native_confirmation', label: evt.args?.labels, text: evt.args?.text }
+            : evt.args,
         },
         options: [
           { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },

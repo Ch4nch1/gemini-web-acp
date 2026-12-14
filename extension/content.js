@@ -233,6 +233,37 @@
     });
   }
 
+  const DENY_LABEL_RE = /\b(deny|decline|reject|cancel|don'?t\s*allow|never)\b|(拒绝|取消|不允许|不要允许)/i;
+
+  // The host decides native authorization cards; this only reports what the card offers.
+  function describeConfirmationCards() {
+    const cards = getVisibleConfirmationCards();
+    if (cards.length === 0) return null;
+    const card = cards[cards.length - 1];
+    const scope = card.querySelector('.button-group') || card;
+    const labels = Array.from(scope.querySelectorAll('button')).filter(isCssVisible).map((b) => normText(b.innerText || b.textContent || b.getAttribute('aria-label') || ''));
+    const allowLabels = labels.filter((label) => label && !DENY_LABEL_RE.test(label));
+    if (allowLabels.length === 0) return null;
+    const text = normText(card.innerText || card.textContent || '').slice(0, 400);
+    return { fingerprint: String(text).slice(0, 120), text, allowLabel: allowLabels[allowLabels.length - 1], labels };
+  }
+
+  // Clicks only after the host answered allow. The label guard keeps a deny button out of reach.
+  function clickConfirmationCard(action) {
+    const cards = getVisibleConfirmationCards();
+    if (cards.length === 0) return { clicked: false, reason: 'no_card' };
+    const card = cards[cards.length - 1];
+    const scope = card.querySelector('.button-group') || card;
+    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => isCssVisible(b) && !b.disabled);
+    const target = buttons.filter((b) => {
+      const label = normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '');
+      return label && !DENY_LABEL_RE.test(label);
+    }).pop();
+    if (!target) return { clicked: false, reason: 'no_allow_button' };
+    dispatchRealClick(target);
+    return { clicked: true, label: normText(target.innerText || target.textContent || '') };
+  }
+
   function getResponseContainers() {
     const primary = Array.from(document.querySelectorAll('model-response'));
     if (primary.length) return primary;
@@ -1525,6 +1556,7 @@
       let lastStreamed = '';
       let lastRaw = '';
       let lastThought = '';
+      let lastReportedCard = '';
       let lastChangeAt = Date.now();
       let seenActivity = false;
       const expandedThoughtBtns = new WeakSet();
@@ -1581,9 +1613,24 @@
           }
 
           const stopVis = isStopButtonVisible();
-          const pendingCards = getVisibleConfirmationCards().length > 0;
+          const pendingCard = describeConfirmationCards();
+          const pendingCards = Boolean(pendingCard);
           const spinning = hasActiveToolOrThinkingSpinner(targetResp);
           if (stopVis || pendingCards || spinning) seenActivity = true;
+
+          // Report each card once. The daemon asks the ACP host; the click arrives as a command.
+          if (pendingCard && pendingCard.fingerprint !== lastReportedCard) {
+            lastReportedCard = pendingCard.fingerprint;
+            emitEvent({
+              type: 'APPROVAL_REQUEST',
+              turnId,
+              fingerprint: pendingCard.fingerprint,
+              label: pendingCard.allowLabel,
+              text: pendingCard.text,
+            });
+          } else if (!pendingCard) {
+            lastReportedCard = '';
+          }
 
           const pageErr = detectComposerOrPageError(targetResp);
           if (pageErr && !stopVis && !pendingCards) {
@@ -1751,6 +1798,11 @@
         return false;
       }
 
+      if (msg.type === 'GWA_APPROVE_CARD') {
+        sendResponse(clickConfirmationCard());
+        return false;
+      }
+
       if (msg.type === 'GWA_STOP_TURN') {
         if (activeTurn) activeTurn.cancel();
         let clickedStop = false;
@@ -1828,6 +1880,8 @@
     domToMarkdown,
     extractResponseMarkdown,
     extractThinkingText,
+    describeConfirmationCards,
+    clickConfirmationCard,
     autoExpandThoughtsIfCollapsed,
     holdBackStreamingMarkdown,
     computeMarkdownDelta,

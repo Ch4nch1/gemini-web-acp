@@ -275,3 +275,42 @@ test('session/load re-registers mcpServers with the existing daemon session', as
     input.end();
   }
 });
+
+test('native confirmation card clicks only after the host allows, and never on deny', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const requests = [];
+  wsHub.request = async (command, payload) => {
+    requests.push({ command, payload });
+    return { clicked: true, label: 'Allow once' };
+  };
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
+  const events = [];
+  coordinator.events.on('task:ct', (evt) => events.push(evt));
+  const settle = async (allow) => {
+    coordinator.inFlightTasks.set('ct', { sessionId: 's-card', currentTurnId: 'turn-1', abortController: new AbortController() });
+    coordinator.turnWaiters.set('turn-1', { taskId: 'ct', sessionId: 's-card', onDelta() {}, onThought() {}, resolve() {}, reject() {} });
+    wsHub.emit('event', { type: 'APPROVAL_REQUEST', turnId: 'turn-1', fingerprint: `fp-${allow}`, label: 'Allow once', text: 'card text' });
+    for (let i = 0; i < 100 && !coordinator.pendingPermissions.has('ct'); i += 1) await new Promise((r) => setTimeout(r, 2));
+    coordinator.answerHostToolPermission('ct', { callId: `card-fp-${allow}`, allowed: allow });
+    for (let i = 0; i < 100 && !events.some((e) => e.type === (allow ? 'approval' : 'approval_declined')); i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  };
+  try {
+    await settle(false);
+    assert.equal(requests.some((r) => r.command === 'APPROVE_CARD'), false);
+    assert.ok(events.some((e) => e.type === 'approval_declined'));
+    requests.length = 0;
+    events.length = 0;
+    await settle(true);
+    const click = requests.find((r) => r.command === 'APPROVE_CARD');
+    assert.ok(click, 'allow must click the card');
+    assert.equal(click.payload.sessionId, 's-card');
+    assert.equal(click.payload.turnId, 'turn-1');
+    assert.ok(events.some((e) => e.type === 'approval' && e.allowed === true));
+  } finally {
+    store.close();
+  }
+});
