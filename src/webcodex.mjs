@@ -228,13 +228,21 @@ export function resolveWebCodexTargets(cwd, { profile = 'personal', env = proces
 export function selectWebCodexTarget(targets, selector = '') {
   const list = Array.isArray(targets) ? targets.filter(Boolean) : [];
   if (list.length === 0) return { target: null, reason: 'no_project' };
-  const requested = String(selector || '').trim();
-  if (!requested) {
+  const raw = String(selector || '').trim();
+  if (!raw) {
     return list.length === 1 ? { target: list[0], reason: '' } : { target: null, reason: 'ambiguous_project' };
   }
-  const exact = list.find((t) => t.gitRoot === requested || t.projectStateDir === requested);
+  // The host may send a path that differs only by symlinked prefix, such as /tmp vs
+  // /private/tmp on macOS. Compare canonical paths, keeping the raw value for names.
+  let requested = raw;
+  try {
+    requested = realpathSync(resolve(raw));
+  } catch {}
+  const exact = list.find(
+    (t) => t.gitRoot === requested || t.projectStateDir === requested || t.gitRoot === raw,
+  );
   if (exact) return { target: exact, reason: '' };
-  const byName = list.filter((t) => t.projectName === requested || basename(t.gitRoot) === requested);
+  const byName = list.filter((t) => t.projectName === raw || basename(t.gitRoot) === raw);
   if (byName.length === 1) return { target: byName[0], reason: '' };
   return { target: null, reason: byName.length > 1 ? 'ambiguous_project' : 'unknown_project' };
 }

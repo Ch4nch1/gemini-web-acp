@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -605,5 +605,28 @@ test('an aggregator with several worktrees refuses to fall back to a default Web
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a symlinked path prefix still selects its exact worktree and never another one', () => {
+  const real = mkdtempSync(join(tmpdir(), 'gwa-canon-'));
+  try {
+    const alpha = join(real, 'alpha');
+    const alphaFeature = join(real, 'alpha-feature');
+    mkdirSync(alpha);
+    mkdirSync(alphaFeature);
+    const link = join(real, 'alias');
+    symlinkSync(real, link);
+    const targets = [
+      { gitRoot: realpathSync(alpha), projectName: 'alpha', projectStateDir: '/s/alpha' },
+      { gitRoot: realpathSync(alphaFeature), projectName: 'alpha-feature', projectStateDir: '/s/alpha-feature' },
+    ];
+    // The aliased prefix names the same worktree, not a sibling.
+    assert.equal(selectWebCodexTarget(targets, join(link, 'alpha-feature')).target.projectName, 'alpha-feature');
+    assert.equal(selectWebCodexTarget(targets, join(link, 'alpha')).target.projectName, 'alpha');
+    // A path inside a worktree is not the worktree itself; refuse instead of guessing.
+    assert.equal(selectWebCodexTarget(targets, join(link, 'alpha', 'src')).reason, 'unknown_project');
+  } finally {
+    rmSync(real, { recursive: true, force: true });
   }
 });
