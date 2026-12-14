@@ -19,30 +19,43 @@
    - `sessionTabs` 多页签并发池：仅对「粘贴并点发送（约 1.5 至 2.5 秒）」加短互斥锁，`submitted` 后立即释放让多个会话页签后台并发生成，并每 `2200ms` 在并发生成中的受管页签间轮换 `active: true` 破除 Chromium 后台降频。
    - 首轮 `/app` 跳 `/app/<id>` URL 迁移实时回写 SQLite（`TAB_URL_MIGRATED`），跨线程 `A -> B -> A` 直接按 URL 精确寻址。
    - 分层超时不变量：`toolCall (120s) < wsRpc (133s) < turnTotal (600s)`。
+4. **极薄宿主编排管道（T3 Code / Orca 原生能力直通，零重复造轮子）**：
+   - **宿主 Stdio MCP 内存桥（`src/mcp-stdio.mjs`）**：在 `session/new`、`session/load`、`session/resume` 中按会话内存态挂载宿主下发的 stdio `mcpServers`（如 T3 Code 的 `delegate_task`、`t3_thread_fork`、`t3_worktree_handoff`、`preview_snapshot`），按 `<server>__<tool>` 注入同一 `gwa_mcp_call` ReAct 循环；凭据绝不落盘 SQLite，会话关闭即回收子进程。
+   - **多模态图片输入与截图回传（`promptCapabilities.image: true`）**：支持 ACP `image` 与 `resource(blob)` 图片块（`png`/`jpeg`/`webp`/`gif`，单轮最多 4 张、单张上限 10 MiB），并将宿主 MCP 工具返回的截图自动在下一步 ReAct 粘贴回 Gemini Web（`DataTransfer` 粘贴 + `<input type="file">` 兜底 + 上传 Spinner 等待，零自建 `MediaStore`）。
+   - **真实 ACP v1 权限回调（`session/request_permission`）**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、`allow_once` / `allow_always` / `reject_once` 三选项及未折叠软链 `locations` 映射，把写操作审批、软链越界拦截与文件检查点回滚完整交给 T3 Code `clientPolicy.ts` 与 Orca `--approval-mode default|auto-edit|yolo`。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
 
 ## 目录结构
 
 ```text
 upstreams.lock.json          锁定 Krittof / WebCodex / T3 Code / Orca 版本与设计契约
 package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
+docs/
+  host-orchestrator-handoff-2026-12-14.md  T3/Orca 极薄管道线级契约、并行交接与反假绿验证矩阵
 extension/                   Chrome MV3 扩展
   manifest.json
-  background.js              /ws/extension 长连接 + 短发送锁 + sessionTabs 2200ms 轮换保活
+  background.js              /ws/extension 长连接 + gwa-keepalive 保活 + sessionTabs 2200ms 轮换
   auto-allow.js              历史自动授权脚本；默认不加载
-  content.js                 Gemini 4 模型菜单 + @Chip 注入 + 流式增量提取 + 手动轮次同步
+  content.js                 Gemini 4 模型菜单 + 图片粘贴/上传等待 + 流式提取 + 手动轮次同步
 src/
   constants.mjs              常量、18769 端口、/mcp URL 规范化、超时层级与路径解析
   ws-hub.mjs                 零依赖 Node 24 RFC 6455 WebSocket 服务端 (/ws/extension)
   store.mjs                  node:sqlite 多会话并发状态库 (sessionId <-> conversation_url)
   webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离客户端 (cli 投影)
-  browser.mjs                受管独立 Chromium 启动、Chrome 137+ 兼容、三重 PGID 校验与静默隐藏
-  daemon.mjs                 常驻协调核（多会话并发 Fiber + Loopback ReAct 循环 + HTTP/SSE）
-  acp.mjs                    标准 ACP v1 服务端（T3 Code / Orca 开箱即用）
+  mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
+  harness.mjs                只读并发批处理、24K 弹性预算、空转/死循环熔断、8步/60K 主动换页与权限元数据映射
+  browser.mjs                受管独立 Chromium 启动、Chrome 137+ 兼容、纯谓词 PGID 归属校验与静默隐藏
+  daemon.mjs                 常驻协调核（多会话并发 Fiber + 10s 闪断恢复 + Loopback/Host MCP ReAct 循环）
+  acp.mjs                    标准 ACP v1 服务端（图片多模态 + 宿主 MCP + 嵌套 request_permission）
   host-mcp.mjs               8 工具宿主侧 stdio MCP（Claude Code / Codex 后台调度）
-  cli.mjs                    多态 CLI 入口（daemon / launch-browser / setup / acp / status）
+  cli.mjs                    多态 CLI 入口（daemon / launch-browser / setup / acp --approval-mode / status）
 test/
+  acp-host-mcp.test.mjs
+  extension-dom-engine.test.mjs
+  harness-hardening.test.mjs
+  mcp-stdio.test.mjs
   ws-multitab.test.mjs
   contracts/
+    host-launch-contract.test.mjs
     t3code-contract.test.mjs
     orca-contract.test.mjs
 ```
