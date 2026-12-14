@@ -1,11 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
   DEFAULT_TOOL_CALL_TIMEOUT_MS,
   MCP_PROTOCOL_VERSION,
   PACKAGE_NAME,
   PACKAGE_VERSION,
+  WebAcpError,
   isPlainObject,
   normalizeWebcodexMcpUrl,
   realUserHomeDir,
@@ -117,6 +118,53 @@ export function discoverGitToplevel(cwd) {
   }
 }
 
+// Lists Git work trees the caller may target. A plain directory yields the work trees
+// exactly one level below it: sibling repositories and worktrees, each resolved by Git.
+// Symlinked children are skipped so discovery cannot leave the requested directory.
+export function discoverWebCodexProjectRoots(cwd, { maxEntries = 64 } = {}) {
+  if (!cwd || !existsSync(cwd)) return [];
+  const own = discoverGitToplevel(cwd);
+  if (own) return [own];
+  let children;
+  try {
+    children = readdirSync(cwd, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  const sorted = [...children].sort((a, b) => a.name.localeCompare(b.name)).slice(0, maxEntries);
+  for (const child of sorted) {
+    if (!child.isDirectory() || child.name.startsWith('.')) continue;
+    const root = discoverGitToplevel(join(cwd, child.name));
+    if (!root) continue;
+    found.add(root);
+    // A repository may keep its extra worktrees anywhere, even outside this directory.
+    for (const worktree of listRepositoryWorktrees(root)) found.add(worktree);
+  }
+  return [...found].sort();
+}
+
+// Extra checkouts of one repository. `git worktree list` reports every path, so a worktree
+// stored under .local/state is found even when the aggregator only contains its repository.
+export function listRepositoryWorktrees(gitRoot, { maxEntries = 32 } = {}) {
+  const res = spawnSync('git', ['-C', gitRoot, 'worktree', 'list', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 3_000,
+  });
+  if (res.status !== 0 || !res.stdout) return [];
+  const roots = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line.startsWith('worktree ')) continue;
+    if (roots.length >= maxEntries) break;
+    const path = line.slice('worktree '.length).trim();
+    if (!path || path === gitRoot) continue;
+    try {
+      roots.push(realpathSync(path));
+    } catch {}
+  }
+  return roots;
+}
+
 // Mirrors WebCodex v0.5.1 project_entry_setup.rs ProjectConfig::resolve deterministic state layout:
 // <XDG_STATE_HOME>/webcodex/projects/<profile>/<safe_slug>-<sha256(root)[0..10]>/
 export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = process.env } = {}) {
@@ -167,6 +215,30 @@ export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = 
   };
 }
 
+// Every root is an independent target keyed by its own work tree path, so a repository and
+// each of its worktrees never share a project identity, credential, or session.
+export function resolveWebCodexTargets(cwd, { profile = 'personal', env = process.env, maxEntries = 64 } = {}) {
+  return discoverWebCodexProjectRoots(cwd, { maxEntries })
+    .map((root) => resolveWebCodexProjectTarget(root, { profile, env }))
+    .filter(Boolean);
+}
+
+// Picks one target for this call. No targets or several targets without an exact choice
+// refuse instead of guessing which checkout receives a read or a write.
+export function selectWebCodexTarget(targets, selector = '') {
+  const list = Array.isArray(targets) ? targets.filter(Boolean) : [];
+  if (list.length === 0) return { target: null, reason: 'no_project' };
+  const requested = String(selector || '').trim();
+  if (!requested) {
+    return list.length === 1 ? { target: list[0], reason: '' } : { target: null, reason: 'ambiguous_project' };
+  }
+  const exact = list.find((t) => t.gitRoot === requested || t.projectStateDir === requested);
+  if (exact) return { target: exact, reason: '' };
+  const byName = list.filter((t) => t.projectName === requested || basename(t.gitRoot) === requested);
+  if (byName.length === 1) return { target: byName[0], reason: '' };
+  return { target: null, reason: byName.length > 1 ? 'ambiguous_project' : 'unknown_project' };
+}
+
 export function stripAnsiCodes(rawText) {
   return String(rawText || '').replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '');
 }
@@ -214,11 +286,17 @@ function readToolCallEnvelope(value) {
   const calls = [];
   for (const item of body.calls) {
     if (!isPlainObject(item)) return null;
-    const itemKeys = Object.keys(item).sort();
-    if (itemKeys.length !== 2 || itemKeys[0] !== 'arguments' || itemKeys[1] !== 'tool') return null;
+    const itemKeys = Object.keys(item).sort().join(',');
+    // `project` is optional and only selects the worktree; arguments stay owned by WebCodex.
+    if (itemKeys !== 'arguments,tool' && itemKeys !== 'arguments,project,tool') return null;
     if (typeof item.tool !== 'string' || !item.tool.trim()) return null;
     if (!isPlainObject(item.arguments)) return null;
-    calls.push({ name: item.tool.trim(), arguments: item.arguments });
+    if (item.project !== undefined && (typeof item.project !== 'string' || !item.project.trim())) return null;
+    calls.push({
+      name: item.tool.trim(),
+      arguments: item.arguments,
+      ...(item.project === undefined ? {} : { project: item.project.trim() }),
+    });
   }
   return { nonce: body.nonce.trim(), calls };
 }
@@ -401,7 +479,19 @@ function formatCompactToolSignature(tool, projectRef = '') {
 const MAX_PROMPT_TOOL_SIGNATURES = 96;
 const MAX_PROMPT_HOST_TOOL_NAMES = 64;
 
-export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [] } = {}) {
+// A session that can reach several worktrees must name the target on every local call.
+export function formatProjectTargetGuide(projectTargets = []) {
+  const list = (Array.isArray(projectTargets) ? projectTargets : []).filter((t) => t && typeof t.gitRoot === 'string');
+  if (list.length <= 1) return [];
+  const lines = list.slice(0, 24).map((t) => `- ${t.projectName || basename(t.gitRoot)}: ${t.gitRoot}`);
+  return [
+    'This session can reach several Git worktrees. Every local tool call must name one target:',
+    ...lines,
+    'Put `"project":"<exact worktree path>"` next to `"tool"` in each call. A call without it is refused as ambiguous; never guess a target.',
+  ];
+}
+
+export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [], projectTargets = [] } = {}) {
   const sigs = tools.slice(0, MAX_PROMPT_TOOL_SIGNATURES).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
   const modeLine = mode === 'plan'
     ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, or non-read-only host MCP tools).'
@@ -415,11 +505,12 @@ export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce =
     ...(hostNote ? [hostNote] : []),
     `To call local tools, emit one fenced \`\`\`json object and stop: {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`,
     `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Do not use any other format.`,
+    ...formatProjectTargetGuide(projectTargets),
     ...(sigs ? [`Tools: ${sigs}`] : []),
   ].join('\n');
 }
 
-export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task', hostTools = [] }) {
+export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task', hostTools = [], projectTargets = [] }) {
   const compactTools = tools.slice(0, MAX_PROMPT_TOOL_SIGNATURES).map((t) => {
     const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
@@ -442,6 +533,7 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"read_files","arguments":{"items":[{"path":"package.json"}]}}]}}`,
     `The object must contain only the key "${TOOL_CALL_ENVELOPE_KEY}". Echo the nonce exactly. Do not add keys. Do not use any other tool-call format.`,
     'Put the object in a fenced ```json block. A fenced JSON example without a valid envelope is ordinary text.',
+    ...formatProjectTargetGuide(projectTargets),
     'Available tools:',
     ...compactTools,
     ...(hostTools.length
@@ -520,6 +612,15 @@ export class LoopbackWebCodexClient {
     });
 
     if (!discovered) {
+      // An aggregator with several worktrees has no single project. Falling back to the
+      // environment endpoint would silently run the tools in a different project.
+      if (discoverWebCodexProjectRoots(effectiveCwd).length > 1) {
+        throw new WebAcpError(
+          'ERR_WORKSPACE_AMBIGUOUS',
+          `Directory ${effectiveCwd} holds several Git worktrees. Name one exact target.`,
+          409,
+        );
+      }
       return {
         url: this.url,
         authHeader: this.authHeader,
@@ -666,6 +767,16 @@ export class LoopbackWebCodexClient {
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000),
       });
     } catch {}
+  }
+
+  // Catalog of worktrees this session may target under the given directory.
+  async resolveTargets({ cwd = null, signal } = {}) {
+    if (this.customFetch || this.explicitUrl) return [];
+    return resolveWebCodexTargets(cwd || repoRoot(), { profile: this.profile, env: this.env })
+      .filter((t) => {
+        if (signal?.aborted) return false;
+        return Boolean(t?.gitRoot);
+      });
   }
 
   async resolveContext({ cwd = null, force = false, allowAutoStart = true, signal } = {}) {

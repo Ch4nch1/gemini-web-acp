@@ -372,7 +372,7 @@ export async function executeLoopbackToolBatch(calls, {
 
   const runSingle = async (call, idx) => {
     const callId = createCallId ? createCallId(idx) : `wc_${idx}`;
-    onToolStart?.({ callId, name: call.name, arguments: call.arguments, idx });
+    onToolStart?.({ callId, name: call.name, arguments: call.arguments, project: call.project, idx });
 
     let isError = false;
     let output = '';
@@ -385,7 +385,7 @@ export async function executeLoopbackToolBatch(calls, {
       output = `[Plan Mode Read-Only Gate] Tool "${call.name}" is blocked in plan mode. Use read-only inspection tools (${[...READ_ONLY_WEBCODEX_TOOLS].join(', ')}) to analyze the repository and present your plan without mutating files or running shell commands.`;
     } else {
       try {
-        const res = await executeCall(call.name, call.arguments, { signal, idx, callId });
+        const res = await executeCall(call.name, call.arguments, { signal, idx, callId, project: call.project });
         isError = Boolean(res?.isError);
         output = String(res?.output ?? '');
         if (Array.isArray(res?.images) && res.images.length > 0) {
@@ -401,6 +401,7 @@ export async function executeLoopbackToolBatch(calls, {
       callId,
       name: call.name,
       arguments: call.arguments,
+      project: call.project,
       isError,
       blockedByPlanMode,
       summary: output.slice(0, 600),
@@ -412,6 +413,7 @@ export async function executeLoopbackToolBatch(calls, {
       idx,
       name: call.name,
       arguments: call.arguments,
+      project: call.project,
       isError,
       blockedByPlanMode,
       output,

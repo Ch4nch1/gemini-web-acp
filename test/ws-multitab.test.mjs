@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -15,9 +15,11 @@ import {
   buildLoopbackToolSystemHeader,
   buildLoopbackToolReminder,
   discoverGitToplevel,
+  discoverWebCodexProjectRoots,
   inspectInvalidToolEnvelope,
   parseLoopbackToolCalls,
   resolveWebCodexProjectTarget,
+  selectWebCodexTarget,
   stripLoopbackToolBlocks,
 } from '../src/webcodex.mjs';
 import { ExtensionWsHub } from '../src/ws-hub.mjs';
@@ -519,5 +521,89 @@ test('a directory that is not a git work tree binds no WebCodex project', () => 
     assert.equal(resolveWebCodexProjectTarget(dir, { profile: 'personal', env: process.env }), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discoverWebCodexProjectRoots finds sibling repos and worktrees under an aggregator', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gwa-agg-'));
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  try {
+    for (const name of ['alpha', 'beta']) {
+      const repo = join(root, name);
+      mkdirSync(repo);
+      git(repo, 'init', '-q');
+      git(repo, 'config', 'user.email', 'probe@local');
+      git(repo, 'config', 'user.name', 'probe');
+      writeFileSync(join(repo, 'src.txt'), `${name}\n`);
+      git(repo, 'add', '-A');
+      git(repo, 'commit', '-qm', 'init');
+    }
+    git(join(root, 'alpha'), 'worktree', 'add', '-q', '-b', 'feature', join(root, 'alpha-feature'));
+    // A worktree outside the aggregator, as .local/state checkouts are, must still be found.
+    const outside = mkdtempSync(join(tmpdir(), 'gwa-outside-wt-'));
+    git(join(root, 'beta'), 'worktree', 'add', '-q', '-b', 'outside', join(outside, 'beta-outside'));
+
+    try {
+      const roots = discoverWebCodexProjectRoots(root);
+      assert.deepEqual(roots, [
+        `${root}/alpha`,
+        `${root}/alpha-feature`,
+        `${root}/beta`,
+        join(outside, 'beta-outside'),
+      ].map((p) => realpathSync(p)).sort());
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+    // A path inside a work tree resolves to that exact work tree, never its siblings.
+    assert.deepEqual(discoverWebCodexProjectRoots(join(root, 'alpha')), [realpathSync(join(root, 'alpha'))]);
+    assert.deepEqual(discoverWebCodexProjectRoots(join(root, 'alpha-feature')), [realpathSync(join(root, 'alpha-feature'))]);
+    assert.deepEqual(discoverWebCodexProjectRoots(join(root, 'missing')), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('multi-worktree selection refuses ambiguity and accepts exact roots or unique names', () => {
+  const t = (root, name, ref) => ({ gitRoot: root, projectName: name, projectStateDir: `/state/${name}`, projectRef: ref });
+  const alpha = t('/agg/alpha', 'alpha', 'agent:runner:alpha');
+  const alphaFeature = t('/agg/alpha-feature', 'alpha-feature', 'agent:runner:alpha-feature');
+  const beta = t('/agg/beta', 'beta', 'agent:runner:beta');
+
+  assert.deepEqual(selectWebCodexTarget([], ''), { target: null, reason: 'no_project' });
+  assert.equal(selectWebCodexTarget([beta], '').target, beta);
+  assert.deepEqual(selectWebCodexTarget([alpha, beta], ''), { target: null, reason: 'ambiguous_project' });
+  assert.equal(selectWebCodexTarget([alpha, beta], '/agg/beta').target, beta);
+  assert.equal(selectWebCodexTarget([alpha, alphaFeature], '/agg/alpha-feature').target, alphaFeature);
+  assert.equal(selectWebCodexTarget([alpha, alphaFeature], 'alpha-feature').target, alphaFeature);
+  assert.equal(selectWebCodexTarget([alpha, beta], 'missing').reason, 'unknown_project');
+  // The checkout inside the worktree must win over the branch name of the main checkout.
+  assert.equal(selectWebCodexTarget([alpha, alphaFeature], '/agg/alpha').target, alpha);
+});
+
+test('an aggregator with several worktrees refuses to fall back to a default WebCodex project', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gwa-agg-fallback-'));
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  try {
+    for (const name of ['alpha', 'beta']) {
+      const repo = join(root, name);
+      mkdirSync(repo);
+      git(repo, 'init', '-q');
+      git(repo, 'config', 'user.email', 'probe@local');
+      git(repo, 'config', 'user.name', 'probe');
+      writeFileSync(join(repo, 'src.txt'), `${name}\n`);
+      git(repo, 'add', '-A');
+      git(repo, 'commit', '-qm', 'init');
+    }
+    // Default fetch: a custom fetchImpl short-circuits to the explicit single-project mode.
+    const client = new LoopbackWebCodexClient({
+      env: { XDG_STATE_HOME: join(root, 'state'), GEMINI_WEB_ACP_WEBCODEX_AUTOSTART: '0' },
+    });
+    assert.equal(client.customFetch, false);
+    await assert.rejects(
+      client.callTool('read_files', { items: [{ path: 'src.txt' }] }, { cwd: root }),
+      { code: 'ERR_WORKSPACE_AMBIGUOUS' },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

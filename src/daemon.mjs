@@ -58,6 +58,7 @@ import {
   buildLoopbackToolSystemHeader,
   inspectInvalidToolEnvelope,
   parseLoopbackToolCalls,
+  selectWebCodexTarget,
   stripLoopbackToolBlocks,
 } from './webcodex.mjs';
 import { ExtensionWsHub } from './ws-hub.mjs';
@@ -784,6 +785,7 @@ export class WebTaskCoordinator {
       let loopbackTools = [];
       let hostToolNames = [];
       let loopbackProjectRef = '';
+      let wcProjectTargets = [];
       let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
       const taskApprovalMode = this.taskRuntimeOptions.get(taskId)?.approvalMode ?? null;
@@ -807,9 +809,51 @@ export class WebTaskCoordinator {
         const signal = slot.abortController.signal;
         let wcTools = [];
         try {
-          const wcCtx = await this.webcodex.resolveContext({ cwd: taskCwd, signal });
-          wcTools = wcCtx.tools;
-          loopbackProjectRef = wcCtx.projectRef || '';
+          // One catalog for the turn: an aggregator directory yields sibling repos and
+          // worktrees, and every later call picks one exact target from this list.
+          wcProjectTargets = this.webcodex.resolveTargets
+            ? await this.webcodex.resolveTargets({ cwd: taskCwd, signal })
+            : [];
+          const requested = initialTask.project || '';
+          const chosen = wcProjectTargets.length === 0
+            ? null
+            : selectWebCodexTarget(wcProjectTargets, requested);
+          if (chosen?.target) {
+            const wcCtx = await this.webcodex.resolveContext({ cwd: chosen.target.gitRoot, signal });
+            wcTools = wcCtx.tools;
+            loopbackProjectRef = wcCtx.projectRef || '';
+          } else if (wcProjectTargets.length === 0) {
+            const wcCtx = await this.webcodex.resolveContext({ cwd: taskCwd, signal });
+            wcTools = wcCtx.tools;
+            loopbackProjectRef = wcCtx.projectRef || '';
+          } else {
+            // Several worktrees and no choice yet: list tools from every ready target so the
+            // model can still call them, but every call must name its target. Starting servers
+            // for unseen checkouts is left to an explicit selection.
+            const byName = new Map();
+            for (const target of wcProjectTargets) {
+              let tools = [];
+              try {
+                const ctx = await this.webcodex.resolveContext({
+                  cwd: target.gitRoot,
+                  signal,
+                  allowAutoStart: false,
+                });
+                tools = ctx.tools;
+              } catch (err) {
+                this.log({
+                  event: 'webcodex_target_unavailable',
+                  taskId,
+                  target: target.gitRoot,
+                  detail: String(err?.message || err).slice(0, 160),
+                });
+              }
+              for (const tool of tools) {
+                if (tool?.name && !byName.has(tool.name)) byName.set(tool.name, tool);
+              }
+            }
+            wcTools = [...byName.values()];
+          }
         } catch (err) {
           this.log({
             event: 'webcodex_loopback_unavailable_fallback',
@@ -834,6 +878,7 @@ export class WebTaskCoordinator {
             nonce: toolNonce,
             mode: initialTask.mode,
             hostTools: hostToolNames,
+            projectTargets: wcProjectTargets,
           };
           const headerOrReminder = !isFollowUp
             ? buildLoopbackToolSystemHeader(headerOpts)
@@ -943,6 +988,7 @@ export class WebTaskCoordinator {
                   nonce: toolNonce,
                   mode: initialTask.mode,
                   hostTools: hostToolNames,
+                  projectTargets: wcProjectTargets,
                 })
               : '';
             stepPrompt = promptWithMarker(
@@ -1018,6 +1064,7 @@ export class WebTaskCoordinator {
                     nonce: toolNonce,
                     mode: initialTask.mode,
                     hostTools: hostToolNames,
+                    projectTargets: wcProjectTargets,
                   }),
                   initialTask.prompt.slice(0, 2_000),
                 ].join('\n\n');
@@ -1056,6 +1103,7 @@ export class WebTaskCoordinator {
                 nonce: toolNonce,
                 mode: initialTask.mode,
                 hostTools: hostToolNames,
+                projectTargets: wcProjectTargets,
               }),
               'Re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.',
             ].join('\n\n');
@@ -1122,8 +1170,20 @@ export class WebTaskCoordinator {
               summary,
             });
           },
-          executeCall: async (name, callArgs, { signal, callId }) => {
+          executeCall: async (name, callArgs, { signal, callId, project }) => {
             const mcpMeta = resolveMcpMeta(name);
+            // A multi-worktree catalog needs one exact target per local call; never guess.
+            let callCwd = taskCwd;
+            if (!mcpMeta && wcProjectTargets.length > 1) {
+              const picked = selectWebCodexTarget(wcProjectTargets, project || '');
+              if (!picked.target) {
+                return {
+                  isError: true,
+                  output: `[Project target ${picked.reason}] Name one worktree with "project" in this call. Available: ${wcProjectTargets.map((t) => t.gitRoot).join(', ')}`,
+                };
+              }
+              callCwd = picked.target.gitRoot;
+            }
             const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
             const desc = describeToolCall({
               name,
@@ -1171,7 +1231,7 @@ export class WebTaskCoordinator {
             if (mcpMeta) {
               return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
             }
-            return this.webcodex.callTool(name, callArgs, { cwd: taskCwd, signal });
+            return this.webcodex.callTool(name, callArgs, { cwd: callCwd, signal });
           },
         });
 
@@ -1225,6 +1285,7 @@ export class WebTaskCoordinator {
             nonce: toolNonce,
             mode: initialTask.mode,
             hostTools: hostToolNames,
+            projectTargets: wcProjectTargets,
           });
           stepPrompt = promptWithMarker(
             buildContextRolloverPrompt({
@@ -1253,6 +1314,7 @@ export class WebTaskCoordinator {
               nonce: toolNonce,
               mode: initialTask.mode,
               hostTools: hostToolNames,
+              projectTargets: wcProjectTargets,
             }),
             'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
           ].join('\n\n');
