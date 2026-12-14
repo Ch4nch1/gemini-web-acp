@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { DEFAULT_WS_RPC_TIMEOUT_MS, WebAcpError, isPlainObject } from './constants.mjs';
+import { DEFAULT_WS_RPC_TIMEOUT_MS, WebAcpError, isAllowedLoopbackOrigin, isPlainObject } from './constants.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
@@ -227,6 +227,11 @@ export class ExtensionWsHub extends EventEmitter {
         const url = new URL(req.url || '/', 'http://127.0.0.1');
         if (url.pathname !== '/ws/extension') {
           socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (!isAllowedLoopbackOrigin(req.headers.origin)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
           socket.destroy();
           return;
         }

@@ -17,8 +17,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { PassThrough } from 'node:stream';
 import { classifyCliInvocation, ensureCliExecutable, isCliEntryPoint } from '../../src/cli.mjs';
-import { defaultBridgeConfigPath, extensionDir, syncExtensionBootstrapFile } from '../../src/constants.mjs';
+import { defaultBridgeConfigPath, ensureToken, extensionDir, syncExtensionBootstrapFile, tokenPath } from '../../src/constants.mjs';
+import { createDaemonServer, listenWithSandboxFallback } from '../../src/daemon.mjs';
+import { TaskStore } from '../../src/store.mjs';
+import { ExtensionWsHub } from '../../src/ws-hub.mjs';
 import {
   ManagedBrowserController,
   buildChromiumLaunchArgs,
@@ -306,4 +310,62 @@ test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSoc
   });
   assert.ok(brandedArgs.includes('--proxy-bypass-list=127.0.0.1;localhost;<-loopback>'));
   assert.ok(!brandedArgs.some((a) => a.startsWith('--disable-extensions-except=')));
+});
+
+test('manifest hides bridge-config.json, token files enforce 0600 permissions, and daemon/ws reject cross-origin web pages', async () => {
+  const manifest = JSON.parse(readFileSync(join(extensionDir(), 'manifest.json'), 'utf8'));
+  const exposedResources = (manifest.web_accessible_resources || []).flatMap((entry) => entry.resources || []);
+  assert.equal(exposedResources.includes('bridge-config.json'), false, 'bridge-config.json must never be web-accessible');
+
+  const state = mkdtempSync(join(tmpdir(), 'gwa-sec-perms-'));
+  try {
+    const env = { GEMINI_WEB_ACP_DIR: state };
+    const tokFile = tokenPath(env);
+    const tok = ensureToken(tokFile);
+    const bridgeFile = syncExtensionBootstrapFile({ env, token: tok });
+    assert.equal(statSync(state).mode & 0o777, 0o700);
+    assert.equal(statSync(tokFile).mode & 0o777, 0o600);
+    assert.equal(statSync(bridgeFile).mode & 0o777, 0o600);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const token = 's'.repeat(64);
+  const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
+  const daemon = createDaemonServer({ token, store, wsHub });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  try {
+    const authHeaders = { Authorization: `Bearer ${token}` };
+    const cliOk = await endpoint.fetchImpl(`${endpoint.url}/internal/sessions`, { headers: authHeaders });
+    assert.equal(cliOk.status, 200);
+
+    const extOk = await endpoint.fetchImpl(`${endpoint.url}/internal/sessions`, {
+      headers: { ...authHeaders, Origin: 'chrome-extension://foidobpepgmibjegoimcknmcjpinkkhi' },
+    });
+    assert.equal(extOk.status, 200);
+
+    const evilWeb = await endpoint.fetchImpl(`${endpoint.url}/internal/sessions`, {
+      headers: { ...authHeaders, Origin: 'https://evil.example' },
+    });
+    assert.equal(evilWeb.status, 403);
+
+    // WebSocket /ws/extension upgrade with web page Origin must also fail closed with 403
+    const sock = new PassThrough();
+    let rawUpgradeResp = '';
+    sock.on('data', (chunk) => { rawUpgradeResp += chunk.toString('utf8'); });
+    daemon.server.emit('upgrade', {
+      url: `/ws/extension?token=${token}`,
+      headers: {
+        origin: 'https://evil.example',
+        upgrade: 'websocket',
+        connection: 'Upgrade',
+        'sec-websocket-key': Buffer.from('1234567890123456').toString('base64'),
+      },
+    }, sock);
+    assert.match(rawUpgradeResp, /^HTTP\/1\.1 403 Forbidden/);
+  } finally {
+    await endpoint.close();
+    store.close();
+  }
 });

@@ -1,5 +1,5 @@
 import { hash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -231,10 +231,16 @@ export function defaultToolTransport(env = process.env) {
   return 'loopback';
 }
 
+export function isAllowedLoopbackOrigin(originHeader) {
+  if (originHeader === undefined || originHeader === null || originHeader === '') return true;
+  return String(originHeader).trim().toLowerCase().startsWith('chrome-extension://');
+}
+
 export function ensureStateDir(dir = stateDir()) {
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  try { chmodSync(dir, 0o700); } catch {}
   return dir;
 }
 
@@ -243,11 +249,13 @@ export function ensureToken(file = tokenPath()) {
   if (existsSync(file)) {
     const current = readFileSync(file, 'utf8').trim();
     if (current.length >= 32) {
+      try { chmodSync(file, 0o600); } catch {}
       return current;
     }
   }
   const nonce = `${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
-  writeFileSync(file, `${nonce}\n`);
+  writeFileSync(file, `${nonce}\n`, { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch {}
   return nonce;
 }
 
@@ -269,6 +277,7 @@ export function syncExtensionBootstrapFile({
   file = defaultBridgeConfigPath(env),
 } = {}) {
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify({ wsUrl, token, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+  writeFileSync(file, `${JSON.stringify({ wsUrl, token, updatedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch {}
   return file;
 }

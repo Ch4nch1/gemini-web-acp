@@ -18,6 +18,7 @@ import {
   defaultToolTransport,
   ensureStateDir,
   ensureToken,
+  isAllowedLoopbackOrigin,
   isPlainObject,
   port as resolvePort,
   readUpstreamsLock,
@@ -1613,6 +1614,9 @@ export function createDaemonServer({
     const { pathname } = url;
 
     try {
+      if (!isAllowedLoopbackOrigin(req.headers.origin)) {
+        throw new WebAcpError('ERR_FORBIDDEN_ORIGIN', 'Cross-origin browser requests to loopback daemon are forbidden.', 403);
+      }
       if (pathname === '/health' && req.method === 'GET') {
         sendJson(res, 200, {
           ok: true,
