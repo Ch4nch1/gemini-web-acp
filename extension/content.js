@@ -235,6 +235,10 @@
 
   const DENY_LABEL_RE = /\b(deny|decline|reject|cancel|don'?t\s*allow|never)\b|(拒绝|取消|不允许|不要允许)/i;
 
+  function cardFingerprint(card) {
+    return String(normText(card.innerText || card.textContent || '').slice(0, 400)).slice(0, 120);
+  }
+
   // The host decides native authorization cards; this only reports what the card offers.
   function describeConfirmationCards() {
     const cards = getVisibleConfirmationCards();
@@ -244,24 +248,39 @@
     const labels = Array.from(scope.querySelectorAll('button')).filter(isCssVisible).map((b) => normText(b.innerText || b.textContent || b.getAttribute('aria-label') || ''));
     const allowLabels = labels.filter((label) => label && !DENY_LABEL_RE.test(label));
     if (allowLabels.length === 0) return null;
+    const denyLabels = labels.filter((label) => label && DENY_LABEL_RE.test(label));
     const text = normText(card.innerText || card.textContent || '').slice(0, 400);
-    return { fingerprint: String(text).slice(0, 120), text, allowLabel: allowLabels[allowLabels.length - 1], labels };
+    return {
+      fingerprint: cardFingerprint(card),
+      text,
+      allowLabel: allowLabels[allowLabels.length - 1],
+      denyLabel: denyLabels[0] || '',
+      labels,
+    };
   }
 
-  // Clicks only after the host answered allow. The label guard keeps a deny button out of reach.
-  function clickConfirmationCard(action) {
+  // Clicks allow or deny on the matching card fingerprint after the host answers.
+  function clickConfirmationCard(options = {}) {
+    const opts = (options && typeof options === 'object') ? options : {};
+    const allow = opts.allow !== false;
+    const expectedFingerprint = typeof opts.fingerprint === 'string' ? opts.fingerprint : '';
     const cards = getVisibleConfirmationCards();
     if (cards.length === 0) return { clicked: false, reason: 'no_card' };
     const card = cards[cards.length - 1];
+    if (expectedFingerprint && cardFingerprint(card) !== expectedFingerprint) {
+      return { clicked: false, reason: 'card_changed' };
+    }
     const scope = card.querySelector('.button-group') || card;
-    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => isCssVisible(b) && !b.disabled);
-    const target = buttons.filter((b) => {
-      const label = normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '');
-      return label && !DENY_LABEL_RE.test(label);
-    }).pop();
-    if (!target) return { clicked: false, reason: 'no_allow_button' };
-    dispatchRealClick(target);
-    return { clicked: true, label: normText(target.innerText || target.textContent || '') };
+    const labelled = Array.from(scope.querySelectorAll('button'))
+      .filter((b) => isCssVisible(b) && !b.disabled)
+      .map((b) => ({ button: b, label: normText(b.innerText || b.textContent || b.getAttribute('aria-label') || '') }))
+      .filter((entry) => entry.label);
+    const target = allow
+      ? labelled.filter((entry) => !DENY_LABEL_RE.test(entry.label)).pop()
+      : labelled.find((entry) => DENY_LABEL_RE.test(entry.label));
+    if (!target) return { clicked: false, reason: allow ? 'no_allow_button' : 'no_deny_button' };
+    dispatchRealClick(target.button);
+    return { clicked: true, label: target.label, action: allow ? 'allow' : 'deny' };
   }
 
   function getResponseContainers() {
@@ -1206,15 +1225,24 @@
     }
   }
 
-  // Gemini rewrites a thought line while it streams. A pure append is a delta; any other
-  // change is a replacement, so a shared prefix never splits a word (`locate|enda`).
+  // Gemini rewrites a thought line while it streams. A pure append is a delta; when a line
+  // is rewritten, emit from the first changed line boundary with replace=true so words are
+  // never split mid-token and earlier unchanged paragraphs are not repeated.
   function computeThoughtUpdate(previous, next) {
     const prev = String(previous || '');
     const cur = String(next || '');
     if (!cur || cur === prev) return { delta: '', replace: false };
     if (!prev) return { delta: cur, replace: false };
     if (cur.startsWith(prev)) return { delta: cur.slice(prev.length), replace: false };
-    return { delta: cur, replace: true };
+    const prevLines = prev.split('\n');
+    const curLines = cur.split('\n');
+    let firstDiff = 0;
+    const commonMax = Math.min(prevLines.length, curLines.length);
+    while (firstDiff < commonMax && prevLines[firstDiff] === curLines[firstDiff]) {
+      firstDiff += 1;
+    }
+    const changedTail = curLines.slice(firstDiff).join('\n').trim();
+    return { delta: changedTail || cur, replace: true };
   }
 
   function extractThinkingText(container) {
@@ -1975,8 +2003,11 @@
         return false;
       }
 
-      if (msg.type === 'GWA_APPROVE_CARD') {
-        sendResponse(clickConfirmationCard());
+      if (msg.type === 'GWA_APPROVE_CARD' || msg.type === 'GWA_REJECT_CARD') {
+        sendResponse(clickConfirmationCard({
+          allow: msg.type === 'GWA_APPROVE_CARD' && msg.allow !== false,
+          fingerprint: msg.fingerprint || '',
+        }));
         return false;
       }
 

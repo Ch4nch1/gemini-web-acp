@@ -348,23 +348,36 @@ test('session/load re-registers mcpServers with the existing daemon session', as
   }
 });
 
-test('native confirmation card clicks only after the host allows, and never on deny', async () => {
+test('native confirmation card forwards fingerprint, clicks deny on rejection, and fails turn immediately if card cannot be dismissed', async () => {
   const store = new TaskStore({ dbPath: ':memory:' });
   const wsHub = new EventEmitter();
   wsHub.isOnline = () => true;
   const requests = [];
+  let rejectCardClickable = true;
   wsHub.request = async (command, payload) => {
     requests.push({ command, payload });
-    return { clicked: true, label: 'Allow once' };
+    if (command === 'REJECT_CARD') {
+      return rejectCardClickable ? { clicked: true, label: 'Deny', action: 'deny' } : { clicked: false, reason: 'no_deny_button' };
+    }
+    return { clicked: true, label: 'Allow once', action: 'allow' };
   };
   const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
   const events = [];
+  const rejectedErrors = [];
   coordinator.events.on('task:ct', (evt) => events.push(evt));
-  const settle = async (allow) => {
-    const callId = `card-fp-${allow}`;
+  const settle = async (allow, suffix) => {
+    const fp = `fp-${suffix}`;
+    const callId = `card-${fp}`;
     coordinator.inFlightTasks.set('ct', { sessionId: 's-card', currentTurnId: 'turn-1', abortController: new AbortController() });
-    coordinator.turnWaiters.set('turn-1', { taskId: 'ct', sessionId: 's-card', onDelta() {}, onThought() {}, resolve() {}, reject() {} });
-    wsHub.emit('event', { type: 'APPROVAL_REQUEST', turnId: 'turn-1', fingerprint: `fp-${allow}`, label: 'Allow once', text: 'card text' });
+    coordinator.turnWaiters.set('turn-1', {
+      taskId: 'ct',
+      sessionId: 's-card',
+      onDelta() {},
+      onThought() {},
+      resolve() {},
+      reject(err) { rejectedErrors.push(err); },
+    });
+    wsHub.emit('event', { type: 'APPROVAL_REQUEST', turnId: 'turn-1', fingerprint: fp, label: 'Allow once', text: 'card text' });
     for (let i = 0; i < 100 && !coordinator.pendingPermissions.has(`ct:${callId}`); i += 1) {
       await new Promise((r) => setTimeout(r, 2));
     }
@@ -374,16 +387,32 @@ test('native confirmation card clicks only after the host allows, and never on d
     }
   };
   try {
-    await settle(false);
+    // 1) Host denies and card has a Deny button -> clicks REJECT_CARD with fingerprint, waiter stays alive for Gemini's response
+    await settle(false, 'deny-clickable');
     assert.equal(requests.some((r) => r.command === 'APPROVE_CARD'), false);
-    assert.ok(events.some((e) => e.type === 'approval_declined'));
+    const rejectClick = requests.find((r) => r.command === 'REJECT_CARD');
+    assert.ok(rejectClick);
+    assert.equal(rejectClick.payload.fingerprint, 'fp-deny-clickable');
+    assert.equal(rejectedErrors.length, 0);
+
+    // 2) Host denies and card cannot be dismissed -> immediately rejects turnWaiter with ERR_PERMISSION_DENIED + CANCEL_TURN
     requests.length = 0;
     events.length = 0;
-    await settle(true);
+    rejectCardClickable = false;
+    await settle(false, 'deny-stuck');
+    assert.equal(rejectedErrors.length, 1);
+    assert.equal(rejectedErrors[0].code, 'ERR_PERMISSION_DENIED');
+    assert.ok(requests.some((r) => r.command === 'CANCEL_TURN'));
+
+    // 3) Host allows -> dispatches APPROVE_CARD with exact fingerprint
+    requests.length = 0;
+    events.length = 0;
+    await settle(true, 'allow-ok');
     const click = requests.find((r) => r.command === 'APPROVE_CARD');
     assert.ok(click, 'allow must click the card');
     assert.equal(click.payload.sessionId, 's-card');
     assert.equal(click.payload.turnId, 'turn-1');
+    assert.equal(click.payload.fingerprint, 'fp-allow-ok');
     assert.ok(events.some((e) => e.type === 'approval' && e.allowed === true));
   } finally {
     store.close();

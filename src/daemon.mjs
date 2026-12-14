@@ -301,20 +301,52 @@ export class WebTaskCoordinator {
         args: { labels: evt.label || '', text: String(evt.text || '').slice(0, 400) },
         signal: this.inFlightTasks.get(taskId)?.abortController?.signal,
       }).then(async (allowed) => {
-        if (!allowed) {
-          this.emitTaskEvent(taskId, { type: 'approval_declined', callId, ts: this.now() });
+        const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
+        const fingerprint = evt.fingerprint || '';
+        if (allowed) {
+          if (!sessionId) return;
+          const res = await this.wsHub.request(
+            'APPROVE_CARD',
+            { sessionId, turnId: evt.turnId, fingerprint },
+            { timeoutMs: 4_000 },
+          ).catch(() => ({ clicked: false }));
+          this.emitTaskEvent(taskId, {
+            type: 'approval',
+            callId,
+            allowed: Boolean(res?.clicked),
+            label: res?.label || evt.label || 'Allow',
+            ts: this.now(),
+          });
           return;
         }
-        const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
-        if (!sessionId) return;
-        const res = await this.wsHub.request('APPROVE_CARD', { sessionId, turnId: evt.turnId }, { timeoutMs: 4_000 }).catch(() => ({ clicked: false }));
+
+        const res = sessionId
+          ? await this.wsHub.request(
+              'REJECT_CARD',
+              { sessionId, turnId: evt.turnId, fingerprint },
+              { timeoutMs: 4_000 },
+            ).catch(() => ({ clicked: false }))
+          : { clicked: false };
         this.emitTaskEvent(taskId, {
-          type: 'approval',
+          type: 'approval_declined',
           callId,
-          allowed: Boolean(res?.clicked),
-          label: res?.label || evt.label || 'Allow',
+          clickedDeny: Boolean(res?.clicked),
           ts: this.now(),
         });
+        if (!res?.clicked && evt.turnId) {
+          const currentWaiter = this.turnWaiters.get(evt.turnId);
+          if (currentWaiter) {
+            this.turnWaiters.delete(evt.turnId);
+            currentWaiter.reject(new WebAcpError(
+              'ERR_PERMISSION_DENIED',
+              'The host denied the Gemini Web confirmation card and the card could not be dismissed.',
+              403,
+            ));
+          }
+          if (sessionId && this.wsHub.isOnline()) {
+            void this.wsHub.request('CANCEL_TURN', { sessionId, turnId: evt.turnId }, { timeoutMs: 3_000 }).catch(() => {});
+          }
+        }
       });
       return;
     }

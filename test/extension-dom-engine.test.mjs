@@ -1164,7 +1164,7 @@ test('Image attachment pastes File via DataTransfer, waits for upload spinner be
   }
 });
 
-test('native confirmation cards report their labels and click only an allow button', () => {
+test('native confirmation cards verify fingerprint and click allow or deny accurately', () => {
   const { dom, body } = loadContentEngine();
   const allow = h('button', {}, ['Allow once']);
   const deny = h('button', {}, ['Deny']);
@@ -1177,16 +1177,28 @@ test('native confirmation cards report their labels and click only an allow butt
 
   const described = dom.describeConfirmationCards();
   assert.equal(described.allowLabel, 'Allow once');
+  assert.equal(described.denyLabel, 'Deny');
   assert.ok(described.labels.includes('Deny'));
 
-  const clicked = dom.clickConfirmationCard();
-  assert.equal(clicked.clicked, true);
-  assert.equal(clicked.label, 'Allow once');
+  // Mismatched fingerprint refuses to click a swapped card
+  const mismatched = dom.clickConfirmationCard({ allow: true, fingerprint: 'stale-other-card' });
+  assert.equal(mismatched.clicked, false);
+  assert.equal(mismatched.reason, 'card_changed');
+  assert.equal(allow.clicked, undefined);
+
+  const clickedAllow = dom.clickConfirmationCard({ allow: true, fingerprint: described.fingerprint });
+  assert.equal(clickedAllow.clicked, true);
+  assert.equal(clickedAllow.label, 'Allow once');
   assert.equal(allow.clicked, true);
   assert.equal(deny.clicked, undefined);
+
+  const clickedDeny = dom.clickConfirmationCard({ allow: false, fingerprint: described.fingerprint });
+  assert.equal(clickedDeny.clicked, true);
+  assert.equal(clickedDeny.label, 'Deny');
+  assert.equal(deny.clicked, true);
 });
 
-test('a card with only a deny button is never clicked and reports nothing', () => {
+test('a card with only a deny button is never clicked for allow and reports nothing', () => {
   const { dom, body } = loadContentEngine();
   const onlyDeny = h('button', {}, ['拒绝']);
   onlyDeny.onclick = () => { onlyDeny.clicked = true; };
@@ -1195,22 +1207,22 @@ test('a card with only a deny button is never clicked and reports nothing', () =
   ]));
 
   assert.equal(dom.describeConfirmationCards(), null);
-  const clicked = dom.clickConfirmationCard();
+  const clicked = dom.clickConfirmationCard({ allow: true });
   assert.equal(clicked.clicked, false);
   assert.equal(onlyDeny.clicked, undefined);
 });
 
-test('a rewritten thought is a replacement, not a delta split inside a word', () => {
+test('a rewritten thought emits only from the changed line boundary without splitting words or repeating prior lines', () => {
   const { dom } = loadContentEngine();
-  // Gemini streamed "Listing your T3 projects to locate" then rewrote the line.
   const first = 'Initiated a request.\nListing your T3 projects to locate';
-  const second = 'Initiated a request.\nListing your T3 projects to locate benda and local test samples';
+  const second = 'Initiated a request.\nListing your T3 projects to locate demo-app and local test samples';
   const appended = dom.computeThoughtUpdate(first, second);
   assert.equal(appended.replace, false);
   assert.equal(`${first}${appended.delta}`, second);
 
-  const rewritten = dom.computeThoughtUpdate(second, 'Initiated a request.\nListing projects in benda, .agents, and samples');
+  const rewritten = dom.computeThoughtUpdate(second, 'Initiated a request.\nListing projects in demo-app, sample-lib, and docs');
   assert.equal(rewritten.replace, true);
-  assert.equal(rewritten.delta, 'Initiated a request.\nListing projects in benda, .agents, and samples');
-  assert.ok(!rewritten.delta.startsWith('enda'));
+  assert.equal(rewritten.delta, 'Listing projects in demo-app, sample-lib, and docs');
+  assert.ok(!rewritten.delta.includes('Initiated a request.'));
+  assert.ok(!rewritten.delta.startsWith('emo-app'));
 });
