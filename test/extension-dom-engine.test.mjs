@@ -1290,3 +1290,120 @@ test('a stale card fingerprint never clicks, and a deny click picks a deny butto
   assert.equal(deny.clicked, true);
   assert.equal(allow.clicked, undefined);
 });
+
+function loadBackground({ tabs, onUpdatedListeners }) {
+  const injectedTabs = new Set(tabs.keys());
+  const sentEvents = [];
+  const chromeMock = {
+    runtime: { id: 'test-extension', getURL: (p) => p, onMessage: { addListener() {} }, onInstalled: { addListener() {} } },
+    storage: {
+      local: { async get() { return {}; } },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    alarms: { create() {}, onAlarm: { addListener() {} } },
+    windows: {
+      async get(id) { return { id }; },
+      async getAll() { return [{ id: 1, tabs: [...tabs.values()] }]; },
+      async create({ url }) { const t = { id: 99, windowId: 1, url, status: 'complete' }; tabs.set(99, t); return { id: 1, tabs: [t] }; },
+    },
+    scripting: { async executeScript({ target }) { injectedTabs.add(target.tabId); } },
+    tabs: {
+      onUpdated: { addListener(fn) { onUpdatedListeners.push(fn); }, removeListener() {} },
+      onRemoved: { addListener() {} },
+      async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); },
+      async query() { return [...tabs.values()]; },
+      async create({ windowId = 1, url, active = true }) { const id = 99; const t = { id, windowId, url, active, status: 'complete' }; tabs.set(id, t); injectedTabs.add(id); return t; },
+      async update(id, patch) { const cur = tabs.get(id); if (!cur) throw new Error('No tab'); Object.assign(cur, patch); return cur; },
+      async remove(id) { tabs.delete(id); },
+      async sendMessage(tabId, msg) {
+        if (!injectedTabs.has(tabId)) throw new Error('Receiving end does not exist.');
+        if (msg.type === 'GWA_DOM_STATUS') {
+          return { ok: true, url: tabs.get(tabId)?.url || '', editorReady: true, userTurns: 0, responseCount: 0, stopVisible: false };
+        }
+        return { ok: true, echoed: msg.type };
+      },
+    },
+  };
+  // Keep the auto-started rotation loop and reconnect timers from holding the test process open.
+  const unrefSetInterval = (fn, ms) => { const h = setInterval(fn, ms); h.unref?.(); return h; };
+  const unrefSetTimeout = (fn, ms) => { const h = setTimeout(fn, ms); h.unref?.(); return h; };
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor() {
+      this.readyState = FakeWebSocket.OPEN;
+      FakeWebSocket.last = this;
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send(raw) { sentEvents.push(JSON.parse(String(raw))); }
+    close() { this.readyState = FakeWebSocket.CLOSED; }
+  }
+  const sandbox = {
+    console,
+    fetch: async () => ({ ok: true, json: async () => ({ wsUrl: 'ws://127.0.0.1:1/ws/extension', token: 'test' }) }),
+    setTimeout: unrefSetTimeout,
+    clearTimeout,
+    setInterval: unrefSetInterval,
+    clearInterval,
+    Date,
+    Math,
+    WebSocket: FakeWebSocket,
+    chrome: chromeMock,
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(readFileSync(join(extensionDir(), 'background.js'), 'utf8'), sandbox, { filename: 'background.js' });
+  const bg = sandbox.GeminiWebAcpBackground;
+  // The module connects on load; let that settle so wsSend has an open socket to write to.
+  const ready = new Promise((r) => setTimeout(r, 0));
+  return { bg, sentEvents, injectedTabs, ready };
+}
+
+test('Tab URL updates rebind only the first /app -> /app/<id> migration and report other navigation as drift', async () => {
+  const tabs = new Map([[10, { id: 10, windowId: 1, url: 'https://gemini.google.com/app', status: 'complete' }]]);
+  const listeners = [];
+  const { bg, sentEvents, ready } = loadBackground({ tabs, onUpdatedListeners: listeners });
+  await ready;
+
+  bg.sessionTabs.set('sess', { sessionId: 'sess', tabId: 10, conversationUrl: 'https://gemini.google.com/app', activeTurnId: 'turn_1', generating: true, allowUrlMigration: true, updatedAt: 0 });
+  bg.tabSessions.set(10, 'sess');
+  bg.managedTabIds.add(10);
+  assert.equal(listeners.length, 1);
+  const fire = (url) => listeners[0](10, { url }, { ...tabs.get(10), url });
+
+  // Expected first-turn migration: /app -> /app/<new id> rebinds and announces TAB_URL_MIGRATED.
+  fire('https://gemini.google.com/app/first0001');
+  assert.equal(bg.sessionTabs.get('sess').conversationUrl, 'https://gemini.google.com/app/first0001');
+  assert.ok(sentEvents.some((e) => e.type === 'TAB_URL_MIGRATED' && e.conversationId === 'first0001'));
+
+  // A later navigation to a different conversation is drift even while a turn runs: the binding
+  // must not move, because that turn no longer owns a migration.
+  fire('https://gemini.google.com/app/other0002');
+  assert.equal(bg.sessionTabs.get('sess').conversationUrl, 'https://gemini.google.com/app/first0001');
+  const drift = sentEvents.find((e) => e.type === 'TAB_CONVERSATION_DRIFT');
+  assert.ok(drift, 'drift event expected');
+  assert.equal(drift.boundConversationId, 'first0001');
+  assert.equal(drift.actualConversationId, 'other0002');
+  assert.equal(drift.turnId, 'turn_1');
+
+  // Re-opening the bound conversation is a no-op, not drift.
+  const before = sentEvents.length;
+  fire('https://gemini.google.com/app/first0001');
+  assert.equal(sentEvents.length, before);
+});
+
+test('ensureSessionTab refuses a managed tab that left its bound conversation', async () => {
+  const tabs = new Map([[10, { id: 10, windowId: 1, url: 'https://gemini.google.com/app/other0002', status: 'complete' }]]);
+  const { bg } = loadBackground({ tabs, onUpdatedListeners: [] });
+  bg.sessionTabs.set('sess', { sessionId: 'sess', tabId: 10, conversationUrl: 'https://gemini.google.com/app/bound0001', activeTurnId: null, generating: false, updatedAt: 0 });
+  bg.tabSessions.set(10, 'sess');
+  bg.managedTabIds.add(10);
+
+  await assert.rejects(
+    () => bg.ensureSessionTab({ sessionId: 'sess' }),
+    (err) => err.code === 'ERR_TAB_CONVERSATION_DRIFT',
+  );
+  // The binding is preserved rather than adopted from the drifted tab.
+  assert.equal(bg.sessionTabs.get('sess').conversationUrl, 'https://gemini.google.com/app/bound0001');
+});

@@ -289,6 +289,20 @@ export class WebTaskCoordinator {
       return;
     }
 
+    // The managed tab left the conversation this session is bound to. Fail the turn instead of
+    // letting it answer inside another conversation.
+    if (evt.type === 'TAB_CONVERSATION_DRIFT' && evt.turnId) {
+      const waiter = this.turnWaiters.get(evt.turnId);
+      if (!waiter) return;
+      this.turnWaiters.delete(evt.turnId);
+      waiter.reject(new WebAcpError(
+        'ERR_TAB_CONVERSATION_DRIFT',
+        `The managed tab left conversation ${evt.boundConversationId || 'unknown'} for ${evt.actualConversationId || 'another page'}; the turn was stopped instead of crossing sessions.`,
+        409,
+      ));
+      return;
+    }
+
     if (evt.type === 'APPROVAL_REQUEST') {
       const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
       if (!waiter) return;

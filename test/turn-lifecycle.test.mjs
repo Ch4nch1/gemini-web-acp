@@ -370,3 +370,53 @@ test('unrecovered WS disconnect rejects after reconnectGraceMs with ERR_EXTENSIO
     f.store.close();
   }
 });
+
+test('a managed tab drifting to another conversation fails the turn instead of crossing sessions', async () => {
+  let turn;
+  const f = fixture(async (command, payload) => {
+    if (command === 'SEND_TURN') {
+      turn = payload;
+      return { accepted: true };
+    }
+    return {};
+  }, { timeoutMs: 800 });
+  try {
+    f.submit('drifted');
+    await until(() => Boolean(turn));
+
+    f.wsHub.emit('event', {
+      type: 'TAB_CONVERSATION_DRIFT',
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
+      tabId: 42,
+      boundConversationId: 'bound0001',
+      actualConversationId: 'other0002',
+      generating: true,
+    });
+
+    await until(() => f.store.get('drifted')?.status === 'failed');
+    assert.equal(f.store.get('drifted').error_code, 'ERR_TAB_CONVERSATION_DRIFT');
+    assert.equal(f.coordinator.turnWaiters.size, 0);
+    await delay(50);
+  } finally {
+    f.store.close();
+  }
+});
+
+test('an idle drift event without a turn is ignored and binds nothing', async () => {
+  const f = fixture(async () => ({ accepted: true }));
+  try {
+    f.wsHub.emit('event', {
+      type: 'TAB_CONVERSATION_DRIFT',
+      sessionId: 'sess-idle',
+      turnId: null,
+      tabId: 7,
+      boundConversationId: 'bound0001',
+      actualConversationId: 'other0002',
+    });
+    assert.equal(f.coordinator.turnWaiters.size, 0);
+    assert.equal(f.store.getSession('sess-idle'), null);
+  } finally {
+    f.store.close();
+  }
+});

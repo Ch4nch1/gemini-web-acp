@@ -58,6 +58,44 @@
     return /^https:\/\/([^/]+\.)?gemini\.google\.com\/app\/?(?:[?#].*)?$/i.test(url.trim());
   }
 
+  // The bound conversation is the extension's own record, never the live tab URL: a managed tab can
+  // be navigated elsewhere (another chat opened in the same window), and adopting that URL would
+  // route the next turn into that conversation.
+  function boundConversationId(rec) {
+    return rec ? parseConversationId(rec.conversationUrl) : null;
+  }
+
+  // A conversation binding may change only through the expected first-turn /app -> /app/<id>
+  // migration, or when the record is still unbound or blank.
+  function isExpectedConversationMigration(rec, candidateUrl) {
+    const candidateId = parseConversationId(candidateUrl);
+    if (!rec || !candidateId) return false;
+    const currentId = boundConversationId(rec);
+    if (currentId === candidateId) return false;
+    if (!currentId) return true;
+    return isBlankNewChatUrl(rec.conversationUrl);
+  }
+
+  // Records that a managed tab left its bound conversation. The binding stays untouched so the
+  // turn fails loudly instead of silently answering inside someone else's conversation.
+  function noteTabConversationDrift(tabId, rec, candidateUrl, title = null) {
+    const sessionId = rec?.sessionId;
+    if (!sessionId) return null;
+    const event = {
+      type: 'TAB_CONVERSATION_DRIFT',
+      sessionId,
+      turnId: rec.activeTurnId || null,
+      tabId,
+      boundConversationId: boundConversationId(rec),
+      actualConversationId: parseConversationId(candidateUrl),
+      conversationUrl: candidateUrl || null,
+      title: title || null,
+      generating: Boolean(rec.generating),
+    };
+    wsSend(event);
+    return event;
+  }
+
   function snapshotManagedTabs() {
     return Array.from(sessionTabs.values()).map((entry) => ({
       sessionId: entry.sessionId,
@@ -99,7 +137,7 @@
               const rec = {
                 sessionId: item.sessionId,
                 tabId: tab.id,
-                conversationUrl: tab.url || item.conversationUrl || null,
+                conversationUrl: item.conversationUrl || null,
                 activeTurnId: item.activeTurnId || null,
                 generating: Boolean(item.generating),
                 allowUrlMigration: false,
@@ -471,6 +509,18 @@
             return existing;
           }
 
+          const expectedId = boundConversationId(existing);
+          const liveId = parseConversationId(liveTab.url);
+          if (expectedId && liveId && liveId !== expectedId && !existing.allowUrlMigration) {
+            const drift = noteTabConversationDrift(liveTab.id, existing, liveTab.url, liveTab.title);
+            const err = new Error(
+              `Managed tab ${liveTab.id} left conversation ${expectedId} for ${liveId}; refusing to reuse it.`,
+            );
+            err.code = 'ERR_TAB_CONVERSATION_DRIFT';
+            err.drift = drift;
+            throw err;
+          }
+
           if (conversationUrl && parseConversationId(liveTab.url) !== parseConversationId(conversationUrl)) {
             await chrome.tabs.update(liveTab.id, { url: conversationUrl, active: true });
             await waitForTabComplete(liveTab.id);
@@ -484,7 +534,10 @@
           await persistPoolToSessionStorage();
           return existing;
         }
-      } catch {
+      } catch (err) {
+        // A drifted tab is a hard failure: forget it would silently open a fresh tab and hide the
+        // fact that the session's conversation is no longer under our control.
+        if (err?.code === 'ERR_TAB_CONVERSATION_DRIFT') throw err;
         managedTabIds.delete(existing.tabId);
         tabSessions.delete(existing.tabId);
         sessionTabs.delete(sessionId);
@@ -729,7 +782,7 @@
         if ((state?.status === 'completed' || state?.status === 'error') && (!payload.turnId || rec.activeTurnId === payload.turnId)) {
           rec.generating = false;
           rec.activeTurnId = null;
-          if (state.conversationUrl && parseConversationId(state.conversationUrl)) {
+          if (isExpectedConversationMigration(rec, state.conversationUrl)) {
             rec.conversationUrl = state.conversationUrl;
           }
           rec.updatedAt = Date.now();
@@ -781,10 +834,10 @@
           if (rec && (!evt.turnId || !rec.activeTurnId || rec.activeTurnId === evt.turnId)) {
             rec.generating = false;
             rec.activeTurnId = null;
-            rec.allowUrlMigration = false;
-            if (evt.conversationUrl && parseConversationId(evt.conversationUrl)) {
+            if (isExpectedConversationMigration(rec, evt.conversationUrl)) {
               rec.conversationUrl = evt.conversationUrl;
             }
+            rec.allowUrlMigration = false;
             rec.updatedAt = Date.now();
             void persistPoolToSessionStorage();
           }
@@ -822,21 +875,29 @@
 
       const cleanUrl = `https://gemini.google.com/app/${convId}`;
       const rec = sessionTabs.get(sessionId);
-      if (rec?.generating && rec.activeTurnId && rec.allowUrlMigration && rec.conversationUrl !== cleanUrl) {
-        rec.conversationUrl = cleanUrl;
-        rec.allowUrlMigration = false;
-        rec.updatedAt = Date.now();
-        void persistPoolToSessionStorage();
-        wsSend({
-          type: 'TAB_URL_MIGRATED',
-          sessionId,
-          turnId: rec.activeTurnId || null,
-          tabId,
-          conversationId: convId,
-          conversationUrl: cleanUrl,
-          title: tab?.title || null,
-        });
+      if (!rec || rec.conversationUrl === cleanUrl) return;
+
+      // Only the expected first-turn /app -> /app/<id> migration rebinds, and only while its turn
+      // owns that migration. Any other navigation keeps the binding and is reported as drift, so
+      // the turn fails instead of answering inside someone else's conversation.
+      if (!rec.allowUrlMigration || !isExpectedConversationMigration(rec, cleanUrl)) {
+        noteTabConversationDrift(tabId, rec, cleanUrl, tab?.title || null);
+        return;
       }
+
+      rec.conversationUrl = cleanUrl;
+      rec.allowUrlMigration = false;
+      rec.updatedAt = Date.now();
+      void persistPoolToSessionStorage();
+      wsSend({
+        type: 'TAB_URL_MIGRATED',
+        sessionId,
+        turnId: rec.activeTurnId || null,
+        tabId,
+        conversationId: convId,
+        conversationUrl: cleanUrl,
+        title: tab?.title || null,
+      });
     });
 
     chrome.tabs.onRemoved.addListener((tabId) => {
@@ -909,6 +970,8 @@
     sendTabMessageWithRetry,
     waitForBlankTabReady,
     ensureSessionTab,
+    boundConversationId,
+    isExpectedConversationMigration,
     readOfficialQuota,
     handleRpcCommand,
   };
