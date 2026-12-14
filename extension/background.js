@@ -773,20 +773,35 @@
     }
 
     const { windowId } = await ensureManagedWindow('https://gemini.google.com/app');
+    let previousActiveTabId = null;
+    try {
+      const candidates = (await chrome.tabs.query?.({ windowId, active: true })) || [];
+      previousActiveTabId =
+        candidates.find((t) => (!windowId || !t?.windowId || t.windowId === windowId) && t?.active)?.id ?? null;
+    } catch {}
+
+    const anyGenerating = Array.from(sessionTabs.values()).some((entry) => entry.generating);
     const quotaTab = await chrome.tabs.create({
       windowId,
-      url: 'https://gemini.google.com/app',
+      url: 'https://gemini.google.com/usage',
       active: false,
     });
     managedTabIds.add(quotaTab.id);
+    let activatedQuotaTab = false;
     try {
+      if (!anyGenerating) {
+        activatedQuotaTab = await activateTabQuietly(quotaTab.id);
+      }
       await waitForTabComplete(quotaTab.id, 15000);
       const res = await sendTabMessageWithRetry(quotaTab.id, {
         type: 'GWA_OPEN_AND_SCRAPE_USAGE',
         options,
-      }, { maxWaitMs: 12000 });
+      }, { maxWaitMs: 15000 });
       return res;
     } finally {
+      if (activatedQuotaTab && Number.isInteger(previousActiveTabId) && previousActiveTabId !== quotaTab.id) {
+        await activateTabQuietly(previousActiveTabId);
+      }
       await safeCloseTab(quotaTab.id);
     }
   }

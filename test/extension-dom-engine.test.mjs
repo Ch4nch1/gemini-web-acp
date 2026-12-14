@@ -1317,8 +1317,29 @@ function loadBackground({ tabs, onUpdatedListeners }) {
       onRemoved: { addListener() {} },
       async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); },
       async query() { return [...tabs.values()]; },
-      async create({ windowId = 1, url, active = true }) { const id = 99; const t = { id, windowId, url, active, status: 'complete' }; tabs.set(id, t); injectedTabs.add(id); return t; },
-      async update(id, patch) { const cur = tabs.get(id); if (!cur) throw new Error('No tab'); Object.assign(cur, patch); return cur; },
+      async create({ windowId = 1, url, active = true }) {
+        const id = 99;
+        if (active) {
+          for (const sibling of tabs.values()) {
+            if (sibling.windowId === windowId) sibling.active = false;
+          }
+        }
+        const t = { id, windowId, url, active, status: 'complete' };
+        tabs.set(id, t);
+        injectedTabs.add(id);
+        return t;
+      },
+      async update(id, patch) {
+        const cur = tabs.get(id);
+        if (!cur) throw new Error('No tab');
+        if (patch?.active) {
+          for (const sibling of tabs.values()) {
+            if (sibling.windowId === cur.windowId && sibling.id !== id) sibling.active = false;
+          }
+        }
+        Object.assign(cur, patch);
+        return cur;
+      },
       async remove(id) { tabs.delete(id); },
       async sendMessage(tabId, msg) {
         if (!injectedTabs.has(tabId)) throw new Error('Receiving end does not exist.');
@@ -1362,7 +1383,7 @@ function loadBackground({ tabs, onUpdatedListeners }) {
   const bg = sandbox.GeminiWebAcpBackground;
   // The module connects on load; let that settle so wsSend has an open socket to write to.
   const ready = new Promise((r) => setTimeout(r, 0));
-  return { bg, sentEvents, injectedTabs, ready };
+  return { bg, chromeMock, sentEvents, injectedTabs, ready };
 }
 
 test('Tab URL updates rebind only the first /app -> /app/<id> migration and report other navigation as drift', async () => {
@@ -1950,6 +1971,118 @@ test('scrapeManualTurns strips Chinese/English user-query accessibility prefixes
     assert.equal(elems.autoLaunchToggle.disabled, true);
     assert.equal(elems.envLockHint.style.display, 'block');
     assert.equal(elems.poolMeta.textContent, '受管标签页：2（生成中 1）');
+  }
+});
+
+test('readOfficialQuota opens /usage directly, activates quietly only when idle, restores active tab, and parses decimal percentages', async () => {
+  // 1) Idle window: silently activates /usage tab and restores prior active tab without focusing window
+  {
+    const tabs = new Map([
+      [10, { id: 10, windowId: 1, url: 'https://gemini.google.com/app', active: true, status: 'complete' }],
+    ]);
+    const { bg, chromeMock, ready } = loadBackground({ tabs, onUpdatedListeners: [] });
+    await ready;
+
+    const createdSpecs = [];
+    const activatedOrder = [];
+    let windowFocusedCalls = 0;
+    chromeMock.windows.update = async () => {
+      windowFocusedCalls += 1;
+    };
+    const origCreate = chromeMock.tabs.create.bind(chromeMock.tabs);
+    chromeMock.tabs.create = async (spec) => {
+      createdSpecs.push({ ...spec });
+      return origCreate(spec);
+    };
+    const origUpdate = chromeMock.tabs.update.bind(chromeMock.tabs);
+    chromeMock.tabs.update = async (id, patch) => {
+      if (patch?.active) activatedOrder.push(id);
+      return origUpdate(id, patch);
+    };
+    chromeMock.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'GWA_SCRAPE_USAGE') return { ok: true, found: false };
+      if (msg.type === 'GWA_OPEN_AND_SCRAPE_USAGE') {
+        assert.equal(tabs.get(tabId)?.url, 'https://gemini.google.com/usage');
+        assert.equal(tabs.get(tabId)?.active, true, 'quota tab is unthrottled while window is idle');
+        return {
+          ok: true,
+          found: true,
+          five_hour: { status: 'ready', used_percent: 1, remaining_percent: 99 },
+          weekly: { status: 'ready', used_percent: 0, remaining_percent: 100 },
+        };
+      }
+      return { ok: true };
+    };
+
+    bg.sessionTabs.set('idle_sess', {
+      sessionId: 'idle_sess',
+      tabId: 10,
+      conversationUrl: 'https://gemini.google.com/app',
+      activeTurnId: null,
+      generating: false,
+      updatedAt: 0,
+    });
+    bg.managedTabIds.add(10);
+
+    const quotaRes = await bg.readOfficialQuota({ stepSleepMs: 10, maxPolls: 2 });
+    assert.equal(quotaRes.found, true);
+    assert.equal(createdSpecs.length, 1);
+    assert.equal(createdSpecs[0].url, 'https://gemini.google.com/usage');
+    assert.equal(createdSpecs[0].active, false);
+    assert.deepEqual(activatedOrder, [99, 10]);
+    assert.equal(tabs.get(10)?.active, true, 'prior active tab must be restored before closing temp tab');
+    assert.equal(tabs.has(99), false, 'temporary /usage tab must be closed');
+    assert.equal(windowFocusedCalls, 0, 'must never steal OS window focus');
+
+    // 2) Active streaming turn: never steals active-tab state away from a generating tab
+    activatedOrder.length = 0;
+    bg.sessionTabs.get('idle_sess').generating = true;
+    chromeMock.tabs.sendMessage = async (tabId, msg) => {
+      if (msg.type === 'GWA_OPEN_AND_SCRAPE_USAGE') {
+        assert.equal(tabs.get(tabId)?.active, false, 'must stay backgrounded while a turn streams');
+        assert.equal(tabs.get(10)?.active, true);
+        return { ok: true, found: false, page_path: '/usage' };
+      }
+      return { ok: true };
+    };
+    const whileGenerating = await bg.readOfficialQuota({ stepSleepMs: 10, maxPolls: 1 });
+    assert.equal(whileGenerating.found, false);
+    assert.deepEqual(activatedOrder, []);
+    assert.equal(tabs.get(10)?.active, true);
+    assert.equal(tabs.has(99), false);
+  }
+
+  // 3) Direct /usage route async hydration + decimal percentage parsing + page_path diagnostics
+  {
+    const { dom, body, location } = loadContentEngine();
+    location.pathname = '/usage';
+    location.href = ['https:', '', 'gemini.google.com', 'usage'].join('/');
+
+    // Empty /usage reports page_path without clicking non-existent menus
+    const emptyUsage = await dom.openSettingsAndScrapeUsage({ stepSleepMs: 15, maxPolls: 2, bootTimeoutMs: 40 });
+    assert.equal(emptyUsage.found, false);
+    assert.equal(emptyUsage.page_path, '/usage');
+
+    // Async Angular hydration on /usage renders zh-CN layout with decimal percentages
+    let rogueMenuClicked = false;
+    body.appendChild(h('button', {
+      onclick: () => { rogueMenuClicked = true; },
+    }, ['设置和帮助']));
+    setTimeout(() => {
+      body.appendChild(h('main', {}, [
+        'ULTRA 方案的用量限额 当前用量 已使用 0.5% 重置时间：12:29 每周限额 重置时间：11月23日15:29 还剩 98.75%',
+      ]));
+    }, 20);
+
+    const hydrated = await dom.openSettingsAndScrapeUsage({ stepSleepMs: 20, maxPolls: 5, bootTimeoutMs: 60 });
+    assert.equal(rogueMenuClicked, false, '/usage route must poll directly without clicking settings menu');
+    assert.equal(hydrated.found, true);
+    assert.equal(hydrated.five_hour.used_percent, 0.5);
+    assert.equal(hydrated.five_hour.remaining_percent, 99.5);
+    assert.equal(hydrated.five_hour.reset_display, '12:29');
+    assert.equal(hydrated.weekly.remaining_percent, 98.75);
+    assert.equal(hydrated.weekly.used_percent, 1.25);
+    assert.equal(hydrated.weekly.reset_display, '11月23日15:29');
   }
 });
 

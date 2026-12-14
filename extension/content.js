@@ -1811,29 +1811,34 @@
       }
 
       const clampPct = (v) => Math.min(100, Math.max(0, Number(v)));
-      const usedM = slice.match(/(?:已使用|已用)\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:used|已使用|已用)|\bused\s*(\d{1,3})\s*%/i);
-      const remM = slice.match(/(?:剩余|可用)\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:remaining|left|剩余)/i);
-      const bareM = (!usedM && !remM) ? slice.match(/(\d{1,3})\s*%/) : null;
+      const pctNum = '(\\d{1,3}(?:\\.\\d+)?)';
+      const usedM = slice.match(
+        new RegExp(`(?:已使用|已用)\\s*${pctNum}\\s*%|${pctNum}\\s*%\\s*(?:used|已使用|已用)|\\bused\\s*${pctNum}\\s*%`, 'i'),
+      );
+      const remM = slice.match(
+        new RegExp(`(?:剩余|还剩|可用)\\s*${pctNum}\\s*%|${pctNum}\\s*%\\s*(?:remaining|left|剩余|还剩)`, 'i'),
+      );
+      const bareM = (!usedM && !remM) ? slice.match(/(\d{1,3}(?:\.\d+)?)\s*%/) : null;
 
       let usedPct = usedM ? clampPct(usedM[1] ?? usedM[2] ?? usedM[3]) : null;
       let remPct = remM ? clampPct(remM[1] ?? remM[2]) : null;
       let remainingSource = 'unavailable';
       if (remPct !== null) {
         remainingSource = 'displayed';
-        if (usedPct === null) usedPct = Math.max(0, 100 - remPct);
+        if (usedPct === null) usedPct = Math.round(Math.max(0, 100 - remPct) * 100) / 100;
       } else if (usedPct !== null) {
-        remPct = Math.max(0, 100 - usedPct);
+        remPct = Math.round(Math.max(0, 100 - usedPct) * 100) / 100;
         remainingSource = '100_minus_displayed_used_percent';
       } else if (bareM) {
         usedPct = clampPct(bareM[1]);
-        remPct = Math.max(0, 100 - usedPct);
+        remPct = Math.round(Math.max(0, 100 - usedPct) * 100) / 100;
         remainingSource = 'inferred_from_bare_percent';
       }
 
       if (usedPct === null && remPct === null) return null;
 
       const resetM = slice.match(
-        /(?:重置时间\s*[:：]?|恢复时间\s*[:：]?|Reset\s+time\s*:?|Resets?\s*(?:at|on|in|:)?)\s*([^%\n]{2,60}?)(?=\s+(?:已使用|已用|剩余|可用|\d{1,3}\s*%|Get\s|Upgrade|升级|使用\s*AI|高级设置|Updated)|$)/i,
+        /(?:重置时间\s*[:：]?|恢复时间\s*[:：]?|Reset\s+time\s*:?|Resets?\s*(?:at|on|in|:)?)\s*([^%\n]{2,60}?)(?=\s+(?:已使用|已用|剩余|还剩|可用|\d{1,3}(?:\.\d+)?\s*%|Get\s|Upgrade|升级|使用\s*AI|高级设置|Updated)|$)/i,
       );
       const resetDisplay = resetM ? normText(resetM[1]) : '';
       const rawResetHint = resetM ? normText(resetM[0]) : '';
@@ -1861,9 +1866,32 @@
     };
   }
 
-  async function openSettingsAndScrapeUsage({ stepSleepMs = 600, maxPolls = 10, bootTimeoutMs = 5000 } = {}) {
-    const inlineFirst = scrapeUsageFromText(document.body?.innerText || document.body?.textContent || '');
+  async function openSettingsAndScrapeUsage({ stepSleepMs = 600, maxPolls = 12, bootTimeoutMs = 5000 } = {}) {
+    const readBodyText = () => document.body?.innerText || document.body?.textContent || '';
+    const currentPathname = () =>
+      (typeof location !== 'undefined' && typeof location.pathname === 'string') ? location.pathname : '';
+    const isUsageRoute = () => /^\/usage\b/i.test(currentPathname());
+    const attachRouteDiag = (res) => {
+      if (res.found) return res;
+      const path = currentPathname();
+      return path ? { ...res, page_path: path } : res;
+    };
+
+    const inlineFirst = scrapeUsageFromText(readBodyText());
     if (inlineFirst.found) return inlineFirst;
+
+    // Direct /usage route: wait for Angular SPA to render async quota sections without clicking away.
+    if (isUsageRoute()) {
+      for (let i = 0; i < maxPolls; i += 1) {
+        await sleep(Math.min(450, stepSleepMs));
+        const parsed = scrapeUsageFromText(readBodyText());
+        if (parsed.found) return parsed;
+        if (!isUsageRoute()) break;
+      }
+      if (isUsageRoute()) {
+        return attachRouteDiag(scrapeUsageFromText(readBodyText()));
+      }
+    }
 
     const settingsPatterns = [/Settings\s*(?:&|and)?\s*help/i, /^Settings$/i, /设置[和与及]帮助/, /^设置$/];
     const menuPatterns = [/Main\s+menu/i, /Expand\s+menu/i, /Toggle\s+navigation/i, /主菜单/, /展开菜单/];
@@ -1925,11 +1953,11 @@
 
     for (let i = 0; i < maxPolls; i += 1) {
       await sleep(Math.min(450, stepSleepMs));
-      const parsed = scrapeUsageFromText(document.body?.innerText || document.body?.textContent || '');
+      const parsed = scrapeUsageFromText(readBodyText());
       if (parsed.found) return parsed;
     }
 
-    return scrapeUsageFromText(document.body?.innerText || document.body?.textContent || '');
+    return attachRouteDiag(scrapeUsageFromText(readBodyText()));
   }
 
   /* -------------------------------------- Turn Execution */
