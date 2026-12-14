@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import readline from 'node:readline';
 import test from 'node:test';
 import { createDaemonBackend, serveAcp } from '../src/acp.mjs';
-import { normalizeWebcodexMcpUrl, sha256 } from '../src/constants.mjs';
+import { computeMonotonicStreamDelta, normalizeWebcodexMcpUrl, sha256 } from '../src/constants.mjs';
 import { createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs';
 import { TaskStore } from '../src/store.mjs';
 import {
@@ -477,4 +477,22 @@ test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReA
     rmSync(projA, { recursive: true, force: true });
     rmSync(projB, { recursive: true, force: true });
   }
+});
+
+test('streamed text equals the final text when the answer ends with an inline code span', () => {
+  const nonce = 'n0nce1234567890';
+  const tools = [{ name: 'read_files', inputSchema: { type: 'object', properties: {} } }];
+  const finalText = 'Listing: `benda`, `.agents`';
+  // Every progressive prefix the browser can stream, ending at the full answer.
+  const prefixes = ['Listing:', 'Listing: `benda`', 'Listing: `benda`, `', finalText];
+  let streamed = '';
+  for (const prefix of prefixes) {
+    const visible = stripLoopbackToolBlocks(prefix, { streaming: true, nonce, tools });
+    assert.ok(visible.startsWith(streamed), `streamed text shrank: ${JSON.stringify({ streamed, visible })}`);
+    streamed = visible;
+  }
+  const finalVisible = stripLoopbackToolBlocks(finalText, { streaming: false, nonce, tools });
+  assert.equal(streamed, finalVisible);
+  // The tail the ACP layer sends after the stream must be empty, not a lone backtick.
+  assert.equal(computeMonotonicStreamDelta(streamed, finalVisible), '');
 });

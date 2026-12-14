@@ -314,3 +314,42 @@ test('native confirmation card clicks only after the host allows, and never on d
     store.close();
   }
 });
+
+test('streamed assistant chunks and the final tail share one message id across late thoughts', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  const events = [
+    { type: 'reply_delta', delta: 'abc' },
+    { type: 'thought_delta', delta: 'late thought' },
+    { type: 'reply_delta', delta: 'def' },
+    { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'abcdef' } },
+  ];
+  const backend = fakeBackend({ events });
+  const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+  pump(handle, input);
+  try {
+    await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    handle({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+    const sess = await peer.next((m) => m.id === 2);
+    const done = handle({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: { sessionId: sess.result.sessionId, prompt: [{ type: 'text', text: 'go' }] },
+    });
+    await done;
+    const chunks = peer.lines.filter((m) => m.method === 'session/update');
+    const assistant = chunks.filter((m) => m.params.update.sessionUpdate === 'agent_message_chunk');
+    const thoughts = chunks.filter((m) => m.params.update.sessionUpdate === 'agent_thought_chunk');
+    assert.equal(assistant.length, 2);
+    assert.equal(new Set(assistant.map((m) => m.params.update.messageId)).size, 1);
+    assert.ok(assistant[0].params.update.messageId);
+    assert.equal(thoughts.length, 1);
+    assert.ok(thoughts[0].params.update.messageId);
+    assert.notEqual(thoughts[0].params.update.messageId, assistant[0].params.update.messageId);
+    assert.equal(assistant.map((m) => m.params.update.content.text).join(''), 'abcdef');
+  } finally {
+    input.end();
+  }
+});

@@ -369,10 +369,11 @@ export function stripLoopbackToolBlocks(markdownText, { streaming = false, nonce
   }
 
   if (streaming) {
+    // Hold back only an unclosed fenced block. A trailing single backtick must stay,
+    // or the final text differs from the streamed prefix and its tail repeats as a new chunk.
     const fenceCount = out.split('```').length - 1;
     const lastFence = out.lastIndexOf('```');
     if (fenceCount % 2 === 1 && lastFence !== -1) out = out.slice(0, lastFence);
-    out = out.replace(/`{1,2}$/, '');
   }
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
