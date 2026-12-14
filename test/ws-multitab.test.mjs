@@ -12,6 +12,7 @@ import { createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs
 import { TaskStore } from '../src/store.mjs';
 import {
   LoopbackWebCodexClient,
+  buildLoopbackStepNonceReminder,
   buildLoopbackToolSystemHeader,
   buildLoopbackToolReminder,
   discoverGitToplevel,
@@ -628,5 +629,133 @@ test('a symlinked path prefix still selects its exact worktree and never another
     assert.equal(selectWebCodexTarget(targets, join(link, 'alpha', 'src')).reason, 'unknown_project');
   } finally {
     rmSync(real, { recursive: true, force: true });
+  }
+});
+
+test('same-turn same-tab ReAct step emits 3-line nonce delta and falls back to full reminder after invalid envelope', async () => {
+  const singleLine = buildLoopbackStepNonceReminder({
+    nonce: 'abcdef0123456789',
+    mode: 'task',
+    projectTargets: [{ gitRoot: '/w/one', projectName: 'one' }],
+  });
+  assert.equal(singleLine.split('\n').length, 3);
+  assert.match(singleLine, /^\[Local tool protocol \| mode=task \| nonce=abcdef0123456789\]/m);
+  assert.equal(singleLine.includes('"project"'), false);
+  assert.equal(singleLine.includes('Tools:'), false);
+
+  const multiLines = buildLoopbackStepNonceReminder({
+    nonce: 'abcdef0123456789',
+    mode: 'plan',
+    projectTargets: [
+      { gitRoot: '/w/alpha', projectName: 'alpha' },
+      { gitRoot: '/w/beta', projectName: 'beta' },
+    ],
+  });
+  assert.equal(multiLines.split('\n').length, 3);
+  assert.match(multiLines, /"project":"<exact worktree path>"/);
+  assert.match(multiLines, /Mode: PLAN \(Read-Only\)/);
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new ExtensionWsHub({ token: 't', heartbeatIntervalMs: 0 });
+  wsHub.isOnline = () => true;
+  const sentPrompts = [];
+  let stepNo = 0;
+  wsHub.request = async (cmd, payload) => {
+    if (cmd !== 'SEND_TURN') return {};
+    stepNo += 1;
+    sentPrompts.push(payload.text);
+    const nonce = extractPromptNonce(payload.text);
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_step_delta'].join('/');
+    queueMicrotask(() => {
+      if (stepNo === 1) {
+        const bad = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce: 'wrong_nonce_0000', calls: [{ tool: 'read_files', arguments: { items: [{ path: 'a.txt' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: bad, conversationUrl: convUrl });
+      } else if (stepNo === 2) {
+        const good = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'a.txt' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: good, conversationUrl: convUrl });
+      } else if (stepNo === 3) {
+        const good2 = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'b.txt' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: good2, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'All done.', conversationUrl: convUrl });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const tools = Array.from({ length: 40 }, (_, i) => ({
+    name: i === 0 ? 'read_files' : `extra_tool_${i}`,
+    description: 'Sample tool description',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+  }));
+  const webcodex = {
+    resolveTargets: async () => [],
+    resolveContext: async () => ({ tools, projectRef: 'agent:c:p' }),
+    callTool: async () => ({ isError: false, output: 'ok' }),
+  };
+
+  const daemon = createDaemonServer({ token: 't', store, wsHub, webcodex, retryDelayMs: 5 });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  try {
+    // Task 1 triggers an invalid-envelope retry on step 1 -> step 2 must keep full Tools: reminder,
+    // and step 3 (after invalidEnvelopeRetries > 0) also stays on full reminder;
+    // Task 2 (clean multi-step turn) must use the 3-line nonce delta on its ReAct continuation step!
+    store.upsertSession({ sessionId: 's-delta', cwd: '/tmp', mode: 'task' });
+    daemon.coordinator.submit({ taskId: 't-err', sessionId: 's-delta', prompt: 'First turn', mode: 'task', directory: '/tmp' });
+    await daemon.coordinator.waitForIdle();
+    assert.equal(store.get('t-err').status, 'completed');
+    assert.match(sentPrompts[0], /Available tools:/);
+    assert.match(sentPrompts[1], /\[Local Tool Protocol Error\]/);
+    assert.match(sentPrompts[1], /Tools:/);
+    assert.match(sentPrompts[2], /Tools:/);
+
+    sentPrompts.length = 0;
+    stepNo = 0;
+    wsHub.request = async (cmd, payload) => {
+      if (cmd !== 'SEND_TURN') return {};
+      stepNo += 1;
+      sentPrompts.push(payload.text);
+      const nonce = extractPromptNonce(payload.text);
+      const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_step_delta'].join('/');
+      queueMicrotask(() => {
+        if (stepNo === 1) {
+          const good = [
+            '```json',
+            JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'a.txt' }] } }] } }),
+            '```',
+          ].join('\n');
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: good, conversationUrl: convUrl });
+        } else {
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Clean finish.', conversationUrl: convUrl });
+        }
+      });
+      return { accepted: true };
+    };
+
+    daemon.coordinator.submit({ taskId: 't-clean', sessionId: 's-delta', prompt: 'Second turn', mode: 'task', directory: '/tmp' });
+    await daemon.coordinator.waitForIdle();
+    assert.equal(store.get('t-clean').status, 'completed');
+    assert.equal(sentPrompts.length, 2);
+    // Turn boundary (sentPrompts[0]) includes full Tools: reminder; continuation step (sentPrompts[1]) uses 3-line delta!
+    assert.match(sentPrompts[0], /Tools:/);
+    assert.equal(sentPrompts[1].includes('Tools:'), false);
+    assert.equal(sentPrompts[1].includes('extra_tool_39'), false);
+    assert.match(sentPrompts[1], /\[Local WebCodex Tool Results\]/);
+    assert.match(sentPrompts[1], /\[Local tool protocol \| mode=task \| nonce=/);
+  } finally {
+    await endpoint.close();
+    store.close();
   }
 });

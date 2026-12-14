@@ -71,6 +71,7 @@ import { SessionMcpRegistry } from './mcp-stdio.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
   LoopbackWebCodexClient,
+  buildLoopbackStepNonceReminder,
   buildLoopbackToolReminder,
   buildLoopbackToolSystemHeader,
   inspectInvalidToolEnvelope,
@@ -1799,18 +1800,25 @@ export class WebTaskCoordinator {
           stepNewChat = true;
         } else {
           stepNewChat = false;
+          const stepReminder = invalidEnvelopeRetries === 0
+            ? buildLoopbackStepNonceReminder({
+                nonce: toolNonce,
+                mode: initialTask.mode,
+                projectTargets: wcProjectTargets,
+              })
+            : buildLoopbackToolReminder({
+                tools: loopbackTools,
+                projectRef: loopbackProjectRef,
+                nonce: toolNonce,
+                mode: initialTask.mode,
+                hostTools: hostToolNames,
+                projectTargets: wcProjectTargets,
+              });
           stepPrompt = [
             '[Local WebCodex Tool Results]',
             batchRes.formattedBatch,
             ...(guard.triggered ? [guard.directive] : []),
-            buildLoopbackToolReminder({
-              tools: loopbackTools,
-              projectRef: loopbackProjectRef,
-              nonce: toolNonce,
-              mode: initialTask.mode,
-              hostTools: hostToolNames,
-              projectTargets: wcProjectTargets,
-            }),
+            stepReminder,
             'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
           ].join('\n\n');
         }

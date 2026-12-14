@@ -499,6 +499,24 @@ export function formatProjectTargetGuide(projectTargets = []) {
   ];
 }
 
+export function buildLoopbackStepNonceReminder({ nonce = '', mode = 'task', projectTargets = [] } = {}) {
+  const multiTarget = Array.isArray(projectTargets) && projectTargets.some((t) => t && typeof t.gitRoot === 'string');
+  const multiWorktree = Array.isArray(projectTargets) && projectTargets.filter((t) => t && typeof t.gitRoot === 'string').length > 1;
+  const callShape = multiWorktree
+    ? `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","project":"<exact worktree path>","arguments":{...}}]}}`
+    : `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`;
+  const scopeLine = mode === 'plan'
+    ? 'Mode: PLAN (Read-Only) — inspect freely, do NOT call mutating tools.'
+    : (multiTarget && multiWorktree
+        ? 'Use only the tools and exact `"project":"<worktree path>"` targets listed earlier in this tab.'
+        : 'Use only the tools listed earlier in this tab.');
+  return [
+    `[Local tool protocol | mode=${mode} | nonce=${nonce || '(missing)'}]`,
+    `To call local tools, emit one fenced \`\`\`json object with only "${TOOL_CALL_ENVELOPE_KEY}" and stop: ${callShape}`,
+    scopeLine,
+  ].join('\n');
+}
+
 export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [], projectTargets = [] } = {}) {
   const sigs = tools.slice(0, MAX_PROMPT_TOOL_SIGNATURES).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
   const modeLine = mode === 'plan'

@@ -7,6 +7,7 @@ import { sanitizeToolOutputForWeb } from './webcodex.mjs';
 export const MCP_STDIO_PROTOCOL_VERSION = '2025-06-18';
 export const MAX_MCP_SERVERS_PER_SESSION = 4;
 export const MAX_MCP_TOOLS_PER_SESSION = 64;
+export const DISCOVERY_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_STDERR_CHARS = 2_000;
 const SUPPORTED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -126,12 +127,22 @@ function extractMcpToolOutput(result, toolName = 'tool') {
 }
 
 class StdioMcpClient {
-  constructor({ name, command, args, env, log = () => {} }) {
+  constructor({
+    name,
+    command,
+    args,
+    env,
+    log = () => {},
+    discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS,
+    requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  }) {
     this.name = name;
     this.command = command;
     this.args = args;
     this.env = env;
     this.log = log;
+    this.discoveryTimeoutMs = discoveryTimeoutMs;
+    this.requestTimeoutMs = requestTimeoutMs;
     this.child = null;
     this.rl = null;
     this.pending = new Map();
@@ -203,7 +214,7 @@ class StdioMcpClient {
     }
   }
 
-  request(method, params, { signal } = {}) {
+  request(method, params, { signal, timeoutMs = this.requestTimeoutMs } = {}) {
     if (this.closed) return Promise.reject(new McpStdioError(`MCP server "${this.name}" is not running.`));
     this.start();
     const id = ++this.nextId;
@@ -217,7 +228,7 @@ class StdioMcpClient {
         this.pending.delete(id);
         signal?.removeEventListener?.('abort', onAbort);
         reject(new McpStdioError(`MCP server "${this.name}" did not answer "${method}" in time.`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       if (signal?.aborted) {
         clearTimeout(timer);
@@ -241,7 +252,7 @@ class StdioMcpClient {
       protocolVersion: MCP_STDIO_PROTOCOL_VERSION,
       capabilities: {},
       clientInfo: { name: PACKAGE_NAME, version: PACKAGE_VERSION },
-    }, { signal });
+    }, { signal, timeoutMs: this.discoveryTimeoutMs });
     this.notify('notifications/initialized', {});
   }
 
@@ -249,7 +260,7 @@ class StdioMcpClient {
     const tools = [];
     let cursor;
     do {
-      const page = await this.request('tools/list', cursor === undefined ? {} : { cursor }, { signal });
+      const page = await this.request('tools/list', cursor === undefined ? {} : { cursor }, { signal, timeoutMs: this.discoveryTimeoutMs });
       if (Array.isArray(page?.tools)) tools.push(...page.tools);
       cursor = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : undefined;
     } while (cursor !== undefined && tools.length < MAX_MCP_TOOLS_PER_SESSION);
@@ -279,8 +290,13 @@ class StdioMcpClient {
 // Holds per-session host MCP servers in memory only. Descriptors can carry host credentials
 // (e.g. T3_ACP_MCP_AUTHORIZATION), so they never reach SQLite, prompts, or log files.
 export class SessionMcpRegistry {
-  constructor({ log = () => {}, createClient = (options) => new StdioMcpClient({ ...options, log }) } = {}) {
+  constructor({
+    log = () => {},
+    discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS,
+    createClient = (options) => new StdioMcpClient({ discoveryTimeoutMs, ...options, log }),
+  } = {}) {
     this.log = log;
+    this.discoveryTimeoutMs = discoveryTimeoutMs;
     this.createClient = createClient;
     this.sessions = new Map();
   }
@@ -308,8 +324,9 @@ export class SessionMcpRegistry {
     const owners = new Map();
     for (const server of state.servers) {
       if (tools.length >= MAX_MCP_TOOLS_PER_SESSION) break;
+      let client = state.clients.get(server.name);
+      const createdHere = !client;
       try {
-        let client = state.clients.get(server.name);
         if (!client) {
           client = this.createClient(server);
           state.clients.set(server.name, client);
@@ -334,6 +351,10 @@ export class SessionMcpRegistry {
           });
         }
       } catch (error) {
+        if (createdHere && client) {
+          state.clients.delete(server.name);
+          try { client.close(); } catch {}
+        }
         this.log({ event: 'session_mcp_unavailable', server: server.name, detail: String(error?.message || error).slice(0, 200) });
       }
     }

@@ -477,7 +477,8 @@ function executeBuiltinEditFiles(args, { cwd, roots }) {
       const { resolved, baseRoot } = resolveConfinedPath(rawPath, { cwd, roots, mustExist: true });
       const currentBuf = readFileSync(resolved);
       const currentRev = fileRevision(currentBuf);
-      if (typeof opItem.expected_read_revision === 'string' && opItem.expected_read_revision.trim()) {
+      const hasExpectedRevision = typeof opItem.expected_read_revision === 'string' && opItem.expected_read_revision.trim().length > 0;
+      if (hasExpectedRevision) {
         if (opItem.expected_read_revision.trim() !== currentRev) {
           throw new Error(
             `Revision mismatch on ${rawPath}: expected ${opItem.expected_read_revision.trim()}, actual ${currentRev}. Re-read the file first.`,
@@ -487,14 +488,30 @@ function executeBuiltinEditFiles(args, { cwd, roots }) {
       const currentText = currentBuf.toString('utf8');
       let nextText;
       if (typeof opItem.old_text === 'string') {
-        if (!currentText.includes(opItem.old_text)) {
+        if (opItem.old_text.length === 0) {
+          throw new Error(`old_text on ${rawPath} must be non-empty.`);
+        }
+        const occurrences = currentText.split(opItem.old_text).length - 1;
+        if (occurrences === 0) {
           throw new Error(`old_text not found in ${rawPath}.`);
         }
-        nextText = currentText.replace(opItem.old_text, typeof opItem.new_text === 'string' ? opItem.new_text : '');
+        if (occurrences > 1) {
+          throw new Error(
+            `Ambiguous old_text in ${rawPath}: matched ${occurrences} locations. Include more surrounding context lines.`,
+          );
+        }
+        const matchIdx = currentText.indexOf(opItem.old_text);
+        const replacement = typeof opItem.new_text === 'string' ? opItem.new_text : '';
+        nextText = `${currentText.slice(0, matchIdx)}${replacement}${currentText.slice(matchIdx + opItem.old_text.length)}`;
       } else if (typeof opItem.content === 'string') {
+        if (!hasExpectedRevision) {
+          throw new Error(
+            `Full-file replace on ${rawPath} without \`old_text\` requires \`expected_read_revision\`. Read the file first.`,
+          );
+        }
         nextText = opItem.content;
       } else {
-        throw new Error(`replace on ${rawPath} requires \`old_text\` + \`new_text\` or full \`content\`.`);
+        throw new Error(`replace on ${rawPath} requires \`old_text\` + \`new_text\` or full \`content\` + \`expected_read_revision\`.`);
       }
       writeFileSync(resolved, nextText, 'utf8');
       summaries.push(`updated ${relative(baseRoot, resolved) || resolved} (read_revision=${fileRevision(nextText)})`);

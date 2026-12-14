@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  DISCOVERY_TIMEOUT_MS,
   SessionMcpRegistry,
   normalizeMcpServers,
   qualifyToolName,
@@ -167,6 +168,43 @@ test('replacing or closing a session stops its MCP child processes cleanly', asy
     assert.equal(clients.length, 2);
     registry.closeSession('s');
     assert.equal(clients[1].closed, true);
+  } finally {
+    registry.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SessionMcpRegistry bounds startup handshake to DISCOVERY_TIMEOUT_MS, closes hung child processes, and keeps healthy sibling servers', async () => {
+  assert.equal(DISCOVERY_TIMEOUT_MS, 5_000);
+  const { dir, file } = fakeServerDir();
+  const hungFile = join(dir, 'hung-server.mjs');
+  writeFileSync(hungFile, 'process.stdin.resume();\n');
+
+  const logs = [];
+  const registry = new SessionMcpRegistry({
+    discoveryTimeoutMs: 80,
+    log: (entry) => logs.push(entry),
+  });
+  try {
+    registry.setServers('s-timeout', [
+      { name: 'hung-mcp', command: process.execPath, args: [hungFile] },
+      { name: 't3-code', command: process.execPath, args: [file] },
+    ]);
+    const startedAt = Date.now();
+    const tools = await registry.listTools('s-timeout');
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.ok(elapsedMs < 2_500, `Expected fast discovery fallback, took ${elapsedMs}ms`);
+    assert.deepEqual(tools.map((t) => t.name), [
+      't3-code__thread_list',
+      't3-code__preview_snapshot',
+      't3-code__fail',
+    ]);
+    assert.equal(logs.some((e) => e.event === 'session_mcp_unavailable' && e.server === 'hung-mcp'), true);
+    // Hung client must be evicted and closed rather than leaking inside state.clients.
+    const internalClients = registry.sessions.get('s-timeout')?.clients;
+    assert.equal(internalClients?.has('hung-mcp'), false);
+    assert.equal(internalClients?.has('t3-code'), true);
   } finally {
     registry.closeAll();
     rmSync(dir, { recursive: true, force: true });

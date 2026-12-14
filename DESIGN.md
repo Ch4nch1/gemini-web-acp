@@ -23,9 +23,9 @@
 | `src/ws-hub.mjs`（零依赖 Node 24 RFC 6455 `/ws/extension` + `Origin` 校验） | K；M | 替代高频 HTTP 轮询，且拒绝任意非 `chrome-extension://` 网页跨域连接 |
 | `src/browser.mjs`（受管独立 `--user-data-dir`、PGID 三重归属校验、`open -g -j` 零抢焦点） | K；M | 物理隔离日常浏览器，杜绝误杀外部浏览器进程或打断前台输入焦点 |
 | `src/store.mjs`（`node:sqlite` WAL 会话/任务台账、幂等 `prompt_hash`、原地平滑迁移、单事务 `forkSession`） | M；O `#40169` | 零外部依赖持久化 `sessionId <-> conversation_url`、崩溃恢复 `attention_required` 与原子分叉 |
-| `src/webcodex.mjs`（`127.0.0.1` WebCodex 按 `cwd` 自动发现/拉起、多 Worktree 精确路由） | W | 已安装 WebCodex 时提供 8 个带乐观锁与 `observe_jobs` 的成熟本地工具 |
-| `src/builtin-tools.mjs`（内置 Node 24 零依赖 4 工作区工具 + `ask_user` + `update_plan`） | A；W | 未安装外部 `webcodex` 时保证单仓 Release 开箱即用，并承载标准 ACP 表单问答与计划结构校验 |
-| `src/mcp-stdio.mjs`（会话级内存态宿主 Stdio MCP 桥 + 截图块回传） | H；A | 原样直通 T3 Code 等宿主下发的 stdio `mcpServers` 与预览截图，凭据不落盘 SQLite |
+| `src/webcodex.mjs`（`127.0.0.1` WebCodex 按 `cwd` 自动发现/拉起、多 Worktree 精确路由、同轮同页签 3 行 `nonce` 续步头） | W；M | 已安装 WebCodex 时提供 8 个带乐观锁与 `observe_jobs` 的成熟本地工具，并消除同页签 ReAct 续步重复注入完整工具表的上下文膨胀 |
+| `src/builtin-tools.mjs`（内置 Node 24 零依赖 4 工作区工具 + 多处命中硬拒绝与整文件覆写锁 + `ask_user` + `update_plan`） | A；W | 未安装外部 `webcodex` 时保证单仓 Release 开箱即用，杜绝 `old_text` 多处命中静默误改第 1 处或无证据整文件盲覆写，并承载标准 ACP 表单问答与计划结构校验 |
+| `src/mcp-stdio.mjs`（会话级内存态宿主 Stdio MCP 桥 + `5s` 启动发现超时与僵尸进程回收 + 截图块回传） | H；A | 原样直通 T3 Code 等宿主下发的 stdio `mcpServers` 与预览截图，区分 `5s` 握手发现窗口与 `60s` 执行窗口且凭据不落盘 SQLite |
 | `src/harness.mjs`（只读并发批处理、24K 弹性预算、死循环熔断、五段式压缩 + 70%/30% 切分、主动换页） | O；G；Z | 控制 Web 提示词膨胀、阻断无进展重复读文件循环，并在换页/压缩时保留结构化任务记忆 |
 | `src/daemon.mjs`（多会话并发 Fiber、10s 闪断恢复、临时页签 `/compact`、`session/fork`、权限/表单挂起池） | K；O；A；M | 无沙箱常驻协调核，使短生命周期 `cli.mjs acp` 跨连接共享多页签池且不触发宿主沙箱 `spawn EPERM` |
 | `src/acp.mjs`（ACP v1 全生命周期、嵌套 `request_permission`、`compaction_update`、`session/fork`、`elicitation/create`、`plan`、`EPIPE` 收敛） | A；H；M | 标准 ACP v1 极薄协议层，按 `clientCapabilities` 动态协商宿主高级能力并在管道断开时立即取消后台生成 |

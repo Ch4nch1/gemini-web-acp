@@ -601,6 +601,44 @@ test('Phase 4: Built-in zero-dep workspace tools enforce root confinement + sha2
     }, { cwd: root, roots: [root] });
     assert.equal(validEdit.isError, false);
 
+    // Ambiguous multi-match old_text must fail loudly without mutating the first occurrence,
+    // literal $-patterns in new_text must not expand, and full-content replace without old_text
+    // must require expected_read_revision.
+    await executeBuiltinWorkspaceTool('edit_project_files', {
+      operations: [{ op: 'create', path: 'src/dup.js', content: 'const x = 1;\nconst y = 1;\n' }],
+    }, { cwd: root, roots: [root] });
+    const ambigEdit = await executeBuiltinWorkspaceTool('edit_project_files', {
+      operations: [{ op: 'replace', path: 'src/dup.js', old_text: '= 1;', new_text: '= 2;' }],
+    }, { cwd: root, roots: [root] });
+    assert.equal(ambigEdit.isError, true);
+    assert.match(ambigEdit.output, /Ambiguous old_text.*matched 2 locations/);
+    assert.equal(readFileSync(join(root, 'src/dup.js'), 'utf8'), 'const x = 1;\nconst y = 1;\n');
+
+    const blindFullOverwrite = await executeBuiltinWorkspaceTool('edit_project_files', {
+      operations: [{ op: 'replace', path: 'src/dup.js', content: 'clobbered\n' }],
+    }, { cwd: root, roots: [root] });
+    assert.equal(blindFullOverwrite.isError, true);
+    assert.match(blindFullOverwrite.output, /requires `expected_read_revision`/);
+
+    const dupRead = await executeBuiltinWorkspaceTool('read_files', {
+      items: [{ path: 'src/dup.js' }],
+    }, { cwd: root, roots: [root] });
+    const dupRev = dupRead.output.match(/read_revision=(sha256:[a-f0-9]{64})/)[1];
+
+    const ds = String.fromCharCode(36);
+    const dollarPayload = 'const y = "' + ds + '& ' + ds + ds + '19.99";';
+    const literalDollarEdit = await executeBuiltinWorkspaceTool('edit_project_files', {
+      operations: [{
+        op: 'replace',
+        path: 'src/dup.js',
+        old_text: 'const y = 1;',
+        new_text: dollarPayload,
+        expected_read_revision: dupRev,
+      }],
+    }, { cwd: root, roots: [root] });
+    assert.equal(literalDollarEdit.isError, false);
+    assert.equal(readFileSync(join(root, 'src/dup.js'), 'utf8'), 'const x = 1;\n' + dollarPayload + '\n');
+
     const searchRes = await executeBuiltinWorkspaceTool('search_project_texts', {
       query: 'v = 2',
     }, { cwd: root, roots: [root] });
