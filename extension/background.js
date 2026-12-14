@@ -102,6 +102,7 @@
                 conversationUrl: tab.url || item.conversationUrl || null,
                 activeTurnId: item.activeTurnId || null,
                 generating: Boolean(item.generating),
+                allowUrlMigration: false,
                 updatedAt: Date.now(),
               };
               sessionTabs.set(item.sessionId, rec);
@@ -474,6 +475,10 @@
             await chrome.tabs.update(liveTab.id, { url: conversationUrl, active: true });
             await waitForTabComplete(liveTab.id);
             existing.conversationUrl = conversationUrl;
+          } else if (!newChat && !conversationUrl && parseConversationId(liveTab.url)) {
+            await chrome.tabs.update(liveTab.id, { url: appHomeUrl, active: true });
+            await waitForTabComplete(liveTab.id);
+            existing.conversationUrl = appHomeUrl;
           }
           existing.updatedAt = Date.now();
           await persistPoolToSessionStorage();
@@ -510,6 +515,7 @@
       conversationUrl: desiredUrl,
       activeTurnId: null,
       generating: false,
+      allowUrlMigration: false,
       updatedAt: Date.now(),
     };
     sessionTabs.set(sessionId, record);
@@ -581,6 +587,7 @@
             conversationUrl: payload.conversationUrl || null,
             newChat: Boolean(payload.newChat),
           });
+          rec.allowUrlMigration = Boolean(payload.newChat || !parseConversationId(payload.conversationUrl || rec.conversationUrl || ''));
           rec.activeTurnId = turnId;
           rec.generating = true;
           rec.updatedAt = Date.now();
@@ -606,6 +613,7 @@
           if (rec && rec.activeTurnId === turnId) {
             rec.generating = false;
             rec.activeTurnId = null;
+            rec.allowUrlMigration = false;
           }
           throw err;
         }
@@ -637,6 +645,7 @@
         }
         rec.generating = false;
         rec.activeTurnId = null;
+        rec.allowUrlMigration = false;
         releaseSendMutex(payload.turnId);
         await persistPoolToSessionStorage();
         const res = await sendTabMessageWithRetry(rec.tabId, {
@@ -772,6 +781,7 @@
           if (rec && (!evt.turnId || !rec.activeTurnId || rec.activeTurnId === evt.turnId)) {
             rec.generating = false;
             rec.activeTurnId = null;
+            rec.allowUrlMigration = false;
             if (evt.conversationUrl && parseConversationId(evt.conversationUrl)) {
               rec.conversationUrl = evt.conversationUrl;
             }
@@ -812,8 +822,9 @@
 
       const cleanUrl = `https://gemini.google.com/app/${convId}`;
       const rec = sessionTabs.get(sessionId);
-      if (rec && rec.conversationUrl !== cleanUrl) {
+      if (rec?.generating && rec.activeTurnId && rec.allowUrlMigration && rec.conversationUrl !== cleanUrl) {
         rec.conversationUrl = cleanUrl;
+        rec.allowUrlMigration = false;
         rec.updatedAt = Date.now();
         void persistPoolToSessionStorage();
         wsSend({

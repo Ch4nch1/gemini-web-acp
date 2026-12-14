@@ -13,6 +13,7 @@ import { TaskStore } from '../src/store.mjs';
 import {
   LoopbackWebCodexClient,
   buildLoopbackToolSystemHeader,
+  buildLoopbackToolReminder,
   discoverGitToplevel,
   inspectInvalidToolEnvelope,
   parseLoopbackToolCalls,
@@ -56,6 +57,20 @@ function createRpcPeer(acpInput, acpOutput) {
     },
   };
 }
+
+test('non-Git parent has no project and all tools appear in prompts', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'gwa-parent-'));
+  try {
+    assert.equal(discoverGitToplevel(parent), null);
+    assert.equal(resolveWebCodexProjectTarget(parent), null);
+    const tools = Array.from({ length: 72 }, (_, i) => ({ name: `tool_${i}`, inputSchema: { type: 'object', properties: {} } }));
+    const hostTools = Array.from({ length: 64 }, (_, i) => `host_${i}`);
+    for (const prompt of [buildLoopbackToolSystemHeader({ cwd: parent, sid: 's', tools, hostTools }), buildLoopbackToolReminder({ tools, hostTools })]) {
+      for (const tool of tools) assert.ok(prompt.includes(tool.name), tool.name);
+      for (const tool of hostTools) assert.ok(prompt.includes(tool), tool);
+    }
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
 
 function extractPromptNonce(text) {
   const m1 = String(text || '').match(/Call nonce for this prompt:\s*([a-zA-Z0-9_-]+)/);

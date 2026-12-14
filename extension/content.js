@@ -1186,11 +1186,14 @@
       const href = (node.getAttribute('href') || '').trim();
       const label = normText(childrenToMd(node, depth));
       if (/^https?:\/\//i.test(href)) {
-        const unwrapped = unwrapMangledWebCodeUrl(href);
+        const unwrapped = unwrapGoogleWrappedUrl(href);
         if (unwrapped) {
-          if (label && label.startsWith('`') && label.endsWith('`')) return label;
-          return `[${label || unwrapped}](${unwrapped})`;
+          if (unwrapped.kind === 'code' && label && label.startsWith('`') && label.endsWith('`')) return label;
+          return `[${label || unwrapped.target}](${unwrapped.target})`;
         }
+        return `[${label || href}](${href})`;
+      }
+      if (isSafeCustomSchemeUri(href)) {
         return `[${label || href}](${href})`;
       }
       return label;
@@ -1301,43 +1304,143 @@
     /\.(mjs|cjs|js|ts|tsx|jsx|py|rs|go|java|kt|swift|c|cc|cpp|cxx|h|hpp|cs|rb|php|lua|sh|zsh|ps1|toml|yaml|yml|json|jsonc|jsonl|sql|proto|md|mdc|html|css|scss|vue|svelte)(?:(?:#L?|:)\d+(?:-L?\d+)?(?:C\d+)?)?$/i;
   const STRICT_NON_TLD_CODE_HOST_RE =
     /^[a-zA-Z0-9_-]+\.(mjs|cjs|js|ts|tsx|jsx|py|rs|go|java|kt|swift|c|cc|cpp|cxx|h|hpp|cs|rb|lua|toml|yaml|yml|json|jsonc|jsonl|sql|proto|vue|svelte)(?:(?:#L?|:)\d+(?:-L?\d+)?)?$/i;
+  const UNSAFE_OR_WEB_SCHEMES = new Set([
+    'http',
+    'https',
+    'javascript',
+    'data',
+    'vbscript',
+    'blob',
+    'about',
+    'chrome',
+    'chrome-extension',
+  ]);
+  const GOOGLE_WRAPPER_HOST_RE = /^(?:www\.)?google\.(?:com|[a-z]{2,3}(?:\.[a-z]{2})?)$/i;
+  const GOOGLE_OUTER_PARAM_RE =
+    /&(?:sa|sntz|usg|ust|ved|hl|gl|udm|tbm|sca_esv|source|ei|oq|gs_lp|sclient|bih|biw)=/i;
 
-  function unwrapMangledWebCodeUrl(rawHref) {
+  function isSafeCustomSchemeUri(rawHref) {
     const s = String(rawHref || '').trim();
-    if (!/^https?:\/\//i.test(s)) return '';
-    try {
-      const u = new URL(s);
+    if (!s || /\s/.test(s)) return false;
+    const m = s.match(/^([a-zA-Z][a-zA-Z0-9+.-]{1,31}):\/\/\S+$/);
+    if (!m) return false;
+    return !UNSAFE_OR_WEB_SCHEMES.has(m[1].toLowerCase());
+  }
+
+  function extractGoogleQueryCandidate(u) {
+    const rawSearch = String(u.search || '');
+    const rawKeyMatch = rawSearch.match(/(?:^\?|&)(?:q|url)=([^]*)$/);
+    if (rawKeyMatch) {
+      let rest = rawKeyMatch[1];
+      const hasLiteralScheme = /^[a-zA-Z][a-zA-Z0-9+.-]{1,31}:\/\//.test(rest);
+      const hasEncodedScheme = /^[a-zA-Z][a-zA-Z0-9+.-]{1,31}%3A%2F%2F/i.test(rest);
+      if (hasLiteralScheme) {
+        const outerIdx = rest.search(GOOGLE_OUTER_PARAM_RE);
+        const includeHash = outerIdx === -1 && u.hash ? u.hash : '';
+        if (outerIdx !== -1) rest = rest.slice(0, outerIdx);
+        const rawFull = `${rest}${includeHash}`;
+        try {
+          return decodeURIComponent(rawFull).trim();
+        } catch {
+          return rawFull.trim();
+        }
+      }
+      if (hasEncodedScheme) {
+        const ampIdx = rest.indexOf('&');
+        const token = ampIdx === -1 ? rest : rest.slice(0, ampIdx);
+        try {
+          return decodeURIComponent(token).trim();
+        } catch {
+          return token.trim();
+        }
+      }
+    }
+    return (u.searchParams.get('q') || u.searchParams.get('url') || '').trim();
+  }
+
+  function classifyInnerLinkCandidate(rawCand) {
+    const cand = String(rawCand || '').replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (!cand || /\s/.test(cand)) return null;
+
+    if (/^https?:\/\//i.test(cand)) {
+      const strippedScheme = cand.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const slashIdx = strippedScheme.indexOf('/');
+      const hostPart = slashIdx === -1 ? strippedScheme : strippedScheme.slice(0, slashIdx);
+      if (!hostPart.includes('.') && slashIdx !== -1 && CODE_HREF_EXT_RE.test(strippedScheme)) {
+        return { target: strippedScheme, kind: 'code' };
+      }
+      if (slashIdx === -1 && STRICT_NON_TLD_CODE_HOST_RE.test(hostPart)) {
+        return { target: strippedScheme, kind: 'code' };
+      }
+      try {
+        const parsed = new URL(cand);
+        const hn = parsed.hostname.toLowerCase();
+        if (
+          !hn ||
+          hn.includes('+') ||
+          (!hn.includes('.') && hn !== 'localhost' && !/^\d+\.\d+\.\d+\.\d+$/.test(hn) && !hn.startsWith('['))
+        ) {
+          return null;
+        }
+        return { target: cand, kind: 'http' };
+      } catch {
+        return null;
+      }
+    }
+
+    if (isSafeCustomSchemeUri(cand)) {
+      return { target: cand, kind: 'custom_uri' };
+    }
+
+    if (!cand.includes('://') && !cand.startsWith('//') && CODE_HREF_EXT_RE.test(cand)) {
+      return { target: cand, kind: 'code' };
+    }
+    return null;
+  }
+
+  function unwrapGoogleWrappedUrl(rawHref) {
+    let current = String(rawHref || '').trim();
+    if (!/^https?:\/\//i.test(current)) return null;
+    let unwrapped = null;
+
+    for (let depth = 0; depth < 3; depth += 1) {
+      let u;
+      try {
+        u = new URL(current);
+      } catch {
+        break;
+      }
       const host = u.hostname.toLowerCase();
-      let cand = '';
-      if ((host === 'www.google.com' || host === 'google.com') && (u.pathname === '/search' || u.pathname === '/url')) {
-        cand = (u.searchParams.get('q') || u.searchParams.get('url') || '').trim();
-      } else if (host === 'gemini.google.com') {
+      if (GOOGLE_WRAPPER_HOST_RE.test(host) && (u.pathname === '/search' || u.pathname === '/url')) {
+        const cand = extractGoogleQueryCandidate(u);
+        const classified = classifyInnerLinkCandidate(cand);
+        if (!classified) break;
+        unwrapped = { target: classified.target, kind: classified.kind };
+        if (classified.kind === 'http') {
+          current = classified.target;
+          continue;
+        }
+        return unwrapped;
+      }
+      if (host === 'gemini.google.com') {
         const rawPath = `${u.pathname}${u.hash || ''}`.replace(/^\/+/, '');
         if (!/^(?:app|usage|settings|gems|updates|download|share)(?:\/[a-zA-Z0-9_-]{6,})?\/?$/i.test(rawPath)) {
-          cand = rawPath.replace(/^app\//i, '');
+          let cand = rawPath.replace(/^app\//i, '');
+          try { cand = decodeURIComponent(cand); } catch {}
+          const classified = classifyInnerLinkCandidate(cand);
+          if (classified?.kind === 'code') {
+            return { target: classified.target, kind: 'code' };
+          }
         }
       }
-      if (!cand) return '';
-      try { cand = decodeURIComponent(cand); } catch {}
-      cand = cand.replace(/^['"`]+|['"`]+$/g, '').trim();
-      if (/^https?:\/\//i.test(cand)) {
-        const strippedScheme = cand.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-        const slashIdx = strippedScheme.indexOf('/');
-        const hostPart = slashIdx === -1 ? strippedScheme : strippedScheme.slice(0, slashIdx);
-        if (!hostPart.includes('.') && slashIdx !== -1) {
-          cand = strippedScheme;
-        } else if ( slashIdx === -1 && STRICT_NON_TLD_CODE_HOST_RE.test(hostPart)) {
-          cand = strippedScheme;
-        } else {
-          return '';
-        }
-      }
-      if (!cand || /^https?:\/\//i.test(cand) || cand.startsWith('//') || /\s/.test(cand)) return '';
-      if (!CODE_HREF_EXT_RE.test(cand)) return '';
-      return cand;
-    } catch {
-      return '';
+      break;
     }
+    return unwrapped;
+  }
+
+  function unwrapMangledWebCodeUrl(rawHref) {
+    const res = unwrapGoogleWrappedUrl(rawHref);
+    return res?.kind === 'code' ? res.target : '';
   }
 
   function hasUnclosedFence(md) {
@@ -1356,7 +1459,7 @@
       .filter(Boolean)
       .join('\n\n');
 
-    // Append deduplicated Google Search footnote / carousel citation links (skipping mangled local code links)
+    // Append deduplicated Google Search footnote / carousel citation links (skipping mangled local code & custom deep links)
     const linksInMd = new Set();
     const linkRe = /https?:\/\/[^\s)]+/g;
     let m;
@@ -1367,8 +1470,12 @@
       'source-footnote a[href^="http"], sources-carousel a[href^="http"], .citation-chip a[href^="http"], [data-test-id*="source"] a[href^="http"]',
     );
     for (const a of sourceLinks) {
-      const href = a.getAttribute('href');
-      if (!href || linksInMd.has(href) || unwrapMangledWebCodeUrl(href)) continue;
+      const rawHref = a.getAttribute('href');
+      if (!rawHref) continue;
+      const unwrapped = unwrapGoogleWrappedUrl(rawHref);
+      if (unwrapped?.kind === 'code' || unwrapped?.kind === 'custom_uri') continue;
+      const href = unwrapped?.kind === 'http' ? unwrapped.target : rawHref;
+      if (linksInMd.has(href)) continue;
       linksInMd.add(href);
       const title = normText(a.textContent) || href;
       extraSources.push(`- [${title}](${href})`);
@@ -2097,6 +2204,8 @@
     countAttachmentPreviews,
     hasUploadSpinner,
     attachImages,
+    isSafeCustomSchemeUri,
+    unwrapGoogleWrappedUrl,
     unwrapMangledWebCodeUrl,
     hasUnclosedFence,
     extractTableMarkdown,

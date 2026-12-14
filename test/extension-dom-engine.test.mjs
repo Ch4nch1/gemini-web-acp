@@ -5,6 +5,20 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { computeMonotonicStreamDelta, extensionDir } from '../src/constants.mjs';
 
+test('Google wrappers preserve custom and HTTP targets and ordinary searches', () => {
+  const { dom } = loadContentEngine();
+  const target = 't3-thread://open/command%3Amcp?x=1&y=2#part';
+  const wrapped = 'https://www.google.com/search?q=' + encodeURI(target);
+  const http = 'https://example.org/a?x=1&y=2#part';
+  assert.equal(dom.unwrapGoogleWrappedUrl(wrapped).target, target);
+  assert.equal(dom.unwrapGoogleWrappedUrl('https://www.google.com/search?q=' + encodeURI(http)).target, http);
+  for (const query of ['Effect+TS+Stream', 'WebCodex', 'node:sqlite+transactions']) {
+    assert.equal(dom.unwrapGoogleWrappedUrl('https://www.google.com/search?q=' + query), null);
+  }
+  assert.equal(dom.domToMarkdown(h('a', { href: target }, ['Open'])), `[Open](${target})`);
+  assert.equal(dom.domToMarkdown(h('a', { href: 'javascript:alert(1)' }, ['Bad'])), 'Bad');
+});
+
 /* ------------------------------------------- Minimal Zero-Dep DOM Mock */
 
 class MockTextNode {
@@ -691,6 +705,14 @@ test('Background worker hot-reinjects content scripts, guards last-tab browser e
   const bgCode = readFileSync(join(extensionDir(), 'background.js'), 'utf8');
   vm.runInNewContext(bgCode, sandbox, { filename: 'background.js' });
   const bg = sandbox.GeminiWebAcpBackground;
+
+  bg.sessionTabs.set('unbound', { sessionId: 'unbound', tabId: 10, conversationUrl: null, generating: false, activeTurnId: null });
+  bg.tabSessions.set(10, 'unbound');
+  bg.managedTabIds.add(10);
+  await bg.ensureSessionTab({ sessionId: 'unbound' });
+  assert.equal(tabs.get(10).url, 'https://gemini.google.com/app');
+  tabs.get(10).url = ['https:', '', 'gemini.google.com', 'app', 'oldchat123'].join('/');
+  bg.sessionTabs.delete('unbound');
 
   // 1) Hot reinjection when tab 10 existed prior to extension load
   const pingRes = await bg.sendTabMessageWithRetry(10, { type: 'GWA_PING' }, {

@@ -271,18 +271,20 @@ export class WebTaskCoordinator {
     if (!isPlainObject(evt)) return;
 
     if (evt.type === 'TAB_URL_MIGRATED' && evt.sessionId && evt.conversationUrl) {
+      const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+      if (!waiter || waiter.sessionId !== evt.sessionId || waiter.allowUrlMigration !== true) {
+        return;
+      }
+      waiter.allowUrlMigration = false;
       this.store.bindSessionConversation(evt.sessionId, {
         conversationUrl: evt.conversationUrl,
         tabId: evt.tabId ?? null,
         windowTitle: evt.title ?? null,
       });
-      if (evt.turnId && this.turnWaiters.has(evt.turnId)) {
-        const { taskId } = this.turnWaiters.get(evt.turnId);
-        this.store.updateTaskMeta(taskId, {
-          conversationUrl: evt.conversationUrl,
-          windowTitle: evt.title ?? null,
-        });
-      }
+      this.store.updateTaskMeta(waiter.taskId, {
+        conversationUrl: evt.conversationUrl,
+        windowTitle: evt.title ?? null,
+      });
       return;
     }
 
@@ -663,9 +665,13 @@ export class WebTaskCoordinator {
       }, timeoutMs);
       timer.unref?.();
 
+      const allowUrlMigration = Boolean(
+        newChat || !conversationUrl || !/\/app\/[a-zA-Z0-9_-]{6,}/.test(String(conversationUrl)),
+      );
       this.turnWaiters.set(turnId, {
         taskId,
         sessionId: sessionId || taskId,
+        allowUrlMigration,
         onDelta: (evt) => {
           const fullRaw = typeof evt.fullText === 'string' ? evt.fullText : '';
           const visibleText = stripToolBlocks

@@ -398,13 +398,16 @@ function formatCompactToolSignature(tool, projectRef = '') {
   return `${tool.name}({ ${propEntries} })`;
 }
 
+const MAX_PROMPT_TOOL_SIGNATURES = 96;
+const MAX_PROMPT_HOST_TOOL_NAMES = 64;
+
 export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce = '', mode = 'task', hostTools = [] } = {}) {
-  const sigs = tools.slice(0, 32).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
+  const sigs = tools.slice(0, MAX_PROMPT_TOOL_SIGNATURES).map((t) => formatCompactToolSignature(t, projectRef)).join(' | ');
   const modeLine = mode === 'plan'
     ? 'Mode: PLAN (Read-Only) — inspect files/search freely, do NOT call mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, or non-read-only host MCP tools).'
     : null;
   const hostNote = Array.isArray(hostTools) && hostTools.length > 0
-    ? `Host orchestrator MCP tools (${hostTools.length}): ${hostTools.slice(0, 16).join(', ')}`
+    ? `Host orchestrator MCP tools (${hostTools.length}): ${hostTools.slice(0, MAX_PROMPT_HOST_TOOL_NAMES).join(', ')}`
     : null;
   return [
     `[Local tool protocol | mode=${mode} | nonce=${nonce || '(missing)'}]`,
@@ -417,7 +420,7 @@ export function buildLoopbackToolReminder({ tools = [], projectRef = '', nonce =
 }
 
 export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = '', nonce = '', mode = 'task', hostTools = [] }) {
-  const compactTools = tools.slice(0, 32).map((t) => {
+  const compactTools = tools.slice(0, MAX_PROMPT_TOOL_SIGNATURES).map((t) => {
     const sig = formatCompactToolSignature(t, projectRef);
     const desc = String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 96);
     return `- \`${sig}\`${desc ? `: ${desc}` : ''}`;
@@ -442,7 +445,7 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     'Available tools:',
     ...compactTools,
     ...(hostTools.length
-      ? [`Host MCP tools run under the host orchestrator's policy, which decides whether a call pauses: ${hostTools.slice(0, 16).join(', ')}`]
+      ? [`Host MCP tools run under the host orchestrator's policy, which decides whether a call pauses: ${hostTools.slice(0, MAX_PROMPT_HOST_TOOL_NAMES).join(', ')}`]
       : []),
     'When citing local files in your final answer, write inline backticks like `src/index.ts:42` (never Markdown links).',
   ].join('\n');
