@@ -841,32 +841,44 @@ export class WebTaskCoordinator {
             wcTools = wcCtx.tools;
             loopbackProjectRef = wcCtx.projectRef || '';
           } else {
-            // Several worktrees and no choice yet: list tools from every ready target so the
-            // model can still call them, but every call must name its target. Starting servers
-            // for unseen checkouts is left to an explicit selection.
-            const byName = new Map();
+            // Several worktrees and no choice yet: WebCodex's CLI surface exposes the same
+            // shared tools across every checkout, so stop probing as soon as one running target
+            // answers instead of spamming fetch failures across unstarted sibling ports. If no
+            // target is running yet, auto-start the first configured checkout solely to read the
+            // shared tool schemas while keeping loopbackProjectRef empty (explicit target required).
             for (const target of wcProjectTargets) {
-              let tools = [];
               try {
                 const ctx = await this.webcodex.resolveContext({
                   cwd: target.gitRoot,
                   signal,
                   allowAutoStart: false,
                 });
-                tools = ctx.tools;
-              } catch (err) {
-                this.log({
-                  event: 'webcodex_target_unavailable',
-                  taskId,
-                  target: target.gitRoot,
-                  detail: String(err?.message || err).slice(0, 160),
-                });
-              }
-              for (const tool of tools) {
-                if (tool?.name && !byName.has(tool.name)) byName.set(tool.name, tool);
+                if (Array.isArray(ctx?.tools) && ctx.tools.length > 0) {
+                  wcTools = ctx.tools;
+                  break;
+                }
+              } catch {}
+            }
+            if (wcTools.length === 0) {
+              const seedTarget = wcProjectTargets.find((t) => t?.configured) || wcProjectTargets[0];
+              if (seedTarget?.gitRoot) {
+                try {
+                  const ctx = await this.webcodex.resolveContext({
+                    cwd: seedTarget.gitRoot,
+                    signal,
+                    allowAutoStart: true,
+                  });
+                  if (Array.isArray(ctx?.tools)) wcTools = ctx.tools;
+                } catch (err) {
+                  this.log({
+                    event: 'webcodex_target_unavailable',
+                    taskId,
+                    target: seedTarget.gitRoot,
+                    detail: String(err?.message || err).slice(0, 160),
+                  });
+                }
               }
             }
-            wcTools = [...byName.values()];
           }
         } catch (err) {
           this.log({

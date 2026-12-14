@@ -1000,3 +1000,178 @@ test('a replaced thought starts a new thought segment; appended thoughts keep on
     input.end();
   }
 });
+
+test('createDaemonBackend auto-spawns unsandboxed local daemon once on connection failure and retries cleanly', async () => {
+  let up = false;
+  let spawnCount = 0;
+  const localUrl = ['http:', '', '127.0.0.1:18769'].join('/');
+
+  const backend = createDaemonBackend({
+    url: localUrl,
+    token: 'tok-autostart-test',
+    autoStart: true,
+    autoStartTimeoutMs: 1000,
+    autoStartPollMs: 15,
+    spawnDaemon: () => {
+      spawnCount += 1;
+      setTimeout(() => { up = true; }, 30);
+    },
+    fetchImpl: async (targetUrl) => {
+      if (!up) throw new TypeError('fetch failed');
+      if (String(targetUrl).endsWith('/internal/health')) {
+        return {
+          ok: true,
+          status: 200,
+          async text() { return JSON.stringify({ ok: true, service: 'gemini-web-acp' }); },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() { return JSON.stringify({ sessions: [{ session_id: 's1' }] }); },
+      };
+    },
+  });
+
+  const [a, b] = await Promise.all([
+    backend.listSessions({ cwd: '/tmp' }),
+    backend.listSessions({ cwd: '/tmp' }),
+  ]);
+  assert.equal(spawnCount, 1, 'concurrent connection failures must coalesce into a single daemon spawn');
+  assert.equal(a.sessions.length, 1);
+  assert.equal(b.sessions.length, 1);
+});
+
+test('multi-worktree aggregator short-circuits WebCodex tool schema probe on first live target and auto-starts one seed target when all are cold', async () => {
+  const aggDir = mkdtempSync(join(tmpdir(), 'gwa-agg-short-'));
+  try {
+  const targets = [
+    { gitRoot: '/Users/test/agg/repo-cold-1', projectName: 'repo-cold-1', configured: true },
+    { gitRoot: '/Users/test/agg/repo-live-2', projectName: 'repo-live-2', configured: true },
+    { gitRoot: '/Users/test/agg/repo-cold-3', projectName: 'repo-cold-3', configured: true },
+  ];
+  const sharedTools = [{ name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: {} } }];
+
+  // Case 1: repo-live-2 is already running -> repo-cold-3 is never probed and zero webcodex_target_unavailable logs are emitted.
+  {
+    const logs = [];
+    const probed = [];
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const wsHub = new EventEmitter();
+    wsHub.isOnline = () => true;
+    let sentPrompt = '';
+    wsHub.request = async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        sentPrompt = payload.text;
+        queueMicrotask(() => {
+          wsHub.emit('event', {
+            type: 'TURN_DONE',
+            turnId: payload.turnId,
+            sessionId: payload.sessionId,
+            finalText: 'Done.',
+            conversationUrl: ['https:', '', 'gemini.google.com', 'app', 'conv_agg_1'].join('/'),
+          });
+        });
+      }
+      return { accepted: true };
+    };
+
+    const coordinator = new WebTaskCoordinator({
+      store,
+      wsHub,
+      log: (entry) => logs.push(entry),
+      webcodex: {
+        async resolveTargets() { return targets; },
+        async resolveContext({ cwd, allowAutoStart }) {
+          probed.push({ cwd, allowAutoStart });
+          if (cwd === '/Users/test/agg/repo-live-2') {
+            return { tools: sharedTools, projectRef: 'agent:local:repo-live-2' };
+          }
+          throw new Error('fetch failed');
+        },
+      },
+    });
+
+    try {
+      const submitted = coordinator.submit({
+        taskId: 't-agg-warm',
+        sessionId: 's-agg-warm',
+        prompt: 'check',
+        directory: aggDir,
+        mode: 'task',
+      });
+      await coordinator.waitForIdle();
+      assert.deepEqual(probed, [
+        { cwd: '/Users/test/agg/repo-cold-1', allowAutoStart: false },
+        { cwd: '/Users/test/agg/repo-live-2', allowAutoStart: false },
+      ]);
+      assert.equal(logs.filter((l) => l.event === 'webcodex_target_unavailable').length, 0);
+      assert.ok(sentPrompt.includes('read_files'));
+      assert.ok(!sentPrompt.includes('project=agent:local:repo-live-2'), 'aggregator must not pre-bind a single projectRef');
+    } finally {
+      await coordinator.waitForIdle();
+      store.close();
+    }
+  }
+
+  // Case 2: All targets are cold -> falls back to allowAutoStart: true on the first configured seed target once.
+  {
+    const probed = [];
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const wsHub = new EventEmitter();
+    wsHub.isOnline = () => true;
+    let sentPrompt = '';
+    wsHub.request = async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        sentPrompt = payload.text;
+        queueMicrotask(() => {
+          wsHub.emit('event', {
+            type: 'TURN_DONE',
+            turnId: payload.turnId,
+            sessionId: payload.sessionId,
+            finalText: 'Done cold.',
+            conversationUrl: ['https:', '', 'gemini.google.com', 'app', 'conv_agg_2'].join('/'),
+          });
+        });
+      }
+      return { accepted: true };
+    };
+
+    const coordinator = new WebTaskCoordinator({
+      store,
+      wsHub,
+      webcodex: {
+        async resolveTargets() { return targets; },
+        async resolveContext({ cwd, allowAutoStart }) {
+          probed.push({ cwd, allowAutoStart });
+          if (allowAutoStart && cwd === '/Users/test/agg/repo-cold-1') {
+            return { tools: sharedTools, projectRef: 'agent:local:repo-cold-1' };
+          }
+          throw new Error('fetch failed');
+        },
+      },
+    });
+
+    try {
+      const submitted = coordinator.submit({
+        taskId: 't-agg-cold',
+        sessionId: 's-agg-cold',
+        prompt: 'check cold',
+        directory: aggDir,
+        mode: 'task',
+      });
+      await coordinator.waitForIdle();
+      assert.equal(probed.filter((p) => p.allowAutoStart === true).length, 1);
+      assert.equal(probed.at(-1).cwd, '/Users/test/agg/repo-cold-1');
+      assert.ok(sentPrompt.includes('read_files'));
+      assert.ok(!sentPrompt.includes('project=agent:local:repo-cold-1'));
+    } finally {
+      await coordinator.waitForIdle();
+      store.close();
+    }
+  }
+  } finally {
+    rmSync(aggDir, { recursive: true, force: true });
+  }
+});
+

@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { existsSync, openSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import readline from 'node:readline';
 import { VALID_APPROVAL_MODES, VALID_MODES, isAgenticMode } from './harness.mjs';
 import {
@@ -8,8 +9,14 @@ import {
   PACKAGE_VERSION,
   baseUrl,
   computeMonotonicStreamDelta,
+  ensureStateDir,
+  ensureToken,
   isPlainObject,
   normalizeConversationTitle,
+  port,
+  repoRoot,
+  sleep,
+  syncExtensionBootstrapFile,
   tokenPath,
 } from './constants.mjs';
 
@@ -97,29 +104,106 @@ class AcpRpcError extends Error {
   }
 }
 
+function isLocalDaemonUrl(targetUrl) {
+  try {
+    const { hostname } = new URL(targetUrl);
+    return hostname === '127.0.0.1' || hostname === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+function defaultSpawnDaemon() {
+  const dir = ensureStateDir();
+  const tok = ensureToken();
+  const portNumber = port();
+  syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${portNumber}/ws/extension`, token: tok });
+  const logFd = openSync(join(dir, 'daemon.log'), 'a');
+  const cliEntry = join(repoRoot(), 'src', 'cli.mjs');
+  const child = spawn(process.execPath, ['--no-warnings', cliEntry, 'daemon'], {
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+  });
+  child.unref?.();
+  return child;
+}
+
 export function createDaemonBackend({
   url = baseUrl(),
-  token = readFileSync(tokenPath(), 'utf8').trim(),
+  token = existsSync(tokenPath()) ? readFileSync(tokenPath(), 'utf8').trim() : ensureToken(),
   fetchImpl = fetch,
+  autoStart = fetchImpl === fetch,
+  spawnDaemon = defaultSpawnDaemon,
+  autoStartTimeoutMs = 8_000,
+  autoStartPollMs = 120,
 } = {}) {
+  let startingPromise = null;
+
+  async function ensureLocalDaemonReady(signal) {
+    if (startingPromise) return startingPromise;
+    startingPromise = (async () => {
+      spawnDaemon();
+      const deadline = Date.now() + autoStartTimeoutMs;
+      while (Date.now() < deadline && !signal?.aborted) {
+        try {
+          const probe = await fetchImpl(`${url}/internal/health`, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+            signal,
+          });
+          if (probe.ok) {
+            const payload = JSON.parse((await probe.text()) || '{}');
+            if (payload?.service === PACKAGE_NAME) return true;
+          }
+        } catch {}
+        await sleep(Math.min(autoStartPollMs, Math.max(10, deadline - Date.now())), signal);
+      }
+      return false;
+    })().finally(() => {
+      startingPromise = null;
+    });
+    return startingPromise;
+  }
+
+  function doFetch(method, path, body, signal) {
+    return fetchImpl(`${url}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
+    });
+  }
+
   async function request(method, path, body, signal) {
     let response;
     try {
-      response = await fetchImpl(`${url}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal,
-      });
+      response = await doFetch(method, path, body, signal);
     } catch (error) {
       if (signal?.aborted) throw error;
-      throw new AcpRpcError(
-        -32603,
-        `Cannot reach ${PACKAGE_NAME} daemon at ${url}. Run "gemini-web-acp daemon". (${error.message})`,
-      );
+      if (autoStart && isLocalDaemonUrl(url)) {
+        const started = await ensureLocalDaemonReady(signal).catch(() => false);
+        if (signal?.aborted) throw error;
+        if (started) {
+          try {
+            response = await doFetch(method, path, body, signal);
+          } catch (retryError) {
+            if (signal?.aborted) throw retryError;
+            throw new AcpRpcError(
+              -32603,
+              `Cannot reach ${PACKAGE_NAME} daemon at ${url}. Run "gemini-web-acp daemon". (${retryError.message})`,
+            );
+          }
+        }
+      }
+      if (!response) {
+        throw new AcpRpcError(
+          -32603,
+          `Cannot reach ${PACKAGE_NAME} daemon at ${url}. Run "gemini-web-acp daemon". (${error.message})`,
+        );
+      }
     }
     const raw = await response.text();
     const parsed = raw ? JSON.parse(raw) : null;
