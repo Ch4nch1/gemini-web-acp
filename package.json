@@ -1,18 +1,36 @@
 {
   "name": "gemini-web-acp",
-  "version": "0.2.0",
-  "private": true,
+  "version": "0.3.0",
+  "private": false,
   "license": "MIT",
-  "description": "Background Isolated-Browser Gemini Web Bridge + Multi-Tab Concurrent Session Router + Loopback WebCodex MCP ReAct Engine + Unified ACP v1 adapter for T3 Code, Orca, and Zed.",
+  "description": "Zero-dependency Node 24 Gemini Web Multi-Tab ACP v1 Bridge with Session Compaction, Fork, Form Elicitation, Built-in Workspace Tools, and Loopback WebCodex MCP support for T3 Code, Orca, and Zed.",
   "type": "module",
   "bin": {
     "gemini-web-acp": "./src/cli.mjs"
   },
+  "files": [
+    "src/",
+    "extension/manifest.json",
+    "extension/background.js",
+    "extension/content.js",
+    "extension/keep-awake.js",
+    "extension/popup.html",
+    "extension/popup.js",
+    "scripts/",
+    "upstreams.lock.json",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "test": "node --no-warnings --test test/*.test.mjs test/contracts/*.test.mjs",
-    "test:contracts": "node --no-warnings --test test/contracts/*.test.mjs"
+    "test:contracts": "node --no-warnings --test test/contracts/*.test.mjs",
+    "check:hygiene": "node scripts/check-open-source-hygiene.mjs --check-author",
+    "build:release": "node scripts/build-release.mjs"
   }
 }

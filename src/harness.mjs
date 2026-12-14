@@ -16,6 +16,8 @@ export const READ_ONLY_WEBCODEX_TOOLS = new Set([
   'observe_jobs',
   'read_tool_manifest',
   'list_projects',
+  'ask_user',
+  'update_plan',
 ]);
 
 export function isReadOnlyWebCodexTool(toolName) {
@@ -117,6 +119,24 @@ export function describeToolCall({
     return {
       kind: 'execute',
       title: toolName === 'run_shell' && cmd ? `Run \`${cmd.slice(0, 120)}\`` : `WebCodex MCP: ${toolName}`,
+      locations: undefined,
+      _meta: undefined,
+    };
+  }
+
+  if (toolName === 'ask_user') {
+    return {
+      kind: 'think',
+      title: 'Ask user',
+      locations: undefined,
+      _meta: undefined,
+    };
+  }
+
+  if (toolName === 'update_plan') {
+    return {
+      kind: 'think',
+      title: 'Update plan',
       locations: undefined,
       _meta: undefined,
     };
@@ -532,6 +552,7 @@ export function shouldProactiveRollover({
 export function buildContextRolloverPrompt({
   systemHeader = '',
   reason = 'ERR_CONTEXT_LIMIT',
+  compactionSummary = '',
   originalPrompt = '',
   touchedFiles = [],
   executedTools = [],
@@ -545,8 +566,11 @@ export function buildContextRolloverPrompt({
     '[Context Window Rollover Handoff]',
     `The previous Gemini Web conversation tab rotated cleanly (${reason}) to prevent context window overflow or attention degradation. Continue seamlessly from the state below without repeating completed work:`,
   );
+  if (typeof compactionSummary === 'string' && compactionSummary.trim()) {
+    parts.push('[Prior Multi-Turn Session Summary]', compactionSummary.trim().slice(0, 8_000));
+  }
   if (originalPrompt) {
-    parts.push(`Original user request:\n${String(originalPrompt).trim().slice(0, 1_800)}`);
+    parts.push(`Current turn user request:\n${String(originalPrompt).trim().slice(0, 1_800)}`);
   }
   if (Array.isArray(touchedFiles) && touchedFiles.length > 0) {
     parts.push(`Touched files (${touchedFiles.length}): ${touchedFiles.slice(-30).map((f) => `\`${f}\``).join(', ')}`);
@@ -567,5 +591,210 @@ export function buildContextRolloverPrompt({
     parts.push(loopDirective.trim());
   }
   parts.push('Proceed directly with the remaining inspection/edits or provide the final answer.');
+  return parts.join('\n\n');
+}
+
+/* --- Standard Session Compaction (anomalyco/opencode + google-gemini/gemini-cli) */
+
+const COMPACTION_TURN_MAX_CHARS = 2_000;
+export const DEFAULT_COMPACTION_PRESERVE_RATIO = 0.3;
+
+function truncateCompactionField(value, maxChars = COMPACTION_TURN_MAX_CHARS) {
+  const text = String(value || '').trim();
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n[truncated]`;
+}
+
+function extractRelevantFilesFromText(texts = []) {
+  const found = [];
+  const seen = new Set();
+  const pathRe = /(?:`|\b)((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})(?:`|\b)/g;
+  for (const raw of texts) {
+    const str = String(raw || '');
+    pathRe.lastIndex = 0;
+    let match;
+    while ((match = pathRe.exec(str)) !== null) {
+      const candidate = match[1];
+      if (candidate.startsWith('http/') || candidate.startsWith('https/')) continue;
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        found.push(candidate);
+        if (found.length >= 24) return found;
+      }
+    }
+  }
+  return found;
+}
+
+// Splits completed session turns on whole-turn boundaries preserving the newest ~30%
+// (`google-gemini/gemini-cli` COMPRESSION_PRESERVE_THRESHOLD = 0.3) without cutting mid-turn.
+export function splitTasksForCompaction(tasks = [], {
+  preserveRatio = DEFAULT_COMPACTION_PRESERVE_RATIO,
+  maxPreserveChars = 12_000,
+} = {}) {
+  const list = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t.prompt === 'string') : [];
+  if (list.length <= 1) {
+    return { head: list, recent: [] };
+  }
+  const sizes = list.map((t) => String(t.prompt || '').length + String(t.reply || '').length);
+  const totalChars = sizes.reduce((a, b) => a + b, 0);
+  const targetKeepBudget = Math.min(maxPreserveChars, Math.max(800, Math.floor(totalChars * preserveRatio)));
+
+  let keptChars = 0;
+  let splitIndex = list.length;
+  for (let i = list.length - 1; i >= 1; i -= 1) {
+    if (keptChars > 0 && keptChars + sizes[i] > targetKeepBudget) break;
+    keptChars += sizes[i];
+    splitIndex = i;
+    if (keptChars >= targetKeepBudget) break;
+  }
+  return {
+    head: list.slice(0, splitIndex),
+    recent: list.slice(splitIndex),
+  };
+}
+
+// Anchored 5-section Markdown prompt adapted from anomalyco/opencode (MIT) `packages/core/src/session/compaction.ts`.
+export function buildSessionCompactionPrompt({
+  priorSummary = '',
+  tasks = [],
+  customInstructions = '',
+} = {}) {
+  const serialized = (Array.isArray(tasks) ? tasks : [])
+    .map((task, idx) => [
+      `[Turn #${idx + 1} User]: ${truncateCompactionField(task.prompt)}`,
+      `[Turn #${idx + 1} Assistant]: ${truncateCompactionField(task.reply || '(no reply)')}`,
+    ].join('\n'))
+    .join('\n\n');
+
+  const sections = [
+    'Summarize the coding session below into an exact 5-section Markdown state handoff.',
+    'Rules:',
+    '- Keep every heading below in the exact order shown, even when a section is `(none)`.',
+    '- Use concise bullets, preserving exact file paths, symbols, commands, error codes, and user constraints.',
+    '- Where `<conversation>` conflicts with `<prior-summary>`, `<conversation>` is newer and wins; move finished items from `Active` to `Completed`.',
+    '- Output ONLY the Markdown sections below with no preamble or meta-commentary.',
+    ...(customInstructions && String(customInstructions).trim()
+      ? [`Additional focus requested by user: ${String(customInstructions).trim().slice(0, 600)}`]
+      : []),
+    '<template>',
+    '## Objective',
+    '- [one or two brief sentences describing what the user is accomplishing]',
+    '',
+    '## Important Details',
+    '- [user preferences, constraints, architectural decisions, or "(none)"]', '',
+    '## Work State',
+    '### Completed',
+    '- [finished changes and verified facts, or "(none)"]', '',
+    '### Active',
+    '- [in-progress work or current investigation state, or "(none)"]', '',
+    '### Blocked',
+    '- [open blockers or failing checks, or "(none)"]', '',
+    '## Next Move',
+    '1. [immediate next step, or "(none)"]', '',
+    '## Relevant Files',
+    '- [path: why it matters, or "(none)"]', '</template>',
+  ];
+
+  if (priorSummary && String(priorSummary).trim()) {
+    sections.push(`<prior-summary>\n${String(priorSummary).trim().slice(0, 8_000)}\n</prior-summary>`);
+  }
+  sections.push(`<conversation>\n${serialized || '(empty)'}\n</conversation>`);
+  return sections.join('\n');
+}
+
+// Zero-LLM deterministic 5-section state synthesizer for offline `/compact`, `ERR_CONTEXT_LIMIT`
+// recovery, and instant `<5ms` `session/fork` tab isolation.
+export function buildDeterministicCompactionSummary({
+  priorSummary = '',
+  tasks = [],
+  customInstructions = '',
+} = {}) {
+  const list = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t.prompt === 'string') : [];
+  const firstPrompt = list[0]?.prompt ? String(list[0].prompt).replace(/\s+/g, ' ').trim().slice(0, 260) : '';
+  const latestTask = list.length > 0 ? list[list.length - 1] : null;
+  const latestPrompt = latestTask?.prompt ? String(latestTask.prompt).replace(/\s+/g, ' ').trim().slice(0, 260) : '';
+
+  const objectiveBullets = [];
+  if (firstPrompt) objectiveBullets.push(`- Initial goal: ${firstPrompt}`);
+  if (latestPrompt && latestPrompt !== firstPrompt) objectiveBullets.push(`- Latest request: ${latestPrompt}`);
+  if (objectiveBullets.length === 0 && priorSummary) {
+    objectiveBullets.push('- Continuing compacted multi-turn session.');
+  }
+  if (objectiveBullets.length === 0) objectiveBullets.push('- (none)');
+
+  const detailBullets = [];
+  if (customInstructions && String(customInstructions).trim()) {
+    detailBullets.push(`- Compaction focus: ${String(customInstructions).trim().slice(0, 300)}`);
+  }
+  if (priorSummary && String(priorSummary).trim()) {
+    const carried = String(priorSummary).trim().slice(0, 1_600).replace(/\n+/g, ' ');
+    detailBullets.push(`- Prior summary context: ${carried}`);
+  }
+  if (detailBullets.length === 0) detailBullets.push('- (none)');
+
+  const completedBullets = list.slice(-8).map((t, idx) => {
+    const p = String(t.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const r = String(t.reply || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    return `- Turn ${Math.max(1, list.length - Math.min(8, list.length) + idx + 1)}: asked "${p}" -> ${r || '(completed)'}`;
+  });
+
+  const files = extractRelevantFilesFromText([
+    priorSummary,
+    ...list.flatMap((t) => [t.prompt, t.reply]),
+  ]);
+
+  return [
+    '## Objective',
+    ...objectiveBullets,
+    '',
+    '## Important Details',
+    ...detailBullets,
+    '',
+    '## Work State',
+    '### Completed',
+    ...(completedBullets.length > 0 ? completedBullets : ['- (none)']),
+    '',
+    '### Active',
+    latestPrompt ? `- Ready to continue after: ${latestPrompt}` : '- (none)',
+    '',
+    '### Blocked',
+    '- (none)',
+    '',
+    '## Next Move',
+    '1. Address the user\'s next prompt in this session using the preserved context above.',
+    '',
+    '## Relevant Files',
+    ...(files.length > 0 ? files.map((f) => `- \`${f}\``) : ['- (none)']),
+  ].join('\n');
+}
+
+export function buildSeededTabContextBlock({
+  compactionSummary = '',
+  recentTasks = [],
+  reason = 'compacted_session',
+} = {}) {
+  const parts = [];
+  const cleanSummary = typeof compactionSummary === 'string' ? compactionSummary.trim() : '';
+  const recent = Array.isArray(recentTasks) ? recentTasks.filter((t) => t && typeof t.prompt === 'string') : [];
+  if (!cleanSummary && recent.length === 0) return '';
+
+  const banner = reason === 'forked_session'
+    ? '[Forked Session Context Handoff]'
+    : '[Compacted Session Context Handoff]';
+  parts.push(
+    banner,
+    'This session continues in a fresh Gemini Web tab. Treat the state summary and recent turns below as authoritative prior conversation context:',
+  );
+  if (cleanSummary) {
+    parts.push(cleanSummary.slice(0, 10_000));
+  }
+  if (recent.length > 0) {
+    const formattedRecent = recent.slice(-3).map((t, i) => [
+      `[Recent Turn #${i + 1} User]: ${truncateCompactionField(t.prompt, 1_600)}`,
+      `[Recent Turn #${i + 1} Assistant]: ${truncateCompactionField(t.reply || '', 2_000)}`,
+    ].join('\n')).join('\n\n');
+    parts.push('[Preserved Recent Verbatim Turns]', formattedRecent);
+  }
   return parts.join('\n\n');
 }

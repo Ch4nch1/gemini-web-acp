@@ -1,6 +1,7 @@
 node_modules/
 .upstreams/
 runtime-data/
+dist/
 .DS_Store
 extension/bridge-config.json
 *.sqlite3

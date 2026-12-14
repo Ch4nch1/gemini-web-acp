@@ -35,12 +35,25 @@ import {
 } from './constants.mjs';
 import { ManagedBrowserController } from './browser.mjs';
 import {
+  ASK_USER_TOOL_SCHEMA,
+  BUILTIN_WORKSPACE_TOOL_NAMES,
+  BUILTIN_WORKSPACE_TOOL_SCHEMAS,
+  UPDATE_PLAN_TOOL_SCHEMA,
+  buildAcpFormElicitationPayload,
+  executeBuiltinWorkspaceTool,
+  normalizeAcpPlanEntries,
+  parseAcpElicitationResponse,
+} from './builtin-tools.mjs';
+import {
   DEFAULT_MAX_CONTEXT_ROLLOVERS,
   DEFAULT_PROACTIVE_ROLLOVER_CHARS,
   DEFAULT_PROACTIVE_ROLLOVER_STEPS,
   VALID_APPROVAL_MODES,
   VALID_MODES,
   buildContextRolloverPrompt,
+  buildDeterministicCompactionSummary,
+  buildSeededTabContextBlock,
+  buildSessionCompactionPrompt,
   createLoopGuardState,
   describeToolCall,
   evaluateLoopGuard,
@@ -52,6 +65,7 @@ import {
   isReadOnlyWebCodexTool,
   isTransientErrorReply,
   shouldProactiveRollover,
+  splitTasksForCompaction,
 } from './harness.mjs';
 import { SessionMcpRegistry } from './mcp-stdio.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
@@ -178,7 +192,8 @@ export class WebTaskCoordinator {
     this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
     this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
     this.pendingPermissions = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
-    this.taskRuntimeOptions = new Map(); // taskId -> { approvalMode, images }
+    this.pendingElicitations = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
+    this.taskRuntimeOptions = new Map(); // taskId -> { approvalMode, images, clientCapabilities }
     this.disconnectGraceTimer = null;
     this.events = new EventEmitter();
     this.events.setMaxListeners(200);
@@ -286,6 +301,64 @@ export class WebTaskCoordinator {
       if (entry.taskId === taskId) {
         this.pendingPermissions.delete(key);
         entry.resolve(false);
+      }
+    }
+  }
+
+  requestUserElicitation(taskId, {
+    callId,
+    sessionId,
+    args,
+    signal,
+    timeoutMs = 300_000,
+  }) {
+    const key = `${taskId}:${callId}`;
+    const payload = buildAcpFormElicitationPayload({ sessionId, toolCallId: callId, args });
+    return new Promise((resolve) => {
+      let settled = false;
+      const settle = (rawResponse) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        if (this.pendingElicitations.get(key)?.resolve === settle) {
+          this.pendingElicitations.delete(key);
+        }
+        resolve(parseAcpElicitationResponse(rawResponse));
+      };
+      const onAbort = () => settle({ action: 'cancel' });
+      const timer = setTimeout(() => settle({ action: 'cancel' }), timeoutMs);
+      timer.unref?.();
+      if (signal?.aborted) {
+        settle({ action: 'cancel' });
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      this.pendingElicitations.set(key, { taskId, callId, resolve: settle });
+      this.emitTaskEvent(taskId, {
+        type: 'elicitation_request',
+        callId,
+        sessionId: payload.sessionId,
+        mode: payload.mode,
+        message: payload.message,
+        requestedSchema: payload.requestedSchema,
+      });
+    });
+  }
+
+  answerUserElicitation(taskId, { callId, action, content = null }) {
+    const key = `${taskId}:${callId}`;
+    const entry = this.pendingElicitations.get(key);
+    if (!entry) return false;
+    entry.resolve({ action, content });
+    return true;
+  }
+
+  #clearPendingElicitationsForTask(taskId) {
+    for (const [key, entry] of [...this.pendingElicitations.entries()]) {
+      if (entry.taskId === taskId) {
+        this.pendingElicitations.delete(key);
+        entry.resolve({ action: 'cancel', content: null });
       }
     }
   }
@@ -639,6 +712,158 @@ export class WebTaskCoordinator {
     };
   }
 
+  async compactSession(sessionId, { instructions = '', strategy = 'auto', signal } = {}) {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+    if (this.store.activeTaskForSession(sessionId)) {
+      throw new WebAcpError('ERR_SESSION_BUSY', 'Cannot compact session while a turn is active.', 409);
+    }
+    if (session.conversation_url && session.last_marker && this.wsHub.isOnline()) {
+      try {
+        await this.syncSession(sessionId);
+      } catch {}
+    }
+    const refreshed = this.store.getSession(sessionId) || session;
+    const uncompactedTasks = this.store.listSessionCompletedTasks(sessionId, {
+      afterTaskId: refreshed.compacted_through_task_id || null,
+    });
+    if (uncompactedTasks.length === 0 && !refreshed.compaction_summary) {
+      return {
+        ok: true,
+        compacted: false,
+        reason: 'no_turns',
+        summary: '',
+        compactedTurns: 0,
+        preservedTurns: 0,
+        session: refreshed,
+      };
+    }
+
+    const { head, recent } = splitTasksForCompaction(uncompactedTasks);
+    const tasksToSummarize = head.length > 0 ? head : uncompactedTasks;
+    const pivotTaskId = tasksToSummarize.length > 0
+      ? tasksToSummarize[tasksToSummarize.length - 1].task_id
+      : (refreshed.compacted_through_task_id || refreshed.last_task_id || null);
+
+    let summary = '';
+    let usedStrategy = 'deterministic';
+    if (strategy !== 'deterministic' && tasksToSummarize.length > 0 && this.wsHub.isOnline()) {
+      const ephemeralSessionId = `__compact_${randomUUID().slice(0, 8)}`;
+      const ephemeralSlot = {
+        sessionId: ephemeralSessionId,
+        currentTurnId: null,
+        abortController: new AbortController(),
+      };
+      const onAbort = () => ephemeralSlot.abortController.abort();
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      try {
+        const compactionPrompt = buildSessionCompactionPrompt({
+          priorSummary: refreshed.compaction_summary || '',
+          tasks: tasksToSummarize,
+          customInstructions: instructions,
+        });
+        const stepRes = await this.#runSingleBrowserStep({
+          taskId: `compact-${sessionId.slice(0, 8)}`,
+          sessionId: ephemeralSessionId,
+          slot: ephemeralSlot,
+          text: compactionPrompt,
+          conversationUrl: null,
+          newChat: true,
+          mode: 'chat',
+          model: 'Hydrogen',
+          stripToolBlocks: false,
+          timeoutMs: Math.min(45_000, this.timeoutMs),
+          onCleanDelta: () => {},
+        });
+        const candidate = String(stepRes?.finalText || '').trim();
+        if (candidate && candidate.includes('## Objective') && !isTransientErrorReply(candidate) && !isCannedRefusalReply(candidate)) {
+          summary = candidate;
+          usedStrategy = 'llm';
+        }
+      } catch {
+        // Fall back deterministically to the local SQLite ledger summary
+      } finally {
+        signal?.removeEventListener?.('abort', onAbort);
+        if (this.wsHub.isOnline()) {
+          await this.wsHub.request('CLOSE_TAB', { sessionId: ephemeralSessionId }, { timeoutMs: 2_500 }).catch(() => {});
+        }
+      }
+    }
+
+    if (!summary) {
+      summary = buildDeterministicCompactionSummary({
+        priorSummary: refreshed.compaction_summary || '',
+        tasks: tasksToSummarize,
+        customInstructions: instructions,
+      });
+      usedStrategy = 'deterministic';
+    }
+
+    const hadBoundTab = Boolean(refreshed.conversation_url || refreshed.tab_id);
+    const updatedSession = this.store.recordSessionCompaction(sessionId, {
+      summary,
+      compactedThroughTaskId: pivotTaskId,
+      unbindConversation: true,
+    });
+    if (hadBoundTab && this.wsHub.isOnline()) {
+      await this.wsHub.request('CLOSE_TAB', { sessionId }, { timeoutMs: 2_500 }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      compacted: true,
+      strategy: usedStrategy,
+      summary,
+      compactedTurns: tasksToSummarize.length,
+      preservedTurns: head.length > 0 ? recent.length : 0,
+      session: updatedSession,
+    };
+  }
+
+  forkSession(sourceSessionId, {
+    targetSessionId = randomUUID(),
+    cwd,
+    additionalDirectories = [],
+    mode,
+    model,
+    toolTransport,
+    attachDirectory,
+    mcpServers = undefined,
+  } = {}) {
+    if (this.store.activeTaskForSession(sourceSessionId)) {
+      throw new WebAcpError('ERR_SESSION_BUSY', 'Cannot fork session while a turn is active.', 409);
+    }
+    const source = this.store.getSession(sourceSessionId);
+    const completedTasks = source ? this.store.listSessionCompletedTasks(sourceSessionId) : [];
+    let summaryOverride;
+    if (source && completedTasks.length > 0) {
+      const uncompacted = this.store.listSessionCompletedTasks(sourceSessionId, {
+        afterTaskId: source.compacted_through_task_id || null,
+      });
+      if (!source.compaction_summary || uncompacted.length > 3) {
+        summaryOverride = buildDeterministicCompactionSummary({
+          priorSummary: source.compaction_summary || '',
+          tasks: uncompacted.length > 0 ? uncompacted : completedTasks,
+        });
+      }
+    }
+    const result = this.store.forkSession({
+      sourceSessionId,
+      targetSessionId,
+      cwd,
+      additionalDirectories,
+      mode,
+      model,
+      toolTransport,
+      attachDirectory,
+      summaryOverride,
+    });
+    if (Array.isArray(mcpServers)) {
+      this.sessionMcp.setServers(result.session.session_id, mcpServers);
+    }
+    return result;
+  }
+
   submit({
     taskId,
     sessionId = null,
@@ -654,6 +879,7 @@ export class WebTaskCoordinator {
     roots = null,
     mcpServers = undefined,
     approvalMode = null,
+    clientCapabilities = null,
   }) {
     const normalizedImages = normalizeTurnImages(images);
     if (sessionId && Array.isArray(mcpServers)) {
@@ -694,6 +920,7 @@ export class WebTaskCoordinator {
       this.taskRuntimeOptions.set(taskId, {
         approvalMode: normalizedApprovalMode,
         images: normalizedImages,
+        clientCapabilities: isPlainObject(clientCapabilities) ? clientCapabilities : null,
       });
       this.log({
         event: 'task_queued',
@@ -896,9 +1123,11 @@ export class WebTaskCoordinator {
       session?.conversation_url ||
       (session?.turns ?? 0) > 0,
     );
+    const initialConvUrl = session?.conversation_url || initialTask.conversation_url || null;
+    const isFreshTabTurn = !initialConvUrl;
 
     try {
-      // Piggyback manual web turns sync before submitting follow-up turn
+      // Piggyback manual web turns sync before submitting follow-up turn on an already-bound tab
       if (sessionId && isFollowUp && session?.conversation_url && session?.last_marker) {
         try {
           const synced = await this.syncSession(sessionId);
@@ -912,15 +1141,47 @@ export class WebTaskCoordinator {
         } catch {}
       }
 
-      let outboundPrompt = promptWithMarker(initialTask.prompt, initialTask.marker);
+      let activeCompactionSummary = session?.compaction_summary || '';
+      let seededTabContext = '';
+      if (sessionId && isFreshTabTurn && isFollowUp) {
+        const recentUncompacted = this.store.listSessionCompletedTasks(sessionId, {
+          afterTaskId: session?.compacted_through_task_id || null,
+        });
+        if (!activeCompactionSummary && recentUncompacted.length > 0) {
+          const { head, recent } = splitTasksForCompaction(recentUncompacted);
+          activeCompactionSummary = head.length > 0
+            ? buildDeterministicCompactionSummary({ tasks: head })
+            : '';
+          seededTabContext = buildSeededTabContextBlock({
+            compactionSummary: activeCompactionSummary,
+            recentTasks: head.length > 0 ? recent : recentUncompacted,
+            reason: session?.forked_from_session_id ? 'forked_session' : 'compacted_session',
+          });
+        } else {
+          seededTabContext = buildSeededTabContextBlock({
+            compactionSummary: activeCompactionSummary,
+            recentTasks: recentUncompacted,
+            reason: session?.forked_from_session_id ? 'forked_session' : 'compacted_session',
+          });
+        }
+      }
+
+      const effectiveUserPrompt = seededTabContext
+        ? `${seededTabContext}\n\n[Current User Prompt]\n${initialTask.prompt}`
+        : initialTask.prompt;
+      let outboundPrompt = promptWithMarker(effectiveUserPrompt, initialTask.marker);
       let loopbackToolsEnabled = false;
+      let useBuiltinWorkspaceTools = false;
       let loopbackTools = [];
       let hostToolNames = [];
       let loopbackProjectRef = '';
       let wcProjectTargets = [];
       let toolNonce = null;
       const taskCwd = initialTask.directory || session?.cwd || process.cwd();
-      const taskApprovalMode = this.taskRuntimeOptions.get(taskId)?.approvalMode ?? null;
+      const taskRoots = initialTask.roots || session?.roots || [taskCwd];
+      const runtimeOpts = this.taskRuntimeOptions.get(taskId) || {};
+      const taskApprovalMode = runtimeOpts.approvalMode ?? null;
+      const taskClientCaps = runtimeOpts.clientCapabilities ?? null;
       const resolveMcpMeta = (toolName) => {
         if (!sessionId) return null;
         if (typeof this.sessionMcp.describeTool === 'function') {
@@ -1005,12 +1266,34 @@ export class WebTaskCoordinator {
             detail: String(err?.message || err),
           });
         }
+
+        // Out-of-the-box zero-dep workspace fallback when external `webcodex` is not installed.
+        if (
+          wcTools.length === 0 &&
+          this.webcodex instanceof LoopbackWebCodexClient &&
+          !this.webcodex.customFetch &&
+          wcProjectTargets.length <= 1 &&
+          this.env.GEMINI_WEB_ACP_BUILTIN_TOOLS !== '0'
+        ) {
+          useBuiltinWorkspaceTools = true;
+          wcTools = [...BUILTIN_WORKSPACE_TOOL_SCHEMAS];
+        }
+
         // Host-supplied MCP tools do not depend on WebCodex being available for this cwd.
         const hostTools = sessionId
           ? await this.sessionMcp.listTools(sessionId, { signal }).catch(() => [])
           : [];
         hostToolNames = hostTools.map((tool) => tool.name);
-        loopbackTools = [...wcTools, ...hostTools];
+
+        const interactiveTools = [];
+        if (taskClientCaps?.planUpdates === true) {
+          interactiveTools.push(UPDATE_PLAN_TOOL_SCHEMA);
+        }
+        if (taskClientCaps?.elicitationForm === true) {
+          interactiveTools.push(ASK_USER_TOOL_SCHEMA);
+        }
+
+        loopbackTools = [...wcTools, ...interactiveTools, ...hostTools];
         if (loopbackTools.length > 0) {
           loopbackToolsEnabled = true;
           toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
@@ -1024,10 +1307,10 @@ export class WebTaskCoordinator {
             hostTools: hostToolNames,
             projectTargets: wcProjectTargets,
           };
-          const headerOrReminder = !isFollowUp
+          const headerOrReminder = isFreshTabTurn
             ? buildLoopbackToolSystemHeader(headerOpts)
             : buildLoopbackToolReminder(headerOpts);
-          outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${initialTask.prompt}`;
+          outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${effectiveUserPrompt}`;
         }
       }
 
@@ -1039,10 +1322,10 @@ export class WebTaskCoordinator {
         });
       }
 
-      let activeConvUrl = session?.conversation_url || initialTask.conversation_url || null;
+      let activeConvUrl = initialConvUrl;
       let stepPrompt = outboundPrompt;
-      let stepImages = this.taskRuntimeOptions.get(taskId)?.images ?? [];
-      let stepNewChat = !isFollowUp && !activeConvUrl;
+      let stepImages = runtimeOpts.images ?? [];
+      let stepNewChat = isFreshTabTurn;
       let accumulatedCleanReply = '';
       let reactStep = 0;
       let invalidEnvelopeRetries = 0;
@@ -1135,10 +1418,27 @@ export class WebTaskCoordinator {
                   projectTargets: wcProjectTargets,
                 })
               : '';
+            if (sessionId) {
+              const priorTasks = this.store.listSessionCompletedTasks(sessionId, {
+                afterTaskId: session?.compacted_through_task_id || null,
+              });
+              if (priorTasks.length > 0) {
+                activeCompactionSummary = buildDeterministicCompactionSummary({
+                  priorSummary: activeCompactionSummary,
+                  tasks: priorTasks,
+                });
+                this.store.recordSessionCompaction(sessionId, {
+                  summary: activeCompactionSummary,
+                  compactedThroughTaskId: priorTasks[priorTasks.length - 1].task_id,
+                  unbindConversation: true,
+                });
+              }
+            }
             stepPrompt = promptWithMarker(
               buildContextRolloverPrompt({
                 systemHeader: rolloverHeader,
                 reason: 'ERR_CONTEXT_LIMIT',
+                compactionSummary: activeCompactionSummary,
                 originalPrompt: initialTask.prompt,
                 touchedFiles,
                 executedTools: executedToolsHistory,
@@ -1315,6 +1615,46 @@ export class WebTaskCoordinator {
             });
           },
           executeCall: async (name, callArgs, { signal, callId, project }) => {
+            if (name === 'update_plan') {
+              const entries = normalizeAcpPlanEntries(callArgs?.entries);
+              if (entries.length === 0) {
+                return {
+                  isError: true,
+                  output: 'update_plan requires a non-empty `entries` array with `{ content, status }`.',
+                };
+              }
+              this.emitTaskEvent(taskId, { type: 'plan_update', entries });
+              return {
+                isError: false,
+                output: `Updated session plan (${entries.length} step(s)).`,
+              };
+            }
+
+            if (name === 'ask_user') {
+              if (taskClientCaps?.elicitationForm !== true) {
+                return {
+                  isError: true,
+                  output: 'Host client does not advertise ACP form elicitation; ask your question directly in plain text instead.',
+                };
+              }
+              const elicitation = await this.requestUserElicitation(taskId, {
+                callId,
+                sessionId: sessionId || taskId,
+                args: callArgs,
+                signal,
+              });
+              if (elicitation.action !== 'accept') {
+                return {
+                  isError: false,
+                  output: `User ${elicitation.action === 'decline' ? 'declined' : 'cancelled'} the input form. Proceed with sensible defaults or clarify in plain text.`,
+                };
+              }
+              return {
+                isError: false,
+                output: JSON.stringify({ action: 'accept', answers: elicitation.content || {} }),
+              };
+            }
+
             const mcpMeta = resolveMcpMeta(name);
             // A multi-worktree catalog needs one exact target per local call; never guess.
             let callCwd = taskCwd;
@@ -1375,6 +1715,13 @@ export class WebTaskCoordinator {
             if (mcpMeta) {
               return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
             }
+            if (useBuiltinWorkspaceTools && BUILTIN_WORKSPACE_TOOL_NAMES.has(name)) {
+              return executeBuiltinWorkspaceTool(name, callArgs, {
+                cwd: callCwd,
+                roots: taskRoots,
+                signal,
+              });
+            }
             return this.webcodex.callTool(name, callArgs, { cwd: callCwd, signal });
           },
         });
@@ -1431,10 +1778,27 @@ export class WebTaskCoordinator {
             hostTools: hostToolNames,
             projectTargets: wcProjectTargets,
           });
+          if (sessionId) {
+            const priorTasks = this.store.listSessionCompletedTasks(sessionId, {
+              afterTaskId: session?.compacted_through_task_id || null,
+            });
+            if (priorTasks.length > 0) {
+              activeCompactionSummary = buildDeterministicCompactionSummary({
+                priorSummary: activeCompactionSummary,
+                tasks: priorTasks,
+              });
+              this.store.recordSessionCompaction(sessionId, {
+                summary: activeCompactionSummary,
+                compactedThroughTaskId: priorTasks[priorTasks.length - 1].task_id,
+                unbindConversation: true,
+              });
+            }
+          }
           stepPrompt = promptWithMarker(
             buildContextRolloverPrompt({
               systemHeader: rolloverHeader,
               reason: proactive.reason,
+              compactionSummary: activeCompactionSummary,
               originalPrompt: initialTask.prompt,
               touchedFiles,
               executedTools: executedToolsHistory,
@@ -1473,6 +1837,7 @@ export class WebTaskCoordinator {
       this.emitTaskEvent(taskId, { type: 'terminal', status: 'failed', task: failed });
     } finally {
       this.#clearPendingPermissionsForTask(taskId);
+      this.#clearPendingElicitationsForTask(taskId);
       this.taskRuntimeOptions.delete(taskId);
     }
   }
@@ -1484,6 +1849,7 @@ export class WebTaskCoordinator {
 
     const cancelled = this.store.cancel(taskId);
     this.#clearPendingPermissionsForTask(taskId);
+    this.#clearPendingElicitationsForTask(taskId);
     this.taskRuntimeOptions.delete(taskId);
     const slot = this.inFlightTasks.get(taskId);
     if (slot) {
@@ -1733,6 +2099,36 @@ export function createDaemonServer({
       return;
     }
 
+    const sessionCompactMatch = pathname.match(/^\/internal\/session\/([^/]+)\/compact$/);
+    if (sessionCompactMatch && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      const result = await effectiveCoordinator.compactSession(decodeURIComponent(sessionCompactMatch[1]), {
+        instructions: typeof input.instructions === 'string' ? input.instructions : '',
+        strategy: typeof input.strategy === 'string' ? input.strategy : 'auto',
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const sessionForkMatch = pathname.match(/^\/internal\/session\/([^/]+)\/fork$/);
+    if (sessionForkMatch && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      const result = effectiveCoordinator.forkSession(decodeURIComponent(sessionForkMatch[1]), {
+        targetSessionId: input.targetSessionId || randomUUID(),
+        cwd: input.cwd,
+        additionalDirectories: input.additionalDirectories || [],
+        mode: input.mode,
+        model: input.model,
+        toolTransport: input.toolTransport,
+        attachDirectory: input.attachDirectory,
+        mcpServers: input.mcpServers,
+      });
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
     const sessionCloseMatch = pathname.match(/^\/internal\/session\/([^/]+)\/close$/);
     if (sessionCloseMatch && req.method === 'POST') {
       const sessionId = decodeURIComponent(sessionCloseMatch[1]);
@@ -1803,6 +2199,7 @@ export function createDaemonServer({
         roots: input.roots || null,
         mcpServers: Array.isArray(input.mcpServers) ? input.mcpServers : undefined,
         approvalMode: input.approvalMode || null,
+        clientCapabilities: isPlainObject(input.clientCapabilities) ? input.clientCapabilities : null,
       });
       sendJson(res, created ? 202 : 200, { ok: true, created, task });
       return;
@@ -1818,6 +2215,22 @@ export function createDaemonServer({
       const answered = effectiveCoordinator.answerToolPermission(taskId, {
         callId: input.callId.trim(),
         allowed: input.allowed === true,
+      });
+      sendJson(res, answered ? 200 : 409, { ok: answered, answered });
+      return;
+    }
+
+    const elicitationMatch = pathname.match(/^\/internal\/task\/([^/]+)\/elicitation$/);
+    if (elicitationMatch && req.method === 'POST') {
+      const taskId = decodeURIComponent(elicitationMatch[1]);
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input) || typeof input.callId !== 'string' || !input.callId.trim()) {
+        throw new WebAcpError('ERR_INVALID_ARGUMENT', 'callId is required.', 400);
+      }
+      const answered = effectiveCoordinator.answerUserElicitation(taskId, {
+        callId: input.callId.trim(),
+        action: typeof input.action === 'string' ? input.action : 'cancel',
+        content: isPlainObject(input.content) ? input.content : null,
       });
       sendJson(res, answered ? 200 : 409, { ok: answered, answered });
       return;

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import readline from 'node:readline';
+import { parseAcpElicitationResponse } from './builtin-tools.mjs';
 import { VALID_APPROVAL_MODES, VALID_MODES, isAgenticMode } from './harness.mjs';
 import {
   PACKAGE_NAME,
@@ -35,6 +36,11 @@ export const SUPPORTED_MODES = Object.freeze([
 ]);
 
 export const AVAILABLE_SLASH_COMMANDS = Object.freeze([
+  {
+    name: 'compact',
+    description: 'Compact multi-turn session history into a 5-section summary and rotate to a clean Gemini Web tab',
+    input: { hint: '[optional focus instructions]' },
+  },
   {
     name: 'sync',
     description: 'Read back manual turns typed directly in the Gemini Web tab since the last ACP turn',
@@ -257,6 +263,10 @@ export function createDaemonBackend({
     },
     getSession: (sessionId, signal) => request('GET', `/internal/session/${encodeURIComponent(sessionId)}`, undefined, signal),
     syncSession: (sessionId, signal) => request('POST', `/internal/session/${encodeURIComponent(sessionId)}/sync`, {}, signal),
+    compactSession: (sessionId, payload = {}, signal) =>
+      request('POST', `/internal/session/${encodeURIComponent(sessionId)}/compact`, payload, signal),
+    forkSession: (sessionId, payload = {}, signal) =>
+      request('POST', `/internal/session/${encodeURIComponent(sessionId)}/fork`, payload, signal),
     createSession: (payload) => request('POST', '/internal/session', payload),
     updateSession: (sessionId, payload) => request('PATCH', `/internal/session/${encodeURIComponent(sessionId)}`, payload),
     closeSession: (sessionId) => request('POST', `/internal/session/${encodeURIComponent(sessionId)}/close`),
@@ -265,6 +275,8 @@ export function createDaemonBackend({
     cancelTask: (taskId) => request('POST', `/internal/task/${encodeURIComponent(taskId)}/cancel`),
     answerToolPermission: (taskId, payload) =>
       request('POST', `/internal/task/${encodeURIComponent(taskId)}/permission`, payload),
+    answerUserElicitation: (taskId, payload) =>
+      request('POST', `/internal/task/${encodeURIComponent(taskId)}/elicitation`, payload),
     streamTaskEvents,
   };
 }
@@ -465,6 +477,11 @@ export function createAcpHandler({
 } = {}) {
   const effectiveApprovalMode = VALID_APPROVAL_MODES.has(approvalMode) ? approvalMode : 'default';
   let initialized = false;
+  let negotiatedClientCapabilities = {
+    elicitationForm: false,
+    sessionCompaction: false,
+    planUpdates: true,
+  };
   const sessions = new Map();
   const activeTurns = new Map();
   const pendingClientRequests = new Map();
@@ -549,6 +566,28 @@ export function createAcpHandler({
       return decision.allowed;
     } catch {
       return false;
+    }
+  }
+
+  async function requestElicitationFromHost(session, evt, signal) {
+    if (!negotiatedClientCapabilities.elicitationForm) {
+      return { action: 'cancel', content: null };
+    }
+    try {
+      const result = await requestClient('elicitation/create', {
+        sessionId: session.sessionId,
+        ...(evt.callId ? { toolCallId: evt.callId } : {}),
+        mode: 'form',
+        message: typeof evt.message === 'string' && evt.message.trim()
+          ? evt.message
+          : 'Please provide additional details.',
+        requestedSchema: isPlainObject(evt.requestedSchema)
+          ? evt.requestedSchema
+          : { type: 'object', properties: { response: { type: 'string', title: 'Response' } } },
+      }, { timeoutMs: 300_000, signal });
+      return parseAcpElicitationResponse(result);
+    } catch {
+      return { action: 'cancel', content: null };
     }
   }
 
@@ -646,6 +685,70 @@ export function createAcpHandler({
     if (!trimmed.startsWith('/')) return null;
     const [cmd, ...rest] = trimmed.slice(1).split(/\s+/);
     const argText = rest.join(' ').trim();
+
+    if (cmd === 'compact') {
+      if (typeof backend.compactSession !== 'function') {
+        return '当前后端未启用会话压缩能力。';
+      }
+      const compactionId = `compact-${session.sessionId.slice(0, 8)}-${randomUUID().slice(0, 8)}`;
+      const emitNativeCompaction = negotiatedClientCapabilities.sessionCompaction;
+      if (emitNativeCompaction) {
+        sendNotification(session.sessionId, {
+          sessionUpdate: 'compaction_update',
+          compactionId,
+          status: 'in_progress',
+        });
+      }
+      try {
+        if (!session.persisted || session.turns === 0) {
+          const emptyMsg = '当前会话尚无已完成轮次，无需压缩上下文。';
+          if (emitNativeCompaction) {
+            sendNotification(session.sessionId, {
+              sessionUpdate: 'compaction_update',
+              compactionId,
+              status: 'completed',
+              summary: [{ type: 'text', text: emptyMsg }],
+            });
+            return '';
+          }
+          return emptyMsg;
+        }
+        const compacted = await backend.compactSession(session.sessionId, {
+          instructions: argText,
+        }, signal);
+        const summaryText = typeof compacted?.summary === 'string' && compacted.summary.trim()
+          ? compacted.summary.trim()
+          : '当前会话尚无新增轮次需要压缩。';
+        if (emitNativeCompaction) {
+          sendNotification(session.sessionId, {
+            sessionUpdate: 'compaction_summary_chunk',
+            compactionId,
+            content: { type: 'text', text: summaryText },
+          });
+          sendNotification(session.sessionId, {
+            sessionUpdate: 'compaction_update',
+            compactionId,
+            status: 'completed',
+            summary: [{ type: 'text', text: summaryText }],
+          });
+          return '';
+        }
+        return [
+          `### Context Compacted (${compacted?.compactedTurns ?? 0} turn(s) distilled, next prompt opens a clean tab)`,
+          summaryText,
+        ].join('\n\n');
+      } catch (error) {
+        if (emitNativeCompaction) {
+          sendNotification(session.sessionId, {
+            sessionUpdate: 'compaction_update',
+            compactionId,
+            status: 'failed',
+            error: String(error?.message || error),
+          });
+        }
+        throw error;
+      }
+    }
 
     if (cmd === 'sync') {
       if (!session.persisted || session.turns === 0) {
@@ -759,6 +862,12 @@ export function createAcpHandler({
         if (!Number.isInteger(params.protocolVersion) || params.protocolVersion < 1) {
           throw new AcpRpcError(-32602, 'Expected a positive integer protocolVersion.');
         }
+        const rawCaps = isPlainObject(params.clientCapabilities) ? params.clientCapabilities : {};
+        negotiatedClientCapabilities = {
+          elicitationForm: isPlainObject(rawCaps.elicitation) && isPlainObject(rawCaps.elicitation.form),
+          sessionCompaction: isPlainObject(rawCaps.session) && isPlainObject(rawCaps.session.compaction),
+          planUpdates: rawCaps.plan !== false,
+        };
         initialized = true;
         return respondResult({
           protocolVersion: 1,
@@ -776,6 +885,7 @@ export function createAcpHandler({
             },
             sessionCapabilities: {
               list: {},
+              fork: {},
               resume: {},
               close: {},
               delete: {},
@@ -808,6 +918,76 @@ export function createAcpHandler({
           configOptions: buildConfigOptions(state),
         });
         announceCommandsAsync(sessionId);
+        return;
+      }
+
+      if (method === 'session/fork') {
+        const sourceSessionId = params.sessionId;
+        if (typeof sourceSessionId !== 'string' || !sourceSessionId.trim()) {
+          throw new AcpRpcError(-32602, 'session/fork requires a non-empty sessionId.');
+        }
+        if (typeof params.cwd !== 'string' || !isAbsolute(params.cwd) || params.cwd.includes('\0')) {
+          throw new AcpRpcError(-32602, 'session/fork requires an absolute cwd.');
+        }
+        if (params.cursorId != null && isPlainObject(params._meta?.jetbrains?.air?.fork)) {
+          throw new AcpRpcError(-32602, 'session/fork accepts either cursorId or _meta.jetbrains.air.fork, not both.');
+        }
+        if (activeTurns.has(sourceSessionId)) {
+          throw new AcpRpcError(-32603, 'Cannot fork session while a prompt turn is active.');
+        }
+        const additionalDirectories = parseAdditionalDirectories(params);
+        const sourceInMem = sessions.get(sourceSessionId) || null;
+        const loaded = await loadPersistedSession(sourceSessionId);
+        const sourcePersisted = loaded?.session || null;
+        if (!sourceInMem && !sourcePersisted) {
+          throw new AcpRpcError(-32602, `Unknown sessionId: ${sourceSessionId}`);
+        }
+
+        // Prefer live in-memory mode/model/transport before persisted state (`claude-agent-acp#1749`).
+        const effectiveMode = sourceInMem?.mode || sourcePersisted?.mode || 'task';
+        const effectiveModel = sourceInMem?.model || sourcePersisted?.model || 'default';
+        const effectiveTransport = sourceInMem?.toolTransport || sourcePersisted?.tool_transport || 'loopback';
+        const effectiveMcpServers = Array.isArray(params.mcpServers)
+          ? params.mcpServers
+          : (sourceInMem?.mcpServers || []);
+        const targetSessionId = randomUUID();
+
+        let forkedPersistedRow = null;
+        if ((sourceInMem?.persisted || sourcePersisted) && typeof backend.forkSession === 'function') {
+          const forkedRes = await backend.forkSession(sourceSessionId, {
+            targetSessionId,
+            cwd: resolve(params.cwd),
+            additionalDirectories,
+            mode: effectiveMode,
+            model: effectiveModel,
+            toolTransport: effectiveTransport,
+            mcpServers: effectiveMcpServers,
+          });
+          forkedPersistedRow = forkedRes?.session || null;
+        }
+
+        const forkedState = hydrateSessionState({
+          sessionId: targetSessionId,
+          cwd: params.cwd,
+          additionalDirectories,
+          persistedRow: forkedPersistedRow,
+          mcpServers: effectiveMcpServers,
+          previousState: {
+            mode: effectiveMode,
+            model: effectiveModel,
+            toolTransport: effectiveTransport,
+            turns: forkedPersistedRow?.turns ?? sourceInMem?.turns ?? sourcePersisted?.turns ?? 0,
+            persisted: Boolean(forkedPersistedRow),
+            alwaysAllowedTools: new Set(),
+          },
+        });
+
+        respondResult({
+          sessionId: targetSessionId,
+          modes: buildModeState(forkedState.mode),
+          configOptions: buildConfigOptions(forkedState),
+        });
+        announceCommandsAsync(targetSessionId);
         return;
       }
 
@@ -998,10 +1178,12 @@ export function createAcpHandler({
         try {
           const slashReply = images.length === 0 ? await handleSlashCommand(session, text, signal) : null;
           if (slashReply !== null) {
-            sendNotification(sessionId, {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: slashReply },
-            });
+            if (slashReply) {
+              sendNotification(sessionId, {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: slashReply },
+              });
+            }
             return respondResult({ stopReason: 'end_turn' });
           }
 
@@ -1035,6 +1217,7 @@ export function createAcpHandler({
             roots: [session.cwd, ...session.additionalDirectories],
             mcpServers: session.mcpServers,
             approvalMode: effectiveApprovalMode,
+            clientCapabilities: negotiatedClientCapabilities,
           }, signal);
 
           let terminalTask = null;
@@ -1059,6 +1242,11 @@ export function createAcpHandler({
                   messageId: `${thoughtMessageId}-${thoughtSegment}`,
                   content: { type: 'text', text: evt.delta },
                 });
+              } else if (evt.type === 'plan_update' && Array.isArray(evt.entries)) {
+                sendNotification(sessionId, {
+                  sessionUpdate: 'plan',
+                  entries: evt.entries,
+                });
               } else if (evt.type === 'tool_start') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
@@ -1082,6 +1270,13 @@ export function createAcpHandler({
                 backend.answerToolPermission?.(taskId, {
                   callId: evt.callId,
                   allowed: answered,
+                })?.catch?.(() => {});
+              } else if (evt.type === 'elicitation_request') {
+                const answered = await requestElicitationFromHost(session, evt, signal);
+                backend.answerUserElicitation?.(taskId, {
+                  callId: evt.callId,
+                  action: answered.action,
+                  content: answered.content,
                 })?.catch?.(() => {});
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
@@ -1175,6 +1370,8 @@ export function serveAcp({
     listSessions: (...args) => lazyBackend.client.listSessions?.(...args),
     getSession: (...args) => lazyBackend.client.getSession?.(...args),
     syncSession: (...args) => lazyBackend.client.syncSession?.(...args),
+    compactSession: (...args) => lazyBackend.client.compactSession?.(...args),
+    forkSession: (...args) => lazyBackend.client.forkSession?.(...args),
     createSession: (...args) => lazyBackend.client.createSession(...args),
     updateSession: (...args) => lazyBackend.client.updateSession(...args),
     closeSession: (...args) => lazyBackend.client.closeSession?.(...args),
@@ -1182,6 +1379,7 @@ export function serveAcp({
     submitTask: (...args) => lazyBackend.client.submitTask(...args),
     cancelTask: (...args) => lazyBackend.client.cancelTask(...args),
     answerToolPermission: (...args) => lazyBackend.client.answerToolPermission?.(...args),
+    answerUserElicitation: (...args) => lazyBackend.client.answerUserElicitation?.(...args),
     streamTaskEvents: (...args) => lazyBackend.client.streamTaskEvents(...args),
   };
 

@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   window_title TEXT,
   synced_external_count INTEGER NOT NULL DEFAULT 0,
   turns INTEGER NOT NULL DEFAULT 0,
+  compaction_summary TEXT,
+  compacted_through_task_id TEXT,
+  compacted_at INTEGER,
+  forked_from_session_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -83,6 +87,7 @@ export class TaskStore {
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec(SCHEMA);
     this.#migrateModeConstraintIfNeeded();
+    this.#migrateSessionColumnsIfNeeded();
   }
 
   #migrateModeConstraintIfNeeded() {
@@ -95,10 +100,12 @@ export class TaskStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (needsSessions) {
+        const legacyCols = this.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name);
+        const colList = legacyCols.join(', ');
         this.db.exec(`
           ALTER TABLE sessions RENAME TO sessions_legacy_mode;
           ${SCHEMA.split('CREATE TABLE IF NOT EXISTS tasks')[0]}
-          INSERT INTO sessions SELECT * FROM sessions_legacy_mode;
+          INSERT INTO sessions (${colList}) SELECT ${colList} FROM sessions_legacy_mode;
           DROP TABLE sessions_legacy_mode;
         `);
       }
@@ -111,6 +118,30 @@ export class TaskStore {
           INSERT INTO tasks SELECT * FROM tasks_legacy_mode;
           DROP TABLE tasks_legacy_mode;
         `);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  #migrateSessionColumnsIfNeeded() {
+    const existingCols = new Set(
+      this.db.prepare('PRAGMA table_info(sessions)').all().map((col) => col.name),
+    );
+    const additions = [
+      ['compaction_summary', 'TEXT'],
+      ['compacted_through_task_id', 'TEXT'],
+      ['compacted_at', 'INTEGER'],
+      ['forked_from_session_id', 'TEXT'],
+    ].filter(([name]) => !existingCols.has(name));
+    if (additions.length === 0) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [name, sqlType] of additions) {
+        this.db.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${sqlType}`);
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -384,6 +415,214 @@ export class TaskStore {
     this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
   }
 
+  listSessionCompletedTasks(sessionId, { afterTaskId = null } = {}) {
+    if (!sessionId) return [];
+    const allCompleted = this.listSessionTasks(sessionId).filter((t) => t.status === 'completed');
+    if (!afterTaskId) return allCompleted;
+    const pivotIdx = allCompleted.findIndex((t) => t.task_id === afterTaskId);
+    return pivotIdx >= 0 ? allCompleted.slice(pivotIdx + 1) : allCompleted;
+  }
+
+  recordSessionCompaction(sessionId, {
+    summary,
+    compactedThroughTaskId = null,
+    unbindConversation = true,
+  } = {}) {
+    const session = this.getSession(sessionId);
+    if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+    if (typeof summary !== 'string' || !summary.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'compaction summary must be a non-empty string.');
+    }
+    const at = this.now();
+    const pivotTaskId = compactedThroughTaskId ?? session.compacted_through_task_id ?? session.last_task_id ?? null;
+    if (unbindConversation) {
+      this.db.prepare(`
+        UPDATE sessions
+        SET
+          compaction_summary = ?,
+          compacted_through_task_id = ?,
+          compacted_at = ?,
+          conversation_url = NULL,
+          conversation_id = NULL,
+          tab_id = NULL,
+          synced_external_count = 0,
+          updated_at = ?
+        WHERE session_id = ?
+      `).run(summary.trim(), pivotTaskId, at, at, sessionId);
+    } else {
+      this.db.prepare(`
+        UPDATE sessions
+        SET
+          compaction_summary = ?,
+          compacted_through_task_id = ?,
+          compacted_at = ?,
+          updated_at = ?
+        WHERE session_id = ?
+      `).run(summary.trim(), pivotTaskId, at, at, sessionId);
+    }
+    return this.getSession(sessionId);
+  }
+
+  forkSession({
+    sourceSessionId,
+    targetSessionId,
+    cwd,
+    additionalDirectories = [],
+    mode,
+    model,
+    toolTransport,
+    attachDirectory,
+    summaryOverride = undefined,
+  } = {}) {
+    if (typeof sourceSessionId !== 'string' || !sourceSessionId.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'sourceSessionId is required.');
+    }
+    if (typeof targetSessionId !== 'string' || !targetSessionId.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'targetSessionId is required.');
+    }
+    if (sourceSessionId === targetSessionId) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'targetSessionId must differ from sourceSessionId.');
+    }
+    if (this.getSession(targetSessionId)) {
+      throw new WebAcpError('ERR_SESSION_CONFLICT', `Session already exists: ${targetSessionId}`, 409);
+    }
+
+    const source = this.getSession(sourceSessionId);
+    const effectiveCwd = cwd || source?.cwd;
+    if (typeof effectiveCwd !== 'string' || !isAbsolute(effectiveCwd)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'forkSession requires an absolute cwd.');
+    }
+    const roots = normalizeRoots([
+      effectiveCwd,
+      ...(Array.isArray(additionalDirectories) && additionalDirectories.length > 0
+        ? additionalDirectories
+        : (source?.roots || []).filter((r) => r !== source?.cwd)),
+    ]);
+    const effectiveMode = mode || source?.mode || 'task';
+    if (!VALID_MODES.has(effectiveMode)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
+    }
+    const effectiveModel = model || source?.model || 'default';
+    const effectiveTransport = toolTransport || source?.tool_transport || 'loopback';
+    if (!['loopback', 'native', 'none'].includes(effectiveTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    }
+    const resolvedAttach = attachDirectory === null
+      ? null
+      : (attachDirectory ? this.validateDirectory(attachDirectory) : (roots[0] !== '/' ? roots[0] : null));
+
+    const sourceCompleted = source ? this.listSessionCompletedTasks(sourceSessionId) : [];
+    const at = this.now();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let lastClonedTaskId = null;
+      let firstClonedMarker = null;
+      let lastClonedMarker = null;
+      let remappedCompactedThrough = null;
+      const insertTaskStmt = this.db.prepare(`
+        INSERT INTO tasks (
+          task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
+          timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
+          reply, thought, error_code, error_detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?, ?, ?, ?, 'completed', ?, ?, NULL, NULL, ?, ?)
+      `);
+
+      for (let idx = 0; idx < sourceCompleted.length; idx += 1) {
+        const srcTask = sourceCompleted[idx];
+        const clonedTaskId = `fork-${targetSessionId.slice(0, 8)}-${idx + 1}-${sha256(`${targetSessionId}:${srcTask.task_id}`).slice(0, 8)}`;
+        const clonedMarker = `gwa:${sha256(clonedTaskId).slice(0, 12)}`;
+        const clonedHash = sha256(JSON.stringify([
+          srcTask.mode,
+          srcTask.prompt,
+          srcTask.directory || null,
+          srcTask.model || null,
+          lastClonedTaskId,
+        ]));
+        const ts = at + idx;
+        insertTaskStmt.run(
+          clonedTaskId,
+          targetSessionId,
+          srcTask.mode,
+          srcTask.model,
+          srcTask.directory,
+          lastClonedTaskId,
+          srcTask.window_title,
+          srcTask.timeout_ms,
+          srcTask.react_steps,
+          clonedMarker,
+          srcTask.prompt,
+          clonedHash,
+          JSON.stringify(roots),
+          srcTask.reply,
+          srcTask.thought,
+          ts,
+          ts,
+        );
+        if (source?.compacted_through_task_id === srcTask.task_id) {
+          remappedCompactedThrough = clonedTaskId;
+        }
+        if (!firstClonedMarker) firstClonedMarker = clonedMarker;
+        lastClonedMarker = clonedMarker;
+        lastClonedTaskId = clonedTaskId;
+      }
+
+      const effectiveSummary = summaryOverride !== undefined
+        ? (summaryOverride ? String(summaryOverride).trim() : null)
+        : (source?.compaction_summary || null);
+      const effectiveCompactedThrough = summaryOverride !== undefined
+        ? lastClonedTaskId
+        : remappedCompactedThrough;
+      const effectiveCompactedAt = effectiveSummary ? (source?.compacted_at || at) : null;
+
+      // Never copy conversation_url / conversation_id / tab_id: forked session starts its next
+      // turn in a brand-new isolated browser tab seeded with the session's compacted handoff!
+      this.db.prepare(`
+        INSERT INTO sessions (
+          session_id, cwd, roots_json, mode, model, tool_transport, attach_directory,
+          conversation_url, conversation_id, tab_id, last_task_id, first_marker, last_marker,
+          window_title, synced_external_count, turns,
+          compaction_summary, compacted_through_task_id, compacted_at, forked_from_session_id,
+          created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?,
+          NULL, NULL, NULL, ?, ?, ?,
+          ?, 0, ?,
+          ?, ?, ?, ?,
+          ?, ?
+        )
+      `).run(
+        targetSessionId,
+        roots[0],
+        JSON.stringify(roots),
+        effectiveMode,
+        effectiveModel,
+        effectiveTransport,
+        resolvedAttach,
+        lastClonedTaskId,
+        firstClonedMarker,
+        lastClonedMarker,
+        source?.window_title ? `${source.window_title} (Fork)` : null,
+        sourceCompleted.length,
+        effectiveSummary,
+        effectiveCompactedThrough,
+        effectiveCompactedAt,
+        sourceSessionId,
+        at,
+        at + sourceCompleted.length,
+      );
+
+      this.db.exec('COMMIT');
+      return {
+        session: this.getSession(targetSessionId),
+        clonedTurns: sourceCompleted.length,
+      };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   get(taskId) {
     const row = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
     if (!row) return null;
@@ -461,7 +700,9 @@ export class TaskStore {
         );
       }
       if (!effectiveDir) effectiveDir = parent.directory || null;
-      inheritedUrl = inheritedUrl || parent.conversation_url || null;
+      if (!session) {
+        inheritedUrl = inheritedUrl || parent.conversation_url || null;
+      }
       inheritedTitle = inheritedTitle || parent.window_title || null;
       if (!effectiveRoots && parent.roots) effectiveRoots = parent.roots;
     }
