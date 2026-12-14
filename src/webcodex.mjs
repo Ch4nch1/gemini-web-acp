@@ -441,6 +441,9 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     'Put the object in a fenced ```json block. A fenced JSON example without a valid envelope is ordinary text.',
     'Available tools:',
     ...compactTools,
+    ...(hostTools.length
+      ? [`Host MCP tools run under the host orchestrator's policy, which decides whether a call pauses: ${hostTools.slice(0, 16).join(', ')}`]
+      : []),
     'When citing local files in your final answer, write inline backticks like `src/index.ts:42` (never Markdown links).',
   ].join('\n');
 }

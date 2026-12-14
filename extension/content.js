@@ -259,17 +259,26 @@
     };
   }
 
-  // Clicks allow or deny on the matching card fingerprint after the host answers.
+  // The newest visible card only when its fingerprint matches the one the host decided on.
+  function findMatchingCard(expectedFingerprint) {
+    const cards = getVisibleConfirmationCards();
+    if (cards.length === 0) return null;
+    const card = cards[cards.length - 1];
+    if (expectedFingerprint && cardFingerprint(card) !== expectedFingerprint) return null;
+    return card;
+  }
+
+  // allow: click the newest non-deny button. deny: click a deny button, or report that none exists.
   function clickConfirmationCard(options = {}) {
     const opts = (options && typeof options === 'object') ? options : {};
     const allow = opts.allow !== false;
     const expectedFingerprint = typeof opts.fingerprint === 'string' ? opts.fingerprint : '';
     const cards = getVisibleConfirmationCards();
-    if (cards.length === 0) return { clicked: false, reason: 'no_card' };
-    const card = cards[cards.length - 1];
-    if (expectedFingerprint && cardFingerprint(card) !== expectedFingerprint) {
-      return { clicked: false, reason: 'card_changed' };
+    if (cards.length === 0) {
+      return { clicked: false, reason: expectedFingerprint ? 'card_changed' : 'no_card' };
     }
+    const card = findMatchingCard(expectedFingerprint);
+    if (!card) return { clicked: false, reason: 'card_changed' };
     const scope = card.querySelector('.button-group') || card;
     const labelled = Array.from(scope.querySelectorAll('button'))
       .filter((b) => isCssVisible(b) && !b.disabled)
@@ -1234,14 +1243,16 @@
     if (!cur || cur === prev) return { delta: '', replace: false };
     if (!prev) return { delta: cur, replace: false };
     if (cur.startsWith(prev)) return { delta: cur.slice(prev.length), replace: false };
+    // Lines that match are kept. Only the rewritten tail is replaced, so a long reasoning
+    // block that Gemini rewrites once does not repeat every earlier line in a new bubble.
     const prevLines = prev.split('\n');
     const curLines = cur.split('\n');
-    let firstDiff = 0;
-    const commonMax = Math.min(prevLines.length, curLines.length);
-    while (firstDiff < commonMax && prevLines[firstDiff] === curLines[firstDiff]) {
-      firstDiff += 1;
+    let shared = 0;
+    while (shared < prevLines.length && shared < curLines.length && prevLines[shared] === curLines[shared]) {
+      shared += 1;
     }
-    const changedTail = curLines.slice(firstDiff).join('\n').trim();
+    // Start at the first changed line, so unchanged lines are never sent again.
+    const changedTail = curLines.slice(shared).join('\n');
     return { delta: changedTail || cur, replace: true };
   }
 

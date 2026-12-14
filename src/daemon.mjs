@@ -303,13 +303,14 @@ export class WebTaskCoordinator {
       }).then(async (allowed) => {
         const sessionId = this.inFlightTasks.get(taskId)?.sessionId;
         const fingerprint = evt.fingerprint || '';
+        const res = sessionId
+          ? await this.wsHub.request(
+              allowed ? 'APPROVE_CARD' : 'REJECT_CARD',
+              { sessionId, turnId: evt.turnId, fingerprint },
+              { timeoutMs: 4_000 },
+            ).catch(() => ({ clicked: false }))
+          : { clicked: false };
         if (allowed) {
-          if (!sessionId) return;
-          const res = await this.wsHub.request(
-            'APPROVE_CARD',
-            { sessionId, turnId: evt.turnId, fingerprint },
-            { timeoutMs: 4_000 },
-          ).catch(() => ({ clicked: false }));
           this.emitTaskEvent(taskId, {
             type: 'approval',
             callId,
@@ -320,29 +321,22 @@ export class WebTaskCoordinator {
           return;
         }
 
-        const res = sessionId
-          ? await this.wsHub.request(
-              'REJECT_CARD',
-              { sessionId, turnId: evt.turnId, fingerprint },
-              { timeoutMs: 4_000 },
-            ).catch(() => ({ clicked: false }))
-          : { clicked: false };
         this.emitTaskEvent(taskId, {
           type: 'approval_declined',
           callId,
           clickedDeny: Boolean(res?.clicked),
           ts: this.now(),
         });
+        // A card left on screen keeps the page busy until the timeout. Rejecting it clears the
+        // page; when the card offers no reject button, fail the turn instead of waiting ~9 minutes.
         if (!res?.clicked && evt.turnId) {
           const currentWaiter = this.turnWaiters.get(evt.turnId);
-          if (currentWaiter) {
-            this.turnWaiters.delete(evt.turnId);
-            currentWaiter.reject(new WebAcpError(
-              'ERR_PERMISSION_DENIED',
-              'The host denied the Gemini Web confirmation card and the card could not be dismissed.',
-              403,
-            ));
-          }
+          this.turnWaiters.delete(evt.turnId);
+          currentWaiter?.reject(new WebAcpError(
+            'ERR_PERMISSION_DENIED',
+            'The host denied the Gemini Web confirmation card and the card could not be dismissed.',
+            403,
+          ));
           if (sessionId && this.wsHub.isOnline()) {
             void this.wsHub.request('CANCEL_TURN', { sessionId, turnId: evt.turnId }, { timeoutMs: 3_000 }).catch(() => {});
           }

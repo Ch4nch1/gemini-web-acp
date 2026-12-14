@@ -391,8 +391,9 @@ test('native confirmation card forwards fingerprint, clicks deny on rejection, a
     await settle(false, 'deny-clickable');
     assert.equal(requests.some((r) => r.command === 'APPROVE_CARD'), false);
     const rejectClick = requests.find((r) => r.command === 'REJECT_CARD');
-    assert.ok(rejectClick);
+    assert.ok(rejectClick, 'deny must dismiss the card instead of leaving it on screen');
     assert.equal(rejectClick.payload.fingerprint, 'fp-deny-clickable');
+    assert.ok(events.some((e) => e.type === 'approval_declined'));
     assert.equal(rejectedErrors.length, 0);
 
     // 2) Host denies and card cannot be dismissed -> immediately rejects turnWaiter with ERR_PERMISSION_DENIED + CANCEL_TURN
@@ -414,6 +415,34 @@ test('native confirmation card forwards fingerprint, clicks deny on rejection, a
     assert.equal(click.payload.turnId, 'turn-1');
     assert.equal(click.payload.fingerprint, 'fp-allow-ok');
     assert.ok(events.some((e) => e.type === 'approval' && e.allowed === true));
+  } finally {
+    store.close();
+  }
+});
+
+test('a denied card the page cannot dismiss fails the turn instead of waiting for the timeout', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  wsHub.request = async (command) => (command === 'REJECT_CARD' ? { clicked: false, reason: 'no_deny_button' } : { clicked: true });
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
+  let rejection = null;
+  try {
+    coordinator.inFlightTasks.set('ct2', { sessionId: 's-card2', currentTurnId: 'turn-2', abortController: new AbortController() });
+    coordinator.turnWaiters.set('turn-2', {
+      taskId: 'ct2', sessionId: 's-card2', onDelta() {}, onThought() {},
+      resolve() {}, reject(err) { rejection = err; },
+    });
+    wsHub.emit('event', { type: 'APPROVAL_REQUEST', turnId: 'turn-2', fingerprint: 'fp-x', label: 'Allow once', text: 'card' });
+    for (let i = 0; i < 100 && !coordinator.pendingPermissions.has('ct2:card-fp-x'); i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    coordinator.answerToolPermission('ct2', { callId: 'card-fp-x', allowed: false });
+    for (let i = 0; i < 100 && !rejection; i += 1) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    assert.equal(rejection?.code, 'ERR_PERMISSION_DENIED');
+    assert.equal(coordinator.turnWaiters.has('turn-2'), false);
   } finally {
     store.close();
   }
