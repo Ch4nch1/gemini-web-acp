@@ -243,6 +243,105 @@ test('WebCodex v0.5.1 deterministic 127.0.0.1 project discovery, strict gwa_mcp_
   }
 });
 
+test('Mid-stream nonce self-correction monologue with prose fences recovers valid trailing gwa_mcp_call and strips aborted drafts', () => {
+  const activeNonce = '405bd5f4e6bb4c1d';
+  const tools = [
+    { name: 't3-code__t3_thread_list', description: 'List threads' },
+    { name: 'run_shell', description: 'Execute shell command' },
+  ];
+
+  const finalValidEnvelopeJson = JSON.stringify({
+    gwa_mcp_call: {
+      nonce: activeNonce,
+      calls: [
+        {
+          tool: 't3-code__t3_thread_list',
+          project: '/Users/test/workspace/project-core',
+          arguments: { allProjects: true },
+        },
+        {
+          tool: 'run_shell',
+          project: '/Users/test/workspace/project-core-wt',
+          arguments: { command: 'git status -sb' },
+        },
+        {
+          tool: 'run_shell',
+          project: '/Users/test/workspace/project-core',
+          arguments: { command: 'git show b955da16b:bff/generate-modules.ts' },
+        },
+      ],
+    },
+  });
+
+  // Verbatim structure of the live Carbon <thought>-slip failure:
+  // 1) Aborted wrong-nonce `42cb` draft at top + quoted again mid-monologue
+  // 2) Multiple mid-sentence ```json and ````json` mentions + inline `{"gwa_mcp_call":...}` prose discussion
+  // 3) Trailing ```json block with exact active nonce `405bd5f4e6bb4c1d` (both unclosed at EOF & closed)
+  const buildTranscript = ({ fencedTopDraft, closeFinalFence }) => [
+    ...(fencedTopDraft
+      ? ['```json', '{"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"', '```']
+      : ['{"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"', '']),
+    'Oops—HOLD ON! Check the exact nonce!',
+    `Look at the prompt: [Local tool protocol | mode=task | nonce=${activeNonce}]`,
+    "Whew! Good thing I caught 4c1d vs 42cb before finishing the JSON! Let's restart the ```json block cleanly—wait: I already started typing ````json` in the output stream?!",
+    'In my response so far, outside thought I emitted:',
+    '',
+    '{"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"',
+    '',
+    `gemini-web-acp extracts fenced \`\`\`\`json ... \`\`\`\` blocks and parses JSON looking for{"gwa_mcp_call": {"nonce": "${activeNonce}", ...}}!`,
+    'actually {"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"}} IS valid JSON without calls, whereas closing makes the block content `{"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"` throw SyntaxError!',
+    'In gemini-web-acp: it scans fenced ```json blocks, JSON.parses each candidate; when Object.keys(obj).length === 1 && obj.gwa_mcp_call, it validates nonce and calls!',
+    "Let's emit this cleanly now!",
+    '',
+    '```json',
+    finalValidEnvelopeJson,
+    ...(closeFinalFence ? ['```'] : []),
+  ].join('\n');
+
+  for (const variant of [
+    { fencedTopDraft: false, closeFinalFence: false },
+    { fencedTopDraft: true, closeFinalFence: false },
+    { fencedTopDraft: true, closeFinalFence: true },
+  ]) {
+    const transcript = buildTranscript(variant);
+    const calls = parseLoopbackToolCalls(transcript, { nonce: activeNonce, tools });
+    assert.equal(calls.length, 3, `variant ${JSON.stringify(variant)} must recover all 3 calls`);
+    assert.equal(calls[0].name, 't3-code__t3_thread_list');
+    assert.equal(calls[0].project, '/Users/test/workspace/project-core');
+    assert.deepEqual(calls[0].arguments, { allProjects: true });
+    assert.equal(calls[1].name, 'run_shell');
+    assert.equal(calls[1].project, '/Users/test/workspace/project-core-wt');
+    assert.equal(calls[2].name, 'run_shell');
+    assert.equal(inspectInvalidToolEnvelope(transcript, { nonce: activeNonce, tools }), null);
+
+    const standaloneAbortedLineRe = /^[ \t]*\{"gwa_mcp_call":\{"nonce":"405bd5f4e6bb42cb"[ \t]*$/m;
+    const cleanedFinal = stripLoopbackToolBlocks(transcript, { streaming: false, nonce: activeNonce, tools });
+    assert.ok(!standaloneAbortedLineRe.test(cleanedFinal), 'standalone/fenced aborted draft lines must be stripped');
+    assert.ok(!cleanedFinal.includes(finalValidEnvelopeJson), 'final tool envelope must be stripped even without closing fence');
+    assert.ok(cleanedFinal.includes('Oops—HOLD ON! Check the exact nonce!'));
+    assert.ok(cleanedFinal.includes('IS valid JSON without calls'), 'mid-sentence inline prose mention stays intact');
+
+    // Streaming monotonicity check: visible prefixes across prose with inline ```json must never oscillate
+    // or leak standalone draft lines or the trailing `gwa_mcp_call` JSON payload while it streams.
+    const streamCleaned = stripLoopbackToolBlocks(transcript, { streaming: true, nonce: activeNonce, tools });
+    assert.ok(!standaloneAbortedLineRe.test(streamCleaned));
+    assert.ok(!streamCleaned.includes(finalValidEnvelopeJson));
+  }
+
+  // Counterexample: a valid envelope followed by a LATER aborted/wrong-nonce draft must still fail closed!
+  const validThenBroken = [
+    '```json',
+    finalValidEnvelopeJson,
+    '```',
+    'Wait, also adding:',
+    '```json',
+    '{"gwa_mcp_call":{"nonce":"405bd5f4e6bb42cb"',
+    '```',
+  ].join('\n');
+  assert.equal(parseLoopbackToolCalls(validThenBroken, { nonce: activeNonce, tools }).length, 0);
+  assert.match(inspectInvalidToolEnvelope(validThenBroken, { nonce: activeNonce, tools }) || '', /Malformed or truncated JSON/);
+});
+
 test('RFC 6455 WebSocket Hub + Multi-Session Concurrency + Loopback WebCodex ReAct Loop', async () => {
   const projA = mkdtempSync(join(tmpdir(), 'gwa-proj-a-'));
   const projB = mkdtempSync(join(tmpdir(), 'gwa-proj-b-'));

@@ -2291,5 +2291,13 @@ test('unfocused Quill composer (hasFocus=false) preserves tracked <p> Block blot
   assert.ok(failEvt);
   assert.equal(failEvt.code, 'ERR_SEND_FAILED');
   assert.match(failEvt.detail, /\[diag: sent=false, editorChars=14, sendBtns=1, disabled=true, hidden=true, focus=false\]/);
+
+  // Mid-line prose ```json and ````json` spans do not count as unclosed CommonMark fences
+  assert.equal(
+    dom.hasUnclosedFence("Let's restart the ```json block—wait: I already started typing ````json` in the stream!"),
+    false,
+  );
+  assert.equal(dom.hasUnclosedFence('```json\n{"gwa_mcp_call":{"nonce":"abc"}}'), true);
+  assert.equal(dom.hasUnclosedFence('```json\n{"gwa_mcp_call":{"nonce":"abc"}}\n```'), false);
 });
 

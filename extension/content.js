@@ -1795,7 +1795,18 @@
   }
 
   function hasUnclosedFence(md) {
-    return ((String(md || '').match(/```/g) || []).length % 2) === 1;
+    const lines = String(md || '').split(/\r?\n/);
+    let openFenceLen = 0;
+    for (const line of lines) {
+      if (openFenceLen === 0) {
+        const m = line.match(/^[ \t]*(`{3,})([^`]*)$/);
+        if (m) openFenceLen = m[1].length;
+      } else {
+        const m = line.match(/^[ \t]*(`{3,})[ \t]*$/);
+        if (m && m[1].length >= openFenceLen) openFenceLen = 0;
+      }
+    }
+    return openFenceLen > 0;
   }
 
   function extractResponseMarkdown(container) {

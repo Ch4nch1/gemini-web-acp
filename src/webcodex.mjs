@@ -276,7 +276,19 @@ export function sanitizeToolOutputForWeb(rawText) {
 
 export const TOOL_CALL_ENVELOPE_KEY = 'gwa_mcp_call';
 const MAX_TOOL_CALLS_PER_TURN = 8;
-const FENCED_BLOCK_RE = /```[a-zA-Z0-9_+:-]*[ \t]*\r?\n([\s\S]*?)```/g;
+
+function trimStreamingPartialEnvelopeTail(text) {
+  const lastNl = text.lastIndexOf('\n');
+  const lineStart = lastNl === -1 ? 0 : lastNl + 1;
+  const tailTrimmed = text.slice(lineStart).trimStart();
+  if (!tailTrimmed.startsWith('{')) return text;
+  const afterBrace = tailTrimmed.slice(1).trim();
+  if (!afterBrace || `"${TOOL_CALL_ENVELOPE_KEY}":`.startsWith(afterBrace)) {
+    const cut = lastNl === -1 ? 0 : (lastNl > 0 && text[lastNl - 1] === '\r' ? lastNl - 1 : lastNl);
+    return text.slice(0, cut);
+  }
+  return text;
+}
 
 // Strict shape check for the tool-call envelope. Accepts no other keys.
 function readToolCallEnvelope(value) {
@@ -332,71 +344,190 @@ function parseRawJsonObject(text) {
   }
 }
 
-function collectCandidateJsonBlocks(markdownText) {
-  const text = String(markdownText || '');
-  const blocks = [];
-  FENCED_BLOCK_RE.lastIndex = 0;
-  let match;
-  while ((match = FENCED_BLOCK_RE.exec(text)) !== null) {
-    blocks.push({ body: match[1], fenced: true });
-  }
-  if (blocks.length === 0) {
-    const trimmed = text.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      blocks.push({ body: trimmed, fenced: false });
-    }
-  }
-  return blocks;
+function hasToolEnvelopeRootKey(text) {
+  const rawObj = parseRawJsonObject(text);
+  return Boolean(rawObj && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY));
 }
 
-// Extracts tool calls emitted by Gemini Web in Loopback ReAct mode.
-// Accepts only the strict `gwa_mcp_call` envelope with a matching prompt nonce and admitted tool name.
-// Argument field semantics remain owned by WebCodex's canonical Rust ToolCall parser on 127.0.0.1
-// (WebCodex cli.rs tools/list schemas are reduced presentation subsets, not argument validators).
-export function parseLoopbackToolCalls(markdownText, { nonce, tools = [] } = {}) {
-  const allowedNonces = new Set(
-    (Array.isArray(nonce) ? nonce : [nonce])
-      .filter((item) => typeof item === 'string' && item.trim())
-      .map((item) => item.trim()),
-  );
-  if (allowedNonces.size === 0 || !Array.isArray(tools) || tools.length === 0) return [];
-  const knownTools = new Set(
-    tools
-      .filter((tool) => isPlainObject(tool) && typeof tool.name === 'string' && tool.name.trim())
-      .map((tool) => tool.name.trim()),
-  );
-  if (knownTools.size === 0) return [];
+function looksLikeMalformedToolEnvelope(text) {
+  const trimmed = String(text || '').trim();
+  return /^\{\s*"gwa_mcp_call"\s*:/.test(trimmed);
+}
 
-  const blocks = collectCandidateJsonBlocks(markdownText);
-  let rejected = false;
-  const calls = [];
+function isEnvelopeCandidateBody(text) {
+  return Boolean(parseToolCallEnvelope(text)) || hasToolEnvelopeRootKey(text) || looksLikeMalformedToolEnvelope(text);
+}
 
-  for (const { body } of blocks) {
-    const envelope = parseToolCallEnvelope(body);
-    if (!envelope) {
-      const rawObj = parseRawJsonObject(body);
-      if (rawObj && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) {
-        rejected = true;
+function splitLinesWithOffsets(text) {
+  const lines = [];
+  let i = 0;
+  while (i < text.length) {
+    const nl = text.indexOf('\n', i);
+    if (nl === -1) {
+      const contentEnd = text.endsWith('\r') ? text.length - 1 : text.length;
+      lines.push({ line: text.slice(i, contentEnd), lineStart: i, contentEnd, nextStart: text.length });
+      break;
+    }
+    const contentEnd = nl > i && text[nl - 1] === '\r' ? nl - 1 : nl;
+    lines.push({ line: text.slice(i, contentEnd), lineStart: i, contentEnd, nextStart: nl + 1 });
+    i = nl + 1;
+  }
+  return lines;
+}
+
+// CommonMark §4.5 line-anchored backtick fences: opening info strings never contain backticks,
+// so mid-sentence ```json mentions or inline ````json` spans in prose never flip fence parity.
+function scanLineAnchoredFences(text) {
+  const lines = splitLinesWithOffsets(text);
+  const fences = [];
+  let openFence = null;
+
+  for (const rec of lines) {
+    if (!openFence) {
+      const m = rec.line.match(/^[ \t]*(`{3,})([^`]*)$/);
+      if (m) {
+        openFence = {
+          openStart: rec.lineStart,
+          bodyStart: rec.nextStart,
+          fenceLen: m[1].length,
+        };
       }
-      continue;
+    } else {
+      const m = rec.line.match(/^[ \t]*(`{3,})[ \t]*$/);
+      if (m && m[1].length >= openFence.fenceLen) {
+        fences.push({
+          start: openFence.openStart,
+          end: rec.contentEnd,
+          removeEnd: rec.nextStart,
+          body: text.slice(openFence.bodyStart, rec.lineStart),
+          fenced: true,
+          closed: true,
+        });
+        openFence = null;
+      }
     }
-    if (!allowedNonces.has(envelope.nonce)) {
-      rejected = true;
-      continue;
-    }
-    if (envelope.calls.some((call) => !knownTools.has(call.name))) {
-      rejected = true;
-      continue;
-    }
-    calls.push(...envelope.calls);
   }
 
-  return rejected ? [] : calls;
+  if (openFence) {
+    fences.push({
+      start: openFence.openStart,
+      end: text.length,
+      removeEnd: text.length,
+      body: text.slice(openFence.bodyStart),
+      fenced: true,
+      closed: false,
+    });
+  }
+  return fences;
 }
 
-// Returns a diagnostic reason ONLY when an actual JSON object with top-level key `gwa_mcp_call`
-// was emitted and rejected (never triggers on normal prose mentioning `gwa_mcp_call`).
-export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } = {}) {
+function findBalancedJsonEnd(text, openBraceIdx, limitIdx) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIdx; i < limitIdx; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (!/[\s[\]:,0-9.+\-eEtfnruael]/.test(ch)) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function scanUnfencedEnvelopeSpans(text, gapStart, gapEnd) {
+  if (gapStart >= gapEnd) return [];
+  const subLines = splitLinesWithOffsets(text.slice(gapStart, gapEnd)).map((rec) => ({
+    line: rec.line,
+    lineStart: gapStart + rec.lineStart,
+    contentEnd: gapStart + rec.contentEnd,
+    nextStart: gapStart + rec.nextStart,
+  }));
+  const spans = [];
+
+  for (let idx = 0; idx < subLines.length; idx += 1) {
+    const rec = subLines[idx];
+    if (!/^[ \t]*\{/.test(rec.line)) continue;
+    const braceOffset = rec.line.indexOf('{');
+    const braceIdx = rec.lineStart + braceOffset;
+    const closeIdx = findBalancedJsonEnd(text, braceIdx, gapEnd);
+
+    if (closeIdx !== -1) {
+      let closeLineIdx = idx;
+      while (closeLineIdx + 1 < subLines.length && subLines[closeLineIdx].contentEnd < closeIdx) {
+        closeLineIdx += 1;
+      }
+      const closeRec = subLines[closeLineIdx];
+      const trailingOnLine = text.slice(closeIdx + 1, closeRec.contentEnd);
+      if (!/^[ \t]*$/.test(trailingOnLine)) continue;
+      const body = text.slice(braceIdx, closeIdx + 1);
+      if (!isEnvelopeCandidateBody(body)) continue;
+      spans.push({
+        start: rec.lineStart,
+        end: closeRec.contentEnd,
+        removeEnd: closeRec.nextStart,
+        body,
+        fenced: false,
+        closed: true,
+      });
+      idx = closeLineIdx;
+      continue;
+    }
+
+    if (looksLikeMalformedToolEnvelope(text.slice(braceIdx, gapEnd))) {
+      let endLineIdx = idx;
+      while (endLineIdx + 1 < subLines.length) {
+        const nextLine = subLines[endLineIdx + 1].line;
+        if (!nextLine.trim() || !/^[ \t]*["{}\[\],0-9-]/.test(nextLine)) break;
+        endLineIdx += 1;
+      }
+      const endRec = subLines[endLineIdx];
+      spans.push({
+        start: rec.lineStart,
+        end: endRec.contentEnd,
+        removeEnd: endRec.nextStart,
+        body: text.slice(braceIdx, endRec.contentEnd),
+        fenced: false,
+        closed: false,
+      });
+      idx = endLineIdx;
+    }
+  }
+  return spans;
+}
+
+function scanCandidateSpans(markdownText) {
+  const text = String(markdownText || '');
+  if (!text) return [];
+  const fences = scanLineAnchoredFences(text);
+  const all = [];
+  let cursor = 0;
+  for (const fence of fences) {
+    if (fence.start > cursor) {
+      all.push(...scanUnfencedEnvelopeSpans(text, cursor, fence.start));
+    }
+    all.push(fence);
+    cursor = fence.removeEnd;
+  }
+  if (cursor < text.length) {
+    all.push(...scanUnfencedEnvelopeSpans(text, cursor, text.length));
+  }
+  return all;
+}
+
+function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], requireTools = false } = {}) {
   const allowedNonces = new Set(
     (Array.isArray(nonce) ? nonce : [nonce])
       .filter((item) => typeof item === 'string' && item.trim())
@@ -407,70 +538,132 @@ export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } =
       .filter((tool) => isPlainObject(tool) && typeof tool.name === 'string' && tool.name.trim())
       .map((tool) => tool.name.trim()),
   );
+  if (requireTools && (allowedNonces.size === 0 || knownTools.size === 0)) {
+    return { status: 'none', calls: [], reason: null };
+  }
 
-  for (const { body } of collectCandidateJsonBlocks(markdownText)) {
+  let state = { status: 'none', calls: [], reason: null };
+
+  for (const { body } of scanCandidateSpans(markdownText)) {
     const rawObj = parseRawJsonObject(body);
     if (!rawObj) {
       if (looksLikeMalformedToolEnvelope(body)) {
-        return `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block; emit one complete valid JSON object echoing the active prompt nonce.`;
+        state = {
+          status: 'invalid',
+          calls: [],
+          reason: `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block; emit one complete valid JSON object echoing the active prompt nonce.`,
+        };
       }
       continue;
     }
     if (!Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) continue;
+
     const envelope = readToolCallEnvelope(rawObj);
     if (!envelope) {
-      return `Invalid "${TOOL_CALL_ENVELOPE_KEY}" envelope shape: expected {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"...","calls":[{"tool":"<name>","arguments":{...}}]}} with 1..${MAX_TOOL_CALLS_PER_TURN} calls and no extra keys.`;
+      state = {
+        status: 'invalid',
+        calls: [],
+        reason: `Invalid "${TOOL_CALL_ENVELOPE_KEY}" envelope shape: expected {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"...","calls":[{"tool":"<name>","arguments":{...}}]}} with 1..${MAX_TOOL_CALLS_PER_TURN} calls and no extra keys.`,
+      };
+      continue;
     }
     if (allowedNonces.size > 0 && !allowedNonces.has(envelope.nonce)) {
-      return `Invalid "${TOOL_CALL_ENVELOPE_KEY}" nonce "${envelope.nonce}": must echo the current prompt nonce.`;
+      state = {
+        status: 'invalid',
+        calls: [],
+        reason: `Invalid "${TOOL_CALL_ENVELOPE_KEY}" nonce "${envelope.nonce}": must echo the current prompt nonce.`,
+      };
+      continue;
     }
-    const unknown = envelope.calls.find((call) => knownTools.size > 0 && !knownTools.has(call.name));
+    if (requireTools && allowedNonces.size === 0) {
+      state = {
+        status: 'invalid',
+        calls: [],
+        reason: `Missing active prompt nonce for "${TOOL_CALL_ENVELOPE_KEY}".`,
+      };
+      continue;
+    }
+    const unknown = knownTools.size > 0 ? envelope.calls.find((call) => !knownTools.has(call.name)) : null;
     if (unknown) {
-      return `Unknown WebCodex tool "${unknown.name}". Admitted tools: ${[...knownTools].join(', ')}.`;
+      state = {
+        status: 'invalid',
+        calls: [],
+        reason: `Unknown WebCodex tool "${unknown.name}". Admitted tools: ${[...knownTools].join(', ')}.`,
+      };
+      continue;
+    }
+
+    // Left-to-right causal resolution: a complete envelope matching the active prompt nonce
+    // supersedes an earlier aborted/wrong-nonce self-correction draft, while any trailing
+    // broken or invalid envelope after a valid one still fails closed (`valid -> invalid`).
+    if (state.status === 'valid') {
+      const combined = [...state.calls, ...envelope.calls];
+      if (combined.length > MAX_TOOL_CALLS_PER_TURN) {
+        state = {
+          status: 'invalid',
+          calls: [],
+          reason: `Invalid "${TOOL_CALL_ENVELOPE_KEY}" envelope count: maximum ${MAX_TOOL_CALLS_PER_TURN} calls per step.`,
+        };
+      } else {
+        state = { status: 'valid', calls: combined, reason: null };
+      }
+    } else {
+      state = { status: 'valid', calls: [...envelope.calls], reason: null };
     }
   }
-  return null;
+
+  return state;
 }
 
-function hasSingleEnvelopeRootKey(text) {
-  const rawObj = parseRawJsonObject(text);
-  return Boolean(rawObj && Object.keys(rawObj).length === 1 && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY));
+// Extracts tool calls emitted by Gemini Web in Loopback ReAct mode.
+// Accepts only the strict `gwa_mcp_call` envelope with a matching prompt nonce and admitted tool name.
+// Argument field semantics remain owned by WebCodex's canonical Rust ToolCall parser on 127.0.0.1
+// (WebCodex cli.rs tools/list schemas are reduced presentation subsets, not argument validators).
+export function parseLoopbackToolCalls(markdownText, { nonce, tools = [] } = {}) {
+  const evaluated = evaluateLoopbackToolEnvelope(markdownText, { nonce, tools, requireTools: true });
+  return evaluated.status === 'valid' ? evaluated.calls : [];
 }
 
-function looksLikeMalformedToolEnvelope(text) {
-  const trimmed = String(text || '').trim();
-  return /^\{\s*"gwa_mcp_call"\s*:/.test(trimmed);
+// Returns a diagnostic reason ONLY when an actual `gwa_mcp_call` block remained invalid at the end
+// of causal evaluation (never triggers on normal prose or after a valid-nonce self-correction).
+export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } = {}) {
+  const evaluated = evaluateLoopbackToolEnvelope(markdownText, { nonce, tools, requireTools: false });
+  return evaluated.status === 'invalid' ? evaluated.reason : null;
 }
 
-// Strips tool-call envelopes and holds back unfinished fences while streaming,
-// so ACP clients see clean prose and visible prefixes never shrink.
+// Strips tool-call envelopes (including aborted `{"gwa_mcp_call":...` drafts and unclosed trailing
+// tool fences) and holds back unfinished line-anchored fences while streaming, so ACP clients see
+// clean prose and mid-sentence ``` mentions never oscillate visible prefixes.
 export function stripLoopbackToolBlocks(markdownText, { streaming = false, nonce, tools = [] } = {}) {
   const hasValidationCtx = nonce !== undefined && Array.isArray(tools) && tools.length > 0;
   const raw = String(markdownText || '');
-  let out = raw.replace(/```[a-zA-Z0-9_+:-]*[ \t]*\r?\n([\s\S]*?)```/g, (full, body) => {
-    const isEnvelope = hasValidationCtx
-      ? parseLoopbackToolCalls(full, { nonce, tools }).length > 0 ||
-        Boolean(parseToolCallEnvelope(body)) ||
-        hasSingleEnvelopeRootKey(body) ||
-        looksLikeMalformedToolEnvelope(body)
-      : Boolean(parseToolCallEnvelope(body)) || hasSingleEnvelopeRootKey(body) || looksLikeMalformedToolEnvelope(body);
-    return isEnvelope ? '' : full;
-  });
+  if (!raw) return '';
 
-  const trimmedOut = out.trim();
-  if (
-    trimmedOut.startsWith('{') &&
-    (parseToolCallEnvelope(trimmedOut) || hasSingleEnvelopeRootKey(trimmedOut) || looksLikeMalformedToolEnvelope(trimmedOut))
-  ) {
-    out = '';
+  const spans = scanCandidateSpans(raw);
+  const parts = [];
+  let cursor = 0;
+
+  for (const span of spans) {
+    const isEnvelope = span.fenced
+      ? (hasValidationCtx
+          ? parseLoopbackToolCalls(raw.slice(span.start, span.end), { nonce, tools }).length > 0 ||
+            isEnvelopeCandidateBody(span.body)
+          : isEnvelopeCandidateBody(span.body))
+      : true;
+    const shouldDrop = span.fenced
+      ? (span.closed ? isEnvelope : (streaming || isEnvelope))
+      : true;
+
+    if (shouldDrop) {
+      if (span.start > cursor) parts.push(raw.slice(cursor, span.start));
+      cursor = span.end;
+    }
   }
+  if (cursor < raw.length) parts.push(raw.slice(cursor));
 
+  let out = parts.join('');
   if (streaming) {
-    // Hold back only an unclosed fenced block. A trailing single backtick must stay,
-    // or the final text differs from the streamed prefix and its tail repeats as a new chunk.
-    const fenceCount = out.split('```').length - 1;
-    const lastFence = out.lastIndexOf('```');
-    if (fenceCount % 2 === 1 && lastFence !== -1) out = out.slice(0, lastFence);
+    out = trimStreamingPartialEnvelopeTail(out);
   }
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
