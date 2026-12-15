@@ -259,6 +259,37 @@ test('browser discovery reports Chrome for Testing distinctly from branded Chrom
   }
 });
 
+test('browser discovery on Linux prefers PATH unpacked-capable Chromium and falls back to google-chrome', () => {
+  const fakeBin = mkdtempSync(join(tmpdir(), 'gwa-linux-bins-'));
+  try {
+    const fakeChromium = join(fakeBin, 'chromium');
+    const fakeChrome = join(fakeBin, 'google-chrome');
+    writeFileSync(fakeChromium, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const autoTarget = detectChromiumTarget({ PATH: fakeBin }, { platform: 'linux' });
+    assert.equal(autoTarget?.appName, 'Chromium');
+    assert.equal(autoTarget?.supportsUnpackedExtension, true);
+    assert.equal(autoTarget?.executable, fakeChromium);
+
+    const forcedChrome = detectChromiumTarget(
+      { PATH: fakeBin, GEMINI_WEB_ACP_BROWSER: 'chrome' },
+      { platform: 'linux' },
+    );
+    assert.equal(forcedChrome?.appName, 'Google Chrome');
+    assert.equal(forcedChrome?.supportsUnpackedExtension, false);
+    assert.equal(forcedChrome?.executable, fakeChrome);
+
+    rmSync(fakeChromium);
+    const fallbackChrome = detectChromiumTarget({ PATH: fakeBin }, { platform: 'linux' });
+    assert.equal(fallbackChrome?.appName, 'Google Chrome');
+    assert.equal(fallbackChrome?.supportsUnpackedExtension, false);
+    assert.ok(fallbackChrome?.extensionLoadWarning);
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+  }
+});
+
 test('SingletonLock and extensionless branded Chrome upgrade flag are detected cleanly', () => {
   const state = mkdtempSync(join(tmpdir(), 'gwa-bstate-'));
   try {

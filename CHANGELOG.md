@@ -27,9 +27,9 @@
 
 #### 4. Release 守护进程三态清晰托管、`launchd` 协同与双轨快速上手
 - `/internal/health`、`gemini-web-acp status` 与 ACP `/health` 新增 `hostingMode` 自描述字段（`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`）。
-- **开箱即用零配置**：未配置 `launchd` 的 Release 用户在 T3 Code / Orca 首次连接时由 `acp` 自动按需拉起单实例后台守护进程（`acp-autospawn`），未安装 `webcodex` 时自动回退内置 Node 24 工作区工具集。
+- **开箱即用零配置**：未配置 `launchd` 的 Release 用户在 T3 Code 首次连接时由 `acp` 自动按需拉起单实例后台守护进程（`acp-autospawn`）；推荐搭配 `webcodex` 使用 8 工具异步引擎，未安装时自动回退内置 Node 24 工作区工具集。
 - **`launchd` 零抢端口协同**：在已加载 macOS LaunchAgent 时执行 `gemini-web-acp restart-daemon`，会自动先优雅排空旧端口进程再委托 `launchctl kickstart -k` 重启，杜绝手工重启与 `launchd` 双轨抢占端口。
-- **普通用户双轨安装文档**：`README.md` 顶部新增「Release 快速上手（普通用户双轨安装）」，并行提供「一键复制给 AI 代装（含最小闭环后 ACP 自举说明）」与「纯手动 4 步解压安装」，并明确指向后续可选的 WebCodex、`launchd` 与环境变量调优章节。
+- **普通用户双轨安装、T3 Code 首选配置与平台支持矩阵**：`README.md` 顶部新增「Release 快速上手（普通用户双轨安装）」（AI 一键代装 + 纯手动 4 步 + T3 Code 配置片段 + 推荐搭配 WebCodex）与平台支持矩阵，并在 `src/browser.mjs` 补齐 Linux `PATH` 浏览器自动探测。
 
 #### 构建产物（Release Assets）
 - `gemini-web-acp-v0.3.0.tar.gz`：开箱即用单仓全量运行包（含 Node 24 核心、内置回退工作区工具、MV3 扩展源码、许可证与校验脚本）
@@ -60,5 +60,5 @@
 
 #### 4. Explicit 3-Mode Release Daemon Hosting, `launchd` Cooperation & Dual-Track Quickstart
 - Added `hostingMode` (`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`) to `/internal/health`, `gemini-web-acp status`, and ACP `/health`.
-- Out-of-the-box release installations work with **zero supervisor setup** via `acp-autospawn` on first T3 Code / Orca connection (falling back to the built-in zero-dependency Node 24 workspace tools when `webcodex` is absent), while `restart-daemon` automatically detects loaded macOS `launchd` LaunchAgents and delegates to `launchctl kickstart -k` instead of hijacking port `18769` with an unmanaged process.
-- Added a dual-track **Release Quickstart** section at the top of `README.md` covering both a copy-paste AI-assisted install prompt (including post-bootstrap ACP self-upgrade notes) and a standalone 4-step manual install flow, with links to optional WebCodex, `launchd`, and environment-variable tuning.
+- Out-of-the-box release installations work with **zero supervisor setup** via `acp-autospawn` on first T3 Code connection (WebCodex is recommended for its 8-tool async job engine, with automatic fallback to built-in zero-dependency Node 24 workspace tools), while `restart-daemon` automatically detects loaded macOS `launchd` LaunchAgents and delegates to `launchctl kickstart -k` instead of hijacking port `18769` with an unmanaged process.
+- Added a dual-track **Release Quickstart** (AI-assisted prompt + 4-step manual install + T3 Code configuration snippet + recommended WebCodex pairing), a platform support matrix in `README.md`, and Linux `PATH` browser auto-detection in `src/browser.mjs`.

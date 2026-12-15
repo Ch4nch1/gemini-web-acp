@@ -48,6 +48,18 @@ const BRANDED_CHROME_APP = {
   supportsUnpackedExtension: false,
 };
 
+const LINUX_UNPACKED_CAPABLE_BINS = [
+  { appName: 'Chromium', bins: ['chromium', 'chromium-browser'], supportsUnpackedExtension: true },
+  { appName: 'Brave Browser', bins: ['brave-browser', 'brave'], supportsUnpackedExtension: true },
+  { appName: 'Microsoft Edge', bins: ['microsoft-edge', 'microsoft-edge-stable'], supportsUnpackedExtension: true },
+];
+
+const LINUX_BRANDED_CHROME_BINS = {
+  appName: 'Google Chrome',
+  bins: ['google-chrome', 'google-chrome-stable'],
+  supportsUnpackedExtension: false,
+};
+
 const BRANDED_CHROME_WARNING =
   'Branded Google Chrome ignores --load-extension; install Chrome for Testing / Edge / Brave or load extension/ manually via chrome://extensions.';
 
@@ -121,12 +133,33 @@ export function isExtensionInstalledInProfile(profileDir) {
   return false;
 }
 
-function findPlaywrightChromeForTesting(homeDir) {
-  const cacheRoots = [
-    join(homeDir, 'Library', 'Caches', 'ms-playwright'),
-    join(homeDir, '.cache', 'ms-playwright'),
-  ];
-  const archDirs = ['chrome-mac-arm64', 'chrome-mac'];
+function findExecutableInPath(binName, pathEnv = process.env.PATH || '') {
+  const dirs = String(pathEnv || '').split(':').filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = join(dir, binName);
+    if (isExecutableFile(candidate)) {
+      return resolve(candidate);
+    }
+  }
+  return null;
+}
+
+function findPlaywrightChromeForTesting(homeDir, platform = process.platform) {
+  const cacheRoots = platform === 'linux'
+    ? [join(homeDir, '.cache', 'ms-playwright')]
+    : [
+        join(homeDir, 'Library', 'Caches', 'ms-playwright'),
+        join(homeDir, '.cache', 'ms-playwright'),
+      ];
+  const candidates = platform === 'linux'
+    ? [
+        ['chrome-linux', 'chrome'],
+        ['chrome-linux64', 'chrome'],
+      ]
+    : [
+        ['chrome-mac-arm64', 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'],
+        ['chrome-mac', 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'],
+      ];
 
   for (const cacheRoot of cacheRoots) {
     let entries = [];
@@ -140,13 +173,8 @@ function findPlaywrightChromeForTesting(homeDir) {
       .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
 
     for (const dirName of chromiumDirs) {
-      for (const archDir of archDirs) {
-        const candidate = join(
-          cacheRoot,
-          dirName,
-          archDir,
-          'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-        );
+      for (const [archDir, relBin] of candidates) {
+        const candidate = join(cacheRoot, dirName, archDir, relBin);
         if (isExecutableFile(candidate)) {
           return {
             mode: 'exec',
@@ -162,7 +190,51 @@ function findPlaywrightChromeForTesting(homeDir) {
   return null;
 }
 
-export function detectChromiumTarget(env = process.env) {
+function detectLinuxChromiumTarget(env, home, preferred) {
+  const pathEnv = env.PATH ?? process.env.PATH ?? '';
+  const findBranded = () => {
+    for (const bin of LINUX_BRANDED_CHROME_BINS.bins) {
+      const exe = findExecutableInPath(bin, pathEnv);
+      if (exe) {
+        return {
+          mode: 'exec',
+          executable: exe,
+          appName: LINUX_BRANDED_CHROME_BINS.appName,
+          supportsUnpackedExtension: false,
+          extensionLoadWarning: BRANDED_CHROME_WARNING,
+        };
+      }
+    }
+    return null;
+  };
+
+  if (preferred === 'chrome') {
+    const branded = findBranded();
+    if (branded) return branded;
+  }
+
+  for (const item of LINUX_UNPACKED_CAPABLE_BINS) {
+    for (const bin of item.bins) {
+      const exe = findExecutableInPath(bin, pathEnv);
+      if (exe) {
+        return {
+          mode: 'exec',
+          executable: exe,
+          appName: item.appName,
+          supportsUnpackedExtension: true,
+          extensionLoadWarning: null,
+        };
+      }
+    }
+  }
+
+  const playwrightCft = findPlaywrightChromeForTesting(home, 'linux');
+  if (playwrightCft) return playwrightCft;
+
+  return findBranded();
+}
+
+export function detectChromiumTarget(env = process.env, { platform = process.platform } = {}) {
   if (env.GEMINI_WEB_ACP_BROWSER_BIN && existsSync(env.GEMINI_WEB_ACP_BROWSER_BIN)) {
     const exe = resolve(env.GEMINI_WEB_ACP_BROWSER_BIN);
     return {
@@ -175,8 +247,13 @@ export function detectChromiumTarget(env = process.env) {
   }
 
   const home = realUserHomeDir();
-  const appRoots = ['/Applications', join(home, 'Applications')];
   const preferred = (env.GEMINI_WEB_ACP_BROWSER || 'auto').trim().toLowerCase();
+
+  if (platform === 'linux') {
+    return detectLinuxChromiumTarget(env, home, preferred);
+  }
+
+  const appRoots = ['/Applications', join(home, 'Applications')];
 
   if (preferred === 'chrome') {
     for (const root of appRoots) {
@@ -210,7 +287,7 @@ export function detectChromiumTarget(env = process.env) {
   }
 
   // 2. Playwright cached Google Chrome for Testing
-  const playwrightCft = findPlaywrightChromeForTesting(home);
+  const playwrightCft = findPlaywrightChromeForTesting(home, platform);
   if (playwrightCft) {
     return playwrightCft;
   }

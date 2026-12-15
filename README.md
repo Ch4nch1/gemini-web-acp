@@ -1,12 +1,14 @@
 # gemini-web-acp
 
-**零 macOS 辅助功能 TCC 掉签、零 Tailnet 依赖、零第三方 npm 包：受管隔离浏览器多页签并发 + `127.0.0.1` WebCodex / 内置 Node 24 双引擎本地工作区 + 标准 ACP v1（T3 Code / Orca / Zed）**。
+**零 macOS 辅助功能 TCC 掉签、零 Tailnet 依赖、零第三方 npm 包：受管隔离浏览器多页签并发 + `127.0.0.1` WebCodex（推荐）/ 内置 Node 24 双引擎本地工作区 + 标准 ACP v1（首选 T3 Code）**。
 
 采用零外部依赖的 Node 24 单核架构，用 **受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket + `/app/<conversationId>` URL 精确路由** 彻底替代单窗口抢焦点的桌面 Accessibility GUI 操控。
 
 ## Release 快速上手（普通用户双轨安装）
 
-从 GitHub Releases 下载 `gemini-web-acp-v0.3.0.tar.gz` 与 `SHA256SUMS.txt` 即可开箱使用（前置要求：**Node.js >= 24** + 任意 Chromium 系浏览器）。**零第三方 npm 依赖，无需 `npm install`，也无需预先安装 `webcodex`**（默认自动启用内置 Node 24 本地工作区工具集，且默认采用 `acp-autospawn` 按需后台拉起守护进程）。
+**首选推荐组合：T3 Code（ACP 宿主）+ WebCodex（本地工作区引擎）**。
+
+从 GitHub Releases 下载 `gemini-web-acp-v0.3.0.tar.gz` 与 `SHA256SUMS.txt` 即可开箱使用（前置要求：**Node.js >= 24** + 任意 Chromium 系浏览器）。**零第三方 npm 依赖，无需 `npm install`**；未安装 `webcodex` 时会自动回退到内置 Node 24 工作区工具集（4 工具），**但强烈推荐安装 [`webcodex`](https://github.com/yyjeqhc/webcodex)** 以解锁 8 工具异步长任务托管（`observe_jobs` / `stop_job`）与多仓库隔离；守护进程默认采用 `acp-autospawn` 按需后台拉起，无需预配常驻服务。
 
 ### 方式 A：让 AI 帮你装（推荐，复制提示词给 Claude Code / Codex / Cursor 等任意 AI）
 
@@ -43,10 +45,38 @@ node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
 node --no-warnings src/cli.mjs status
 ```
 
-**可选进阶升级（按需启用，详见下方章节）**：
-- **升级本地工具引擎**：本机安装 `webcodex` 后会自动从内置 4 工具切换为 8 工具引擎（支持 `observe_jobs` / `stop_job` 异步长任务托管与多仓库隔离）。
+### 首选宿主 T3 Code 手动配置参考
+
+运行 `node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply` 会自动无损写入并备份 `~/.t3/userdata/settings.json`。如需手动核对或配置，可在 `providers` 下加入：
+
+```json
+"gemini-web-acp": {
+  "driver": "acpRegistry",
+  "displayName": "Gemini Web (Multi-Tab + WebCodex)",
+  "enabled": true,
+  "config": {
+    "source": "local",
+    "commandPath": "/Users/example/.local/share/gemini-web-acp/src/cli.mjs",
+    "commandArgs": ["acp"],
+    "authMethodId": "",
+    "distribution": "auto",
+    "customModels": []
+  }
+}
+```
+
+**推荐搭配与进阶升级（详见下方章节）**：
+- **推荐安装 `webcodex`**：本机安装 `webcodex` 后会自动从内置 4 工具升级为 8 工具引擎（支持 `observe_jobs` / `stop_job` 异步长任务托管、多仓库隔离与 `read_tool_manifest` 动态工具发现）。
 - **升级开机常驻**：参考下方「可选系统级常驻与崩溃自愈（macOS `launchd`）」加载 LaunchAgent。
 - **自定义运行参数**：在 `launchd` plist 的 `EnvironmentVariables` 或启动环境中配置下方「运行时与五段式换页调优配置」与「安全护栏与保留回退开关」。
+
+## 平台支持矩阵
+
+| 平台 | 支持状态 | 说明 |
+|---|---|---|
+| **macOS** | **完整支持（实机验证）** | 自动探测 `/Applications` 浏览器、`open -g -n` 无抢焦后台启动、`MacWebContentsOcclusion` 防遮挡、`launchd` 协同均已实机跑通。 |
+| **Linux** | **实验性支持（CI 通过）** | `ubuntu-latest` 全量测试与打包通过；自动探测 `PATH` 中的 `chromium` / `chromium-browser` / `brave-browser` / `microsoft-edge` / Playwright CfT / `google-chrome`，也可用 `GEMINI_WEB_ACP_BROWSER_BIN` 指定浏览器路径；支持 `systemd` `INVOCATION_ID` 自动识别。 |
+| **Windows** | **暂未原生适配** | 核心 Node 24 协议与内置 `run_shell` 已含 `cmd.exe` 分支，但 `src/browser.mjs` 的进程归属校验仍依赖 Unix `ps` 命令且未覆盖 Windows 浏览器路径与 CI 矩阵。 |
 
 ## 五层正交融合架构（100% 宽松 MIT / Apache-2.0 协议）
 
@@ -60,13 +90,13 @@ node --no-warnings src/cli.mjs status
    - `extension/content.js`：兼容中英文 Gemini 4 元素周期表模型菜单（自动切 `List view` / `列表视图`、剥离原子序数前缀、家族级零弹窗匹配与切换后回读校验）、中英文 5 小时/周限额解析（区分 `已使用` 与 `剩余`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）+ 内置零依赖 Node 24 本地工具回退（`src/builtin-tools.mjs`）—— 开箱即用双引擎工作区后端**：
    - **单仓开箱即用回退（零外部 CLI 强依赖）**：本机未安装 `webcodex` 时，自动回退到内置 Node 24 零依赖工作区工具集（`read_files`、`search_project_texts`、`edit_project_files` 带 `sha256:<hex>` `expected_read_revision` 乐观锁与 `realpathSync` 根目录边界隔离、`run_shell`），解压即可直接用于读写代码与跑单测。
-   - **默认 `loopback` WebCodex 引擎（已安装 `webcodex` 时自动接管）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受匹配本步底部锚定 8 位 `nonce` 的单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`（采用 CommonMark §4.5 行首锚定围栏、非围栏平衡 JSON 扫描与左到右因果纠错折叠：后序合法块自动覆盖前序废弃草稿，后序坏块严格 Fail-Closed，普通 JSON 代码块始终原样显示）。
+   - **默认 `loopback` WebCodex 引擎（已安装 `webcodex` 时自动接管）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code 等标准 ACP 宿主实时推送原生 `tool_call` / `tool_call_update` 卡片。工具调用只接受匹配本步底部锚定 8 位 `nonce` 的单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`（采用 CommonMark §4.5 行首锚定围栏、非围栏平衡 JSON 扫描与左到右因果纠错折叠：后序合法块自动覆盖前序废弃草稿，后序坏块严格 Fail-Closed，普通 JSON 代码块始终原样显示）。
    - **可选 `native` 模式（Google 云端原生 Custom App）**：需要跨端云原生 Function Calling 时，不走不稳定的 Tailnet，直接用 WebCodex 官方内置的 **Cloudflare Named Tunnel（`webcodex environment configure-tunnel --oauth-dcr true`）** 或自有域名 VPS HTTPS 反代，在会话内输入 `/transport native` 请求 `@WebCodex` Chip；原生授权卡片由用户或宿主策略明确确认。
 3. **ZeroG + `MCP-SuperAssistant-G` 核心状态机不变量（零 GPL 代码拷入）**：
    - `sessionTabs` 多页签并发池：仅对「粘贴并点发送（约 1.5 至 2.5 秒）」加短互斥锁，`submitted` 后立即释放让多个会话页签后台并发生成，并每 `2200ms` 在并发生成中的受管页签间轮换 `active: true` 破除 Chromium 后台降频。
    - 首轮 `/app` 跳 `/app/<id>` URL 迁移实时回写 SQLite（`TAB_URL_MIGRATED`，含 MV3 重启跨周期 `allowUrlMigration` 持久化），跨线程 `A -> B -> A` 直接按 URL 精确寻址。
    - 分层超时不变量：`toolCall (120s) < wsRpc (133s) < turnTotal (600s)`。
-4. **极薄宿主编排管道（T3 Code / Orca 原生能力直通，零重复造轮子）**：
+4. **极薄宿主编排管道（T3 Code 等 ACP 宿主原生能力直通，零重复造轮子）**：
    - **宿主 Stdio MCP 内存桥（`src/mcp-stdio.mjs`）**：在 `session/new`、`session/load`、`session/resume` 中按会话内存态挂载宿主下发的 stdio `mcpServers`（如 T3 Code 的 `t3_worktree_status`、`t3_thread_fork`、`t3_worktree_handoff`、`preview_snapshot`），保留 MCP `2025-06-18` `ToolAnnotations` 并按 `<server>__<tool>` 注入同一 `gwa_mcp_call` ReAct 循环；凭据绝不落盘 SQLite，会话关闭即回收子进程。
    - **多模态图片输入与截图回传（`promptCapabilities.image: true`）**：支持 ACP `image` 与 `resource(blob)` 图片块（`png`/`jpeg`/`webp`/`gif`，单轮最多 4 张、单张上限 10 MiB），并将宿主 MCP 工具返回的截图自动在下一步 ReAct 粘贴回 Gemini Web（`DataTransfer` 粘贴 + `<input type="file">` 兜底 + 上传 Spinner 等待，零自建 `MediaStore`）。
    - **细粒度 ACP v1 权限回调（`session/request_permission`）与软链安全根目录隔离**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、未折叠软链 `locations` 映射及 `realpathSync.native` 根目录包含校验；`allow-always`（`Allow for session`）按安全 Shell 子命令（如 `cmd:git:status`、`cmd:npm:test`，拒绝管道/元字符/解释器与危险二进制）及工作区根目录内纯 `edit` 细粒度缓存，且 `--approval-mode auto-edit` 强制拦截 `delete` / `move` 与越界路径。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
@@ -85,11 +115,11 @@ node --no-warnings src/cli.mjs status
   - 官方用量限额直达探测（`/internal/quota` 后台直连 `https://gemini.google.com/usage`、空闲窗口内静默解限流与原活动页签恢复，实机解析出中文 5 小时与每周已用/剩余百分比及重置时间并在探测后自动回收临时页签）；
   - `scripts/journeys/t3-journey.mjs --real` 真实 ACP stdio 子进程双轮会话旅程：首轮 `/app -> /app/<conversation-id>` URL 迁移、独立 SQLite `turns: 1 -> 2` 状态回写校验、次轮同 URL 跨轮随机标签召回、`session/close` 与测试页签自动回收；
   - `launchd` 常驻守护进程、本机 `127.0.0.1` WebCodex 8 工具连接探针、执行位补齐与软链 CLI 入口解析；
-  - T3 Code ACP v1 协议代际协商（`protocolVersion: 1`）与 Orca `1.4.301` `--acp --approval-mode default --version` 版本门槛探测。
+  - T3 Code ACP v1 协议代际协商（`protocolVersion: 1`）与多模型列表动态探测。
 - **离线契约、VM DOM 与多进程替身验证（Contract & Fixture Verified —— 提供 `--real` 旅程供真机复核）**：
   - 英文及小数百分比配额文案分支、`/app` 设置菜单回退路径与模型家族零弹窗快路径；
   - 多会话 `2200ms` 页签轮换、MV3 `hydrationPromise` 冷唤醒恢复（`GWA-CE-003`）、`/compact` 临时页签压缩换页、`session/fork` 物理页签隔离、`elicitation/create` 表单问答、多模态图片粘贴回传与原生 `remy-confirmation-card-v2` 默认人工聚焦接管（及可选宿主审批点击）；
-  - `eof` / `broken-pipe` / `session/close` 断连取消与从 T3 Code / Orca 图形界面直接发起的完整多步工具回合（可通过下方 `scripts/journeys/*.mjs --real` 在已登录浏览器上单次复核）。
+  - `eof` / `broken-pipe` / `session/close` 断连取消与从 T3 Code 图形界面直接发起的完整多步工具回合（可通过下方 `scripts/journeys/*.mjs --real` 在已登录浏览器上单次复核）。
 - **明确不声称支持（Explicitly Not Claimed）**：
   - 不提取或复用日常浏览器的 Cookie、Keychain 登录态或非公开 Google 内部 API / Antigravity 凭据；
   - 不支持音频提示块（`promptCapabilities.audio: false`）；
@@ -190,7 +220,7 @@ npm run build:release
 ### 1. 默认开箱即用：按需自动拉起（`hostingMode: "acp-autospawn"`，零配置 / 跨平台）
 
 - **Release 发行包开箱默认形态，无需预装 `launchd` 或手动常开终端**。
-- 当 T3 Code（`gemini-web-acp acp`）或 Orca（`gemini-web-acp --acp`）发起请求且 `127.0.0.1:18769` 尚未监听时，`createDaemonBackend` 会自动单次合并拉起后台 `daemon` 进程，并将结构化日志写入 `<GEMINI_WEB_ACP_DIR>/daemon.log`（默认 `<install-dir>/runtime-data/daemon.log`）。
+- 当 T3 Code（`gemini-web-acp acp`）等 ACP 宿主发起请求且 `127.0.0.1:18769` 尚未监听时，`createDaemonBackend` 会自动单次合并拉起后台 `daemon` 进程，并将结构化日志写入 `<GEMINI_WEB_ACP_DIR>/daemon.log`（默认 `<install-dir>/runtime-data/daemon.log`）。
 
 ### 2. 手动 CLI 启停（`hostingMode: "cli-foreground"` / `"cli-detached"`）
 
