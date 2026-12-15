@@ -25,10 +25,11 @@
 - **五段式压缩换页与同页续轮宿主包装去重（零静默截断）**：自动剥离宿主注入的静态大体量 XML 包装（如 T3 Code 约 8.1KB 的 `<t3_code_instructions>` 与 `<workspace_folders>`），同页第 2 轮起自动折叠重复宿主包装（降低约 90% 粘贴体积）；换页接力统一采用 OpenCode 风格五段式锚定状态（`Objective` 头尾完整保留 + 全文扫描提取 `Important Details` 约束/标题/问题 + `Work State` + `Next Move` + `Relevant Files`），既不静默截断也不把数万字原文硬塞进新页签。
 - **8 位底部锚定 `nonce`、CommonMark 行首围栏与中途纠错自救恢复**：将 `gwa_mcp_call` `nonce` 精简为 8 位并在提示词最底部重复锚定；升级为 CommonMark §4.5 行首锚定围栏扫描、非围栏平衡 JSON 提取与从左到右因果折叠（后序匹配当前 `nonce` 的合法块自动覆盖前序废弃草稿并剥离残片，后序坏块仍严格 Fail-Closed，独立坏块触发自动重试）；触达 `GEMINI_WEB_ACP_MAX_REACT_STEPS`（默认 `16` 步，默认单页 `10` 步 / `90K` 字符换页）时自动撤除工具协议执行最终汇总步，并修复 `/models` 探测覆盖显式配置模型的问题。
 
-#### 4. Release 守护进程三态清晰托管与 `launchd` 协同
+#### 4. Release 守护进程三态清晰托管、`launchd` 协同与双轨快速上手
 - `/internal/health`、`gemini-web-acp status` 与 ACP `/health` 新增 `hostingMode` 自描述字段（`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`）。
-- **开箱即用零配置**：未配置 `launchd` 的 Release 用户在 T3 Code / Orca 首次连接时由 `acp` 自动按需拉起单实例后台守护进程（`acp-autospawn`）。
+- **开箱即用零配置**：未配置 `launchd` 的 Release 用户在 T3 Code / Orca 首次连接时由 `acp` 自动按需拉起单实例后台守护进程（`acp-autospawn`），未安装 `webcodex` 时自动回退内置 Node 24 工作区工具集。
 - **`launchd` 零抢端口协同**：在已加载 macOS LaunchAgent 时执行 `gemini-web-acp restart-daemon`，会自动先优雅排空旧端口进程再委托 `launchctl kickstart -k` 重启，杜绝手工重启与 `launchd` 双轨抢占端口。
+- **普通用户双轨安装文档**：`README.md` 顶部新增「Release 快速上手（普通用户双轨安装）」，并行提供「一键复制给 AI 代装（含最小闭环后 ACP 自举说明）」与「纯手动 4 步解压安装」，并明确指向后续可选的 WebCodex、`launchd` 与环境变量调优章节。
 
 #### 构建产物（Release Assets）
 - `gemini-web-acp-v0.3.0.tar.gz`：开箱即用单仓全量运行包（含 Node 24 核心、内置回退工作区工具、MV3 扩展源码、许可证与校验脚本）
@@ -57,6 +58,7 @@
 - **Unified 5-Section Prompt/Rollover Compaction & Follow-Up Host Wrapper Deduplication**: Automatically unwraps ~8KB static host XML wrappers (`<t3_code_instructions>`, `<pull_request_linking>`, `<workspace_folders>`), deduplicates them on Turn 2+ within the same tab, and distills oversized prompts into the anchored 5-section state (`Objective` head+tail + full-scan `Important Details` constraints/questions + `Work State` + `Next Move` + `Relevant Files`) without silent `.slice()` truncation or multi-ten-thousand-char Quill paste lag.
 - **8-Char Bottom-Anchored Nonces, CommonMark Line-Anchored Fences & Causal Self-Correction Recovery**: Shortened tool-call nonces to 8 hex chars anchored right at the bottom of prompts, upgraded envelope parsing and `hasUnclosedFence` to CommonMark §4.5 line-anchored fences plus balanced unfenced JSON scanning and causal left-to-right folding (recovering valid trailing active-nonce self-corrections while failing closed on trailing broken drafts and auto-retrying truncated `{"gwa_mcp_call":...` blocks), added a zero-tool final synthesis step at `GEMINI_WEB_ACP_MAX_REACT_STEPS` (default `16`, rollover at `10` steps / `90K` chars), and prevented `/models` from clobbering explicitly configured session models.
 
-#### 4. Explicit 3-Mode Release Daemon Hosting & `launchd` Cooperation
+#### 4. Explicit 3-Mode Release Daemon Hosting, `launchd` Cooperation & Dual-Track Quickstart
 - Added `hostingMode` (`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`) to `/internal/health`, `gemini-web-acp status`, and ACP `/health`.
-- Out-of-the-box release installations work with **zero supervisor setup** via `acp-autospawn` on first T3 Code / Orca connection, while `restart-daemon` automatically detects loaded macOS `launchd` LaunchAgents and delegates to `launchctl kickstart -k` instead of hijacking port `18769` with an unmanaged process.
+- Out-of-the-box release installations work with **zero supervisor setup** via `acp-autospawn` on first T3 Code / Orca connection (falling back to the built-in zero-dependency Node 24 workspace tools when `webcodex` is absent), while `restart-daemon` automatically detects loaded macOS `launchd` LaunchAgents and delegates to `launchctl kickstart -k` instead of hijacking port `18769` with an unmanaged process.
+- Added a dual-track **Release Quickstart** section at the top of `README.md` covering both a copy-paste AI-assisted install prompt (including post-bootstrap ACP self-upgrade notes) and a standalone 4-step manual install flow, with links to optional WebCodex, `launchd`, and environment-variable tuning.

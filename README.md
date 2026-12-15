@@ -4,6 +4,50 @@
 
 采用零外部依赖的 Node 24 单核架构，用 **受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket + `/app/<conversationId>` URL 精确路由** 彻底替代单窗口抢焦点的桌面 Accessibility GUI 操控。
 
+## Release 快速上手（普通用户双轨安装）
+
+从 GitHub Releases 下载 `gemini-web-acp-v0.3.0.tar.gz` 与 `SHA256SUMS.txt` 即可开箱使用（前置要求：**Node.js >= 24** + 任意 Chromium 系浏览器）。**零第三方 npm 依赖，无需 `npm install`，也无需预先安装 `webcodex`**（默认自动启用内置 Node 24 本地工作区工具集，且默认采用 `acp-autospawn` 按需后台拉起守护进程）。
+
+### 方式 A：让 AI 帮你装（推荐，复制提示词给 Claude Code / Codex / Cursor 等任意 AI）
+
+将下面这段提示词直接发给你手头已有的 AI 编程助手，它会自动完成校验、解压与宿主注册，并在唯一需要人工登录浏览器的步骤停下来等你：
+
+```text
+请帮我安装并配置 gemini-web-acp（Release 包位于当前目录或 ~/Downloads 下的 gemini-web-acp-v0.3.0.tar.gz）：
+1. 检查本机 node -v >= 24；如有 SHA256SUMS.txt，先做 SHA-256 校验。
+2. 将压缩包解压到 ~/.local/share/gemini-web-acp（避免放在 ~/Desktop 或 ~/Documents 触发 macOS TCC 限制）。
+3. 执行 node --no-warnings ~/.local/share/gemini-web-acp/src/cli.mjs setup --t3-dir ~/.t3 --apply 注册到 T3 Code（无损备份原 settings.json）。
+4. 执行 node --no-warnings ~/.local/share/gemini-web-acp/src/cli.mjs launch-browser --show 拉起独立受管浏览器，然后停下来提醒我手动登录一次 Google 账号（若弹出的是品牌版 Google Chrome，请同时提醒我在 chrome://extensions 开启开发者模式并加载 ~/.local/share/gemini-web-acp/extension 目录）。
+5. 等我确认登录并加载扩展完成后，运行 node --no-warnings ~/.local/share/gemini-web-acp/src/cli.mjs status 验证 ws.online=true 与浏览器状态，并告诉我是否需要进一步升级 WebCodex 或配置 macOS launchd 常驻。
+```
+
+> **进阶自举**：最小闭环跑通后，你也可以直接在 T3 Code 里通过 `gemini-web-acp` 自己继续补装 `webcodex`、生成并加载 macOS `launchd` plist 或调整环境变量。若后续通过 ACP 自我升级版本，请先将新版解压到独立目录再原子替换，并在本轮回复结束后再执行 `restart-daemon`（避免旧守护进程退出直接切断当前对话；若 `extension/` 有更新，仍需在 `chrome://extensions` 点一次刷新）。
+
+### 方式 B：纯手动 4 步安装
+
+```bash
+# 1. 校验并解压到推荐目录（无需 npm install）
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+mkdir -p ~/.local/share/gemini-web-acp
+tar -xzf gemini-web-acp-v0.3.0.tar.gz -C ~/.local/share/gemini-web-acp --strip-components=1
+cd ~/.local/share/gemini-web-acp
+
+# 2. 拉起独立受管浏览器登录一次 Google 账号
+#    （若使用品牌版 Google Chrome，在 chrome://extensions 开开发者模式并加载当前目录下的 extension/）
+node --no-warnings src/cli.mjs launch-browser --show
+
+# 3. 注册到 T3 Code（自动无损备份 ~/.t3/userdata/settings.json）
+node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
+
+# 4. 验收状态（无需手动起 daemon，T3 Code 首次对话会自动 acp-autospawn 拉起）
+node --no-warnings src/cli.mjs status
+```
+
+**可选进阶升级（按需启用，详见下方章节）**：
+- **升级本地工具引擎**：本机安装 `webcodex` 后会自动从内置 4 工具切换为 8 工具引擎（支持 `observe_jobs` / `stop_job` 异步长任务托管与多仓库隔离）。
+- **升级开机常驻**：参考下方「可选系统级常驻与崩溃自愈（macOS `launchd`）」加载 LaunchAgent。
+- **自定义运行参数**：在 `launchd` plist 的 `EnvironmentVariables` 或启动环境中配置下方「运行时与五段式换页调优配置」与「安全护栏与保留回退开关」。
+
 ## 五层正交融合架构（100% 宽松 MIT / Apache-2.0 协议）
 
 完整模块级来源追踪、延后项与已删死代码账本见 [`DESIGN.md`](DESIGN.md)。
