@@ -1,5 +1,7 @@
 # 工具调用协议与重启行为修复（2026-12-13）
 
+> **`v0.3.0`（2026-12-15）演进注记**：在本文单键严格信封与优雅 `/internal/shutdown` 基础上，`v0.3.0` 已进一步升级为：**底部重复锚定 8 位短 `nonce`**、**CommonMark §4.5 行首锚定围栏（`scanLineAnchoredFences` / `hasUnclosedFence`）**、**非围栏平衡 JSON 提取（`findBalancedJsonEnd`，完整覆盖多行布尔 `false`/`true`/`null`）**、**从左到右因果纠错折叠（`evaluateLoopbackToolEnvelope`：后序匹配当前 `nonce` 的合法块覆盖前序废弃草稿，后序坏块仍严格 Fail-Closed，独立截断块自动触发重试）**，以及 **`restart-daemon` 自动识别已加载 macOS `launchd` 服务并移交 `launchctl kickstart -k` 零抢端口重启**。完整现行契约见 [`README.md`](../README.md) 与 [`CHANGELOG.md`](../CHANGELOG.md)。
+
 本文件记录对 `b7ce03b` 审查发现的三个问题及其修复。
 
 ## 1. 工具调用改为严格信封

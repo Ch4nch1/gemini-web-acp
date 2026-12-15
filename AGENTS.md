@@ -13,9 +13,10 @@ git config --local core.hooksPath .githooks
 1. **Runtime Credentials, Tokens, Cookies & Local State**:
    - Never stage or track `runtime-data/`, `extension/bridge-config.json`, `loopback-id.txt`, `*.sqlite3`, `*.sqlite3-wal`, `*.sqlite3-shm`, `.env*`, `*.log`, `*.pem`, `*.key`, or Chromium profile directories.
    - `extension/bridge-config.json` and `loopback-id.txt` contain live loopback bearer tokens and are generated locally at runtime with `0600` permissions (`0700` on state directories).
-2. **Dangerous Browser Extension Manifest Settings**:
+2. **Dangerous Browser Extension Manifest & `MAIN`-World Settings**:
    - Never add `bridge-config.json` to `web_accessible_resources` in `extension/manifest.json` (doing so allows arbitrary web pages to fetch the loopback bearer token).
-   - Never register `auto-allow.js` in `manifest.json` `content_scripts`; all Gemini Web native confirmation cards (`remy-confirmation-card-v2`) must route through the ACP host orchestrator via `session/request_permission` with card `fingerprint` verification.
+   - Never reintroduce `extension/keep-awake.js` or any `world: "MAIN"` content script / `chrome.scripting.executeScript({ world: 'MAIN' })` injection that tampers with `Document.prototype.hidden`, `visibilityState`, or `hasFocus`; background occlusion resilience must stay in Chromium launch flags (`MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling`) and `ISOLATED`-world `GWA_TICK_TURN` IPC.
+   - Never register `auto-allow.js` in `manifest.json` `content_scripts`; Gemini Web native confirmation cards (`remy-confirmation-card-v2`) must default to manual browser focus handoff (`FOCUS_TAB` + `focusManagedWindow`) for genuine user clicks, and may only route through `session/request_permission` with card `fingerprint` verification when `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1` is explicitly enabled.
    - Never weaken `isAllowedLoopbackOrigin` in `src/constants.mjs`, `src/daemon.mjs`, or `src/ws-hub.mjs` (browser requests carrying a non-`chrome-extension://` `Origin` header must be rejected with `403`).
 3. **Personal Identifiable Information (PII) & Machine-Specific Leaks**:
    - **No real developer home paths**: Never commit paths containing a real OS username (only synthetic placeholders `/Users/example/...`, `/Users/test/...`, `/home/runner/...`, or `<repo-root>` are permitted).

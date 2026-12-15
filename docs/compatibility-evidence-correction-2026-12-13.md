@@ -56,4 +56,9 @@
 ### 仍属替身与契约验证、尚未从宿主 GUI 实机跑通的边界
 
 - **宿主图形界面与高阶并发场景**：
-  - `t3-journey.mjs --real` 验证的是 `src/cli.mjs acp` 真实 stdio 子进程与 daemon/扩展链路，尚不等同于从 T3 Code 或 Orca 图形界面直接发起的多步本地工具调用回合；两会话 `2200ms` 并发轮换与页面原生 `remy-confirmation-card-v2` 授权卡片实机点击仍属于替身与契约验证范围。
+  - `t3-journey.mjs --real` 验证的是 `src/cli.mjs acp` 真实 stdio 子进程与 daemon/扩展链路，尚不等同于从 T3 Code 或 Orca 图形界面直接发起的多步本地工具调用回合；两会话 `2200ms` 并发轮换与页面原生 `remy-confirmation-card-v2` 授权卡片实机确认仍属于替身与契约验证范围。
+
+## 2026-12-15 封版补充（`v0.3.0` 零 `MAIN` World 加固与长任务稳定性）
+
+- **零 `MAIN` World 原型篡改与 macOS 遮挡防冻结**：移除 `extension/keep-awake.js` 及所有 `world: "MAIN"` 脚本注入；改由 Chromium 引擎层 `--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling`、`open -g -n` 无抢焦点后台拉起、`ISOLATED` world `GWA_TICK_TURN` 心跳及未聚焦 Quill `<p>` `Block` blot 双微任务同步承载，并在真实 `t3-journey.mjs --real` 下完成双轮验收（`turns: 2`、`sameConversationUrl: true`、`recalledCode: true`）。
+- **重任务防截断、五段式换页与中途纠错恢复**：补齐 `computeMonotonicStreamDelta` 奇偶感知去格式尾部锚点与 `TURN_DONE` 权威终态回写（解决流式渲染中途 Google Search 包装 `.md:行号` 导致的丢尾）、宿主 8KB 静态 XML 剥离与同页续轮去重、五段式无损换页压缩、CommonMark §4.5 行首锚定围栏以及左到右因果 `nonce` 纠错恢复，全仓 134 项单测与开源卫生门禁全绿。

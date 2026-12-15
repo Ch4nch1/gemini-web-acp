@@ -16,7 +16,7 @@
    - `extension/content.js`：兼容中英文 Gemini 4 元素周期表模型菜单（自动切 `List view` / `列表视图`、剥离原子序数前缀、家族级零弹窗匹配与切换后回读校验）、中英文 5 小时/周限额解析（区分 `已使用` 与 `剩余`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）+ 内置零依赖 Node 24 本地工具回退（`src/builtin-tools.mjs`）—— 开箱即用双引擎工作区后端**：
    - **单仓开箱即用回退（零外部 CLI 强依赖）**：本机未安装 `webcodex` 时，自动回退到内置 Node 24 零依赖工作区工具集（`read_files`、`search_project_texts`、`edit_project_files` 带 `sha256:<hex>` `expected_read_revision` 乐观锁与 `realpathSync` 根目录边界隔离、`run_shell`），解压即可直接用于读写代码与跑单测。
-   - **默认 `loopback` WebCodex 引擎（已安装 `webcodex` 时自动接管）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`，nonce 必须与本轮提示一致；普通 JSON 代码块始终作为文本显示。
+   - **默认 `loopback` WebCodex 引擎（已安装 `webcodex` 时自动接管）**：`webcodex.mjs` 对齐 WebCodex v0.5.1 `project_entry_setup.rs` 的确定性状态目录（`~/.local/state/webcodex/projects/personal/<slug>-<sha256(gitRoot)[0..10]>/`），按会话 `cwd` 自动发现（未初始化时自动执行 `webcodex setup`、未启动时自动后台拉起仅监听 `127.0.0.1:<port>` 的 `webcodex run`），读取 `0600` `credentials/project-credential` 并自动注入 `X-WebCodex-MCP-Surface: cli` 与 `X-WebCodex-MCP-Project: agent:<runner>:<project>`（暴露 8 个带 `expected_read_revision` 乐观锁与 `observe_jobs` 的原子工具），自动完成多步 ReAct 回填、剥离 `gwa_mcp_call` 信封并向 T3 Code / Orca 实时推送原生 ACP `tool_call` / `tool_call_update` 卡片。工具调用只接受匹配本步底部锚定 8 位 `nonce` 的单键严格信封 `{"gwa_mcp_call":{"nonce":"...","calls":[{"tool":"...","arguments":{...}}]}}`（采用 CommonMark §4.5 行首锚定围栏、非围栏平衡 JSON 扫描与左到右因果纠错折叠：后序合法块自动覆盖前序废弃草稿，后序坏块严格 Fail-Closed，普通 JSON 代码块始终原样显示）。
    - **可选 `native` 模式（Google 云端原生 Custom App）**：需要跨端云原生 Function Calling 时，不走不稳定的 Tailnet，直接用 WebCodex 官方内置的 **Cloudflare Named Tunnel（`webcodex environment configure-tunnel --oauth-dcr true`）** 或自有域名 VPS HTTPS 反代，在会话内输入 `/transport native` 请求 `@WebCodex` Chip；原生授权卡片由用户或宿主策略明确确认。
 3. **ZeroG + `MCP-SuperAssistant-G` 核心状态机不变量（零 GPL 代码拷入）**：
    - `sessionTabs` 多页签并发池：仅对「粘贴并点发送（约 1.5 至 2.5 秒）」加短互斥锁，`submitted` 后立即释放让多个会话页签后台并发生成，并每 `2200ms` 在并发生成中的受管页签间轮换 `active: true` 破除 Chromium 后台降频。
@@ -27,7 +27,7 @@
    - **多模态图片输入与截图回传（`promptCapabilities.image: true`）**：支持 ACP `image` 与 `resource(blob)` 图片块（`png`/`jpeg`/`webp`/`gif`，单轮最多 4 张、单张上限 10 MiB），并将宿主 MCP 工具返回的截图自动在下一步 ReAct 粘贴回 Gemini Web（`DataTransfer` 粘贴 + `<input type="file">` 兜底 + 上传 Spinner 等待，零自建 `MediaStore`）。
    - **细粒度 ACP v1 权限回调（`session/request_permission`）与软链安全根目录隔离**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、未折叠软链 `locations` 映射及 `realpathSync.native` 根目录包含校验；`allow-always`（`Allow for session`）按安全 Shell 子命令（如 `cmd:git:status`、`cmd:npm:test`，拒绝管道/元字符/解释器与危险二进制）及工作区根目录内纯 `edit` 细粒度缓存，且 `--approval-mode auto-edit` 强制拦截 `delete` / `move` 与越界路径。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
 5. **标准 ACP 会话生命周期与交互扩展（`agentclientprotocol/*`、`anomalyco/opencode`、`google-gemini/gemini-cli` 规范对齐）**：
-   - **标准会话压缩（`/compact` + 跨轮 Rollover 记忆）**：融合 `anomalyco/opencode` 五段式结构化摘要模板（`Objective` / `Important Details` / `Work State` / `Next Move` / `Relevant Files`）与 `google-gemini/gemini-cli` 70%/30% 整轮保留比例；在独立临时后台 `Hydrogen` 页签生成摘要（失败时自动回退 SQLite 确定性摘要），关闭旧会话页签并在新页签首轮注入交接上下文；按 `clientCapabilities.session.compaction` 动态发送官方 `compaction_update` / `compaction_summary_chunk`（不支持的宿主自动降级为标准 Markdown 消息块）。
+   - **标准会话压缩（`/compact` + 跨轮五段式无损换页）**：融合 `anomalyco/opencode` 五段式结构化摘要模板（`Objective` / `Important Details` / `Work State` / `Next Move` / `Relevant Files`）与 `google-gemini/gemini-cli` 70%/30% 整轮保留比例；自动剥离宿主注入的静态大体量 XML 包装并在同页第 2 轮起折叠重复宿主说明（降低 >90% 粘贴体积），在达到单页 `10` 步 / `90K` 字符换页阈值时以五段式锚定状态无损接力（零 `.slice()` 静默截断，触达 `GEMINI_WEB_ACP_MAX_REACT_STEPS` 时自动执行无工具最终汇总步）；`/compact` 在独立临时后台 `Hydrogen` 页签生成摘要（失败时回退 SQLite 确定性摘要），并按 `clientCapabilities.session.compaction` 动态发送官方 `compaction_update` / `compaction_summary_chunk`。
    - **标准会话分叉（`session/fork`）**：声明 `agentCapabilities.sessionCapabilities.fork`，在 SQLite 单事务内克隆已完成任务台账与压缩摘要，同时清空新分支 `conversation_url` / `tab_id` 确保父子会话浏览器页签 100% 物理隔离，并继承宿主当前内存中未落盘的 `mode` / `model`（对齐 `claude-agent-acp#1749`）。
    - **标准表单问答（`elicitation/create`）与计划卡片（`sessionUpdate: "plan"`）**：当宿主声明 `clientCapabilities.elicitation.form` 时动态暴露 `ask_user` 工具（`mode: "form"` JSON Schema 表单弹窗，完整处理 `accept` / `decline` / `cancel`），并通过 `update_plan` 工具向宿主实时同步标准 ACP `plan` 进度列表。
 
@@ -44,7 +44,7 @@
   - T3 Code ACP v1 协议代际协商（`protocolVersion: 1`）与 Orca `1.4.301` `--acp --approval-mode default --version` 版本门槛探测。
 - **离线契约、VM DOM 与多进程替身验证（Contract & Fixture Verified —— 提供 `--real` 旅程供真机复核）**：
   - 英文及小数百分比配额文案分支、`/app` 设置菜单回退路径与模型家族零弹窗快路径；
-  - 多会话 `2200ms` 页签轮换、MV3 `hydrationPromise` 冷唤醒恢复（`GWA-CE-003`）、`/compact` 临时页签压缩换页、`session/fork` 物理页签隔离、`elicitation/create` 表单问答、多模态图片粘贴回传与原生 `remy-confirmation-card-v2` 宿主审批点击；
+  - 多会话 `2200ms` 页签轮换、MV3 `hydrationPromise` 冷唤醒恢复（`GWA-CE-003`）、`/compact` 临时页签压缩换页、`session/fork` 物理页签隔离、`elicitation/create` 表单问答、多模态图片粘贴回传与原生 `remy-confirmation-card-v2` 默认人工聚焦接管（及可选宿主审批点击）；
   - `eof` / `broken-pipe` / `session/close` 断连取消与从 T3 Code / Orca 图形界面直接发起的完整多步工具回合（可通过下方 `scripts/journeys/*.mjs --real` 在已登录浏览器上单次复核）。
 - **明确不声称支持（Explicitly Not Claimed）**：
   - 不提取或复用日常浏览器的 Cookie、Keychain 登录态或非公开 Google 内部 API / Antigravity 凭据；
@@ -85,14 +85,14 @@ src/
   ws-hub.mjs                 零依赖 Node 24 RFC 6455 WebSocket 服务端 (/ws/extension)
   store.mjs                  node:sqlite 多会话并发状态库（含 compaction 摘要与单事务 session/fork）
   builtin-tools.mjs          内置零依赖 Node 24 工作区回退工具、ask_user 表单校验与 update_plan 规范化
-  webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离客户端 (cli 投影)
+  webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离 + CommonMark 行首围栏与中途 nonce 纠错恢复
   mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
-  harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、8步/60K 主动换页与权限映射
-  browser.mjs                受管独立 Chromium 启动、Chrome 兼容、纯谓词 PGID 归属校验与静默隐藏
-  daemon.mjs                 常驻协调核（多会话并发 Fiber + 无审批写工具 Fail-Closed + openWorld HITL + 真实限额熔断）
+  harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、10步/90K 五段式换页、宿主 XML 去重与权限映射
+  browser.mjs                受管独立 Chromium 启动、C++ 防遮挡冻结参数、纯谓词 PGID 归属校验与 open -g -n 后台拉起
+  daemon.mjs                 常驻协调核（多会话并发 Fiber + 流式重排防丢尾 + 触顶强制汇总 + openWorld HITL + 真实限额熔断）
   acp.mjs                    标准 ACP v1 服务端（Compaction + session/fork + elicitation/create + plan + EPIPE 收敛）
   host-mcp.mjs               默认 4 工具只读观测 stdio MCP（--full 或环境变量可回退 8 工具）
-  cli.mjs                    多态 CLI 入口（daemon / launch-browser / setup / acp --approval-mode / host-mcp / status）
+  cli.mjs                    多态 CLI 入口（daemon / restart-daemon / stop-daemon / launch-browser / setup / acp / host-mcp / status）
 test/
   acp-standard-features.test.mjs
   acp-host-mcp.test.mjs

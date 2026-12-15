@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "updatedAt": "2026-12-14",
+  "updatedAt": "2026-12-15",
   "runtime": {
     "engine": "node",
     "minimumVersion": "24.13.1",
@@ -31,6 +31,7 @@
       "integrationMode": "clean-room-compaction-template-internalized",
       "adoptedMechanisms": [
         "anchoredFiveSectionCompactionTemplate",
+        "fiveSectionHostEnvelopeCompactionAndTurn2Dedup",
         "iterativePriorSummaryConflictResolution",
         "bounded2000CharTurnFieldSerialization",
         "transactionalSqliteSessionForkWithCompactedHandoff"
@@ -55,9 +56,10 @@
       "adoptedMechanisms": [
         "persistentExtensionWebSocket",
         "isolatedChromiumUserDataDir",
+        "zeroMainWorldMacWebContentsOcclusionAndIsolatedTick",
         "macosThreeProofProcessOwnershipAndHide",
         "gemini4PeriodicTableModelPicker",
-        "streamingFenceAndTableRowHoldback"
+        "commonMarkLineAnchoredFenceAndCausalNonceRecovery"
       ]
     },
     "webcodex": {

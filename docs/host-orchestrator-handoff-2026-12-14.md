@@ -8,11 +8,11 @@
 
 | 能力域 | 归属方 | 具体承载机制 |
 |---|---|---|
-| 多页签保活、DOM 解析与 `127.0.0.1` ReAct 循环 | `gemini-web-acp` | MV3 `gwa-keepalive` + 10s WS 闪断对账 + `gwa_mcp_call` 严格 `nonce` 信封 + 8步/60K 主动换页 |
-| 宿主侧 MCP 工具桥接（Pipe 1） | `gemini-web-acp` -> 宿主 | `src/mcp-stdio.mjs` 按会话内存态拉起宿主传入的 stdio `mcpServers`，工具名按 `<server>__<tool>` 注入同一 ReAct 循环 |
+| 多页签保活、DOM 解析与 `127.0.0.1` ReAct 循环 | `gemini-web-acp` | MV3 `gwa-keepalive` + `ISOLATED` world `GWA_TICK_TURN` + 10s WS 闪断对账 + 底部锚定 8 位 `nonce`（CommonMark 行首围栏与因果纠错恢复）+ `10步/90K` 五段式压缩换页 |
+| 宿主侧 MCP 工具桥接（Pipe 1） | `gemini-web-acp` -> 宿主 | `src/mcp-stdio.mjs` 按会话内存态拉起宿主传入的 stdio `mcpServers`，保留 MCP `2025-06-18` `ToolAnnotations`（`openWorldHint: true` 即使在 `--yolo` 下也强制 HITL）并按 `<server>__<tool>` 注入同一 ReAct 循环 |
 | 子 Agent 派生、线程分叉与 Worktree 交接 | T3 Code 原生 | T3 通过 `t3 acp-mcp-bridge` 注入 `delegate_task`、`t3_thread_fork`、`t3_worktree_handoff` 等工具，经 Pipe 1 直接供 Gemini Web 调用 |
 | 多模态图片输入与工具截图视觉回传（Pipe 2） | `gemini-web-acp` | `promptCapabilities.image: true` + `extension/content.js` 复用 Krittof `DataTransfer` 粘贴与 `<input type="file">` 兜底；MCP 工具返回的截图自动在下一轮 ReAct 粘贴回页面，零自建 `MediaStore` |
-| 写操作审批、软链越界拦截与文件检查点回滚（Pipe 3） | T3 Code / Orca 原生 | `session/request_permission` 将真实 `kind`、`locations`、`_meta` 回调给 T3 `clientPolicy.ts`（含 `appCanCheckpointFilesystem: true`）或 Orca `--approval-mode` 决策 |
+| 写操作审批、软链越界拦截与文件检查点回滚（Pipe 3） | T3 Code / Orca 原生 + 本地护栏 | `session/request_permission` 将真实 `kind`、`locations`、`_meta` 回调给 T3 `clientPolicy.ts` 或 Orca `--approval-mode` 决策，并叠加本地 `realpathSync.native` 根目录包含与按安全子命令细粒度 `allow-always` 缓存 |
 
 ## 二、已核实的 ACP v1 与 T3 Code 线级契约
 
@@ -29,7 +29,7 @@
 ### 2. 三种必选 `PermissionOption` 类型与会话级缓存
 
 - **上游依据**：`t3code/packages/provider-acp/src/server/adapter.ts:819-829`（`selectPermissionOptionId` 将 T3 UI 的 `"accept"`、`"acceptForSession"`、`"decline"` 分别映射到 `"allow_once"`、`"allow_always"`、`"reject_once"`）。
-- **强约束**：`ACP_PERMISSION_OPTIONS` 必须完整下发这 3 个 `kind`；若漏掉 `allow_always`，用户在 T3 点击「Accept for Session」会因找不到 `optionId` 被当作 `cancelled` 拒绝。选中 `allow-always` 后，`src/acp.mjs` 在当前 ACP 会话内存集合 `session.alwaysAllowedTools` 中按 `${source}:${toolName}` 缓存授权。
+- **强约束**：`ACP_PERMISSION_OPTIONS` 必须完整下发这 3 个 `kind`；若漏掉 `allow_always`，用户在 T3 点击「Accept for Session」会因找不到 `optionId` 被当作 `cancelled` 拒绝。选中 `allow-always` 后，`src/acp.mjs`（`v0.3.0` 默认 `GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=1`）仅按无元字符安全 Shell 子命令（如 `cmd:git:status`、`cmd:npm:test`）或 `realpathSync.native` 根目录内纯 `edit` 细粒度缓存授权，永不缓存 `delete`、`openWorldHint: true` 或解释器/管道命令（设为 `0` 可回退至旧版 `${source}:${toolName}` 粒度）。
 
 ### 3. 未折叠软链路径 `locations` 与 `ToolKind` 映射
 
@@ -59,10 +59,11 @@
   - 当宿主 MCP 工具（如 T3 的 `preview_snapshot`、`device_screenshot`）在 `tools/call` 结果中返回 `type: 'image'` 或 `resource.blob` 图片块时，`src/mcp-stdio.mjs` -> `src/harness.mjs` -> `src/daemon.mjs` 会自动把最多 4 张截图挂到下一步 ReAct 的 `SEND_TURN.images`。
   - `extension/content.js` 在 `clearEditor` 之后、`insertText` 之前执行 `attachImages`：优先通过 `DataTransfer` + `ClipboardEvent('paste')` 粘贴 `File` 并等待预览节点出现；若未出现预览则回退到 `<input type="file">`，并等待输入框内上传 Spinner 完全消失后再点击发送。若两条路径均未挂载成功则立即报 `ERR_IMAGE_UPLOAD_FAILED`（上传超时报 `ERR_IMAGE_UPLOAD_TIMEOUT`），绝不静默丢图发送。
 
-### 7. 页面原生 `remy-confirmation-card-v2` 确认卡片宿主路由
+### 7. 页面原生 `remy-confirmation-card-v2` 确认卡片接管与可选宿主路由
 
-- **机制**：当 Gemini Web 页面弹出可见的 `remy-confirmation-card-v2` 确认卡片且包含非拒绝按钮（由 `DENY_LABEL_RE` 排除 `deny|decline|cancel|reject|拒绝|取消|不允许`）时，`extension/content.js` 不会自主点击，而是按指纹去重上报 `APPROVAL_REQUEST`。
-- **强约束**：`WebTaskCoordinator` 将其统一路由到 `requestToolPermission`（`source: 'native_card'`、`_meta: { kind: 'native_confirmation' }`），且在 `src/acp.mjs` 中**永不跨不同卡片指纹做 `allow-always` 会话级免审缓存**；宿主允许时下发带 `fingerprint` 校验的 `APPROVE_CARD -> GWA_APPROVE_CARD` 点击允许按钮；宿主拒绝或超时时下发 `REJECT_CARD -> GWA_REJECT_CARD` 点击拒绝按钮，若页面无拒绝按钮可消除卡片则立即报 `ERR_PERMISSION_DENIED` 并下发 `CANCEL_TURN`，防止页面挂起。
+- **机制**：当 Gemini Web 页面弹出可见的 `remy-confirmation-card-v2` 确认卡片且包含非拒绝按钮（由 `DENY_LABEL_RE` 排除 `deny|decline|cancel|reject|拒绝|取消|不允许`）时，`extension/content.js` 绝不自主盲点，而是按指纹去重上报 `APPROVAL_REQUEST`（卡片消失时上报 `APPROVAL_CARD_CLEARED`）。
+- **`v0.3.0` 默认人工聚焦确认**：为防止宿主 `full-access` 模式在 1ms 内静默代点 Google 原生安全确认卡，默认不发送合成点击，而是向宿主推送 `in_progress` 通知并通过 `FOCUS_TAB` + `focusManagedWindow` 唤出对应页签交由用户真实点击，卡片消除后自动标记 `completed` 并继续生成。
+- **可选宿主审批回退（`GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1`）**：显式开启时，`WebTaskCoordinator` 路由到 `requestToolPermission`（`source: 'native_card'`、`_meta: { kind: 'native_confirmation' }`，**永不跨不同卡片指纹做 `allow-always` 会话级免审缓存**），宿主允许后下发带 `fingerprint` 校验的 `APPROVE_CARD -> GWA_APPROVE_CARD`（仅匹配 `Allow once` 类按钮），拒绝或无法消除卡片时立即报 `ERR_PERMISSION_DENIED` 并下发 `CANCEL_TURN`。
 
 ## 三、并行分支（`feat/t3-acp-mcp` 与 `feat/thin-host-pipes`）合入闭环记录
 

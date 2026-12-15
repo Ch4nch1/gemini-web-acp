@@ -1,5 +1,7 @@
 # Host MCP pipe and permission alignment (2026-12-14)
 
+> **`v0.3.0` (2026-12-15) Alignment Note**: Building on these initial design notes, `v0.3.0` shipped the following production refinements (see [`README.md`](../README.md) and [`host-orchestrator-handoff-2026-12-14.md`](host-orchestrator-handoff-2026-12-14.md)): (1) MCP `2025-06-18` `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`) are preserved end-to-end so `readOnlyHint: true` tools skip unnecessary prompts while `openWorldHint: true` orchestration tools force HITL approval even under `--yolo`; (2) `remy-confirmation-card-v2` native cards now default to manual browser focus handoff (`FOCUS_TAB` + `focusManagedWindow`) unless `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1` is set; (3) mid-stream DOM reflow tail truncation (`5c`) is resolved via parity-aware tail-anchor delta alignment and authoritative `TURN_DONE` reconciliation.
+
 Design notes for `feat/t3-acp-mcp`. Scope: T3 Code and Orca supply MCP servers on
 `session/new`, `session/load`, and `session/resume`. This file records the contract,
 the code that implements it, and the parts that are not verified.
