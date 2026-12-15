@@ -68,7 +68,7 @@ jobs:
           done
 
           for zip_file in dist/gemini-web-acp-extension-v*.zip; do
-            if python3 -m zipfile -l "$zip_file" | grep -E '(bridge-config\.json|auto-allow\.js)'; then
+            if python3 -m zipfile -l "$zip_file" | grep -E '(bridge-config\.json|auto-allow\.js|keep-awake\.js)'; then
               echo "ERROR: Forbidden file detected inside $zip_file" >&2
               exit 1
             fi

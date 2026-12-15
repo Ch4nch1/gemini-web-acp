@@ -9,10 +9,10 @@
 完整模块级来源追踪、延后项与已删死代码账本见 [`DESIGN.md`](DESIGN.md)。
 
 1. **`Krittof/gemini-web-bridge-cli`（MIT）—— 独立浏览器与 DOM 底座（全量内化为 Node 24 + MV3 JS）**：
-   - 独立 `--user-data-dir` 浏览器 Profile（绝不碰日常浏览器）+ `browser.mjs` 三重 PGID 归属校验与 macOS `System Events visible=false` 静默隐藏。
+   - 独立 `--user-data-dir` 浏览器 Profile（绝不碰日常浏览器）+ C++ 引擎层 `--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling` 防遮挡冻结/降频 + `browser.mjs` 三重 PGID 归属校验与 macOS `open -g -n` 无抢焦后台窗口启动（零 `MAIN` world `Document.prototype` 篡改）。
    - 浏览器优先级对齐上游 `start-engine.sh`：优先选用原生支持 `--load-extension` 的 `Chrome for Testing` / `Microsoft Edge` / `Brave` / `Chromium`；若本机仅安装品牌版 `Google Chrome`（忽略 `--load-extension`），不注入 `--disable-extensions-except`，首次在独立窗口打开 `chrome://extensions` 开启开发者模式并点击「加载已解压的扩展程序」指向本仓库 `extension/` 目录，即可在独立 Profile 内使用。
-   - `/ws/extension` RFC 6455 持久长连接（替代高频 HTTP 轮询），并在 MV3 Service Worker 冷唤醒时以 `ensurePoolHydrated()` 门闩保护 `sessionTabs` 与重连期生命周期帧缓存。
-   - 页面可见的 Gemini 原生 `remy-confirmation-card-v2` 授权卡片通过 `APPROVAL_REQUEST -> session/request_permission -> APPROVE_CARD / REJECT_CARD`（带卡片 `fingerprint` 一致性校验）交给宿主编排器（T3 Code / Orca）按当前会话权限策略统一裁决（历史盲点脚本 `auto-allow.js` 及死事件分支已彻底移除）。
+   - `/ws/extension` RFC 6455 持久长连接（替代高频 HTTP 轮询），在 MV3 Service Worker 冷唤醒时以 `ensurePoolHydrated()` 门闩保护 `sessionTabs` 与重连期生命周期帧缓存，并通过 `ISOLATED` world `GWA_TICK_TURN` IPC 心跳驱动后台或最小化页签的流式进度检查。
+   - 页面可见的 Gemini 原生 `remy-confirmation-card-v2` 授权卡片默认采用人工聚焦确认（`FOCUS_TAB` + `focusManagedWindow` 唤出对应页签由用户真实点击，杜绝宿主 `full-access` 模式静默代点 Google 原生安全确认卡；如需恢复宿主 `session/request_permission` 代理点击，可显式设置 `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1`）。
    - `extension/content.js`：兼容中英文 Gemini 4 元素周期表模型菜单（自动切 `List view` / `列表视图`、剥离原子序数前缀、家族级零弹窗匹配与切换后回读校验）、中英文 5 小时/周限额解析（区分 `已使用` 与 `剩余`）、流式未闭合代码块扣留防闪烁与手动轮次增量同步（`/sync`）。
 2. **`yyjeqhc/webcodex`（Apache-2.0）+ 内置零依赖 Node 24 本地工具回退（`src/builtin-tools.mjs`）—— 开箱即用双引擎工作区后端**：
    - **单仓开箱即用回退（零外部 CLI 强依赖）**：本机未安装 `webcodex` 时，自动回退到内置 Node 24 零依赖工作区工具集（`read_files`、`search_project_texts`、`edit_project_files` 带 `sha256:<hex>` `expected_read_revision` 乐观锁与 `realpathSync` 根目录边界隔离、`run_shell`），解压即可直接用于读写代码与跑单测。
@@ -23,9 +23,9 @@
    - 首轮 `/app` 跳 `/app/<id>` URL 迁移实时回写 SQLite（`TAB_URL_MIGRATED`，含 MV3 重启跨周期 `allowUrlMigration` 持久化），跨线程 `A -> B -> A` 直接按 URL 精确寻址。
    - 分层超时不变量：`toolCall (120s) < wsRpc (133s) < turnTotal (600s)`。
 4. **极薄宿主编排管道（T3 Code / Orca 原生能力直通，零重复造轮子）**：
-   - **宿主 Stdio MCP 内存桥（`src/mcp-stdio.mjs`）**：在 `session/new`、`session/load`、`session/resume` 中按会话内存态挂载宿主下发的 stdio `mcpServers`（如 T3 Code 的 `delegate_task`、`t3_thread_fork`、`t3_worktree_handoff`、`preview_snapshot`），按 `<server>__<tool>` 注入同一 `gwa_mcp_call` ReAct 循环；凭据绝不落盘 SQLite，会话关闭即回收子进程。
+   - **宿主 Stdio MCP 内存桥（`src/mcp-stdio.mjs`）**：在 `session/new`、`session/load`、`session/resume` 中按会话内存态挂载宿主下发的 stdio `mcpServers`（如 T3 Code 的 `t3_worktree_status`、`t3_thread_fork`、`t3_worktree_handoff`、`preview_snapshot`），保留 MCP `2025-06-18` `ToolAnnotations` 并按 `<server>__<tool>` 注入同一 `gwa_mcp_call` ReAct 循环；凭据绝不落盘 SQLite，会话关闭即回收子进程。
    - **多模态图片输入与截图回传（`promptCapabilities.image: true`）**：支持 ACP `image` 与 `resource(blob)` 图片块（`png`/`jpeg`/`webp`/`gif`，单轮最多 4 张、单张上限 10 MiB），并将宿主 MCP 工具返回的截图自动在下一步 ReAct 粘贴回 Gemini Web（`DataTransfer` 粘贴 + `<input type="file">` 兜底 + 上传 Spinner 等待，零自建 `MediaStore`）。
-   - **真实 ACP v1 权限回调（`session/request_permission`）**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、`allow_once` / `allow_always` / `reject_once` 三选项及未折叠软链 `locations` 映射，统一接管写工具、宿主非只读 MCP 工具与页面原生 `remy-confirmation-card-v2` 确认卡片，把写操作审批、软链越界拦截与文件检查点回滚完整交给 T3 Code `clientPolicy.ts` 与 Orca `--approval-mode default|auto-edit|yolo`。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
+   - **细粒度 ACP v1 权限回调（`session/request_permission`）与软链安全根目录隔离**：严格遵循 ACP v1 嵌套 `RequestPermissionResponse`（`{ outcome: { outcome: 'selected', optionId } }`）、未折叠软链 `locations` 映射及 `realpathSync.native` 根目录包含校验；`allow-always`（`Allow for session`）按安全 Shell 子命令（如 `cmd:git:status`、`cmd:npm:test`，拒绝管道/元字符/解释器与危险二进制）及工作区根目录内纯 `edit` 细粒度缓存，且 `--approval-mode auto-edit` 强制拦截 `delete` / `move` 与越界路径。详见 [`docs/host-orchestrator-handoff-2026-12-14.md`](docs/host-orchestrator-handoff-2026-12-14.md)。
 5. **标准 ACP 会话生命周期与交互扩展（`agentclientprotocol/*`、`anomalyco/opencode`、`google-gemini/gemini-cli` 规范对齐）**：
    - **标准会话压缩（`/compact` + 跨轮 Rollover 记忆）**：融合 `anomalyco/opencode` 五段式结构化摘要模板（`Objective` / `Important Details` / `Work State` / `Next Move` / `Relevant Files`）与 `google-gemini/gemini-cli` 70%/30% 整轮保留比例；在独立临时后台 `Hydrogen` 页签生成摘要（失败时自动回退 SQLite 确定性摘要），关闭旧会话页签并在新页签首轮注入交接上下文；按 `clientCapabilities.session.compaction` 动态发送官方 `compaction_update` / `compaction_summary_chunk`（不支持的宿主自动降级为标准 Markdown 消息块）。
    - **标准会话分叉（`session/fork`）**：声明 `agentCapabilities.sessionCapabilities.fork`，在 SQLite 单事务内克隆已完成任务台账与压缩摘要，同时清空新分支 `conversation_url` / `tab_id` 确保父子会话浏览器页签 100% 物理隔离，并继承宿主当前内存中未落盘的 `mode` / `model`（对齐 `claude-agent-acp#1749`）。
@@ -75,11 +75,10 @@ scripts/
 docs/
   compatibility-evidence-correction-2026-12-13.md  实机验证证据边界勘误
   host-orchestrator-handoff-2026-12-14.md          T3/Orca 极薄管道线级契约与反假绿验证矩阵
-extension/                   Chrome MV3 扩展
+extension/                   Chrome MV3 扩展（100% ISOLATED world，零 MAIN world 原型注入）
   manifest.json
-  background.js              /ws/extension 长连接 + hydration 唤醒门闩 + gwa-keepalive 保活 + sessionTabs 轮换
+  background.js              /ws/extension 长连接 + hydration 唤醒门闩 + GWA_TICK_TURN IPC 保活 + sessionTabs 轮换
   popup.html / popup.js      扩展工具栏连接状态面板与后台自动拉起浏览器开关
-  keep-awake.js              MAIN world 后台页面防节流保活
   content.js                 中英文周期表模型菜单 + 图片粘贴 + 流式提取 + 中英文配额解析 + 手动轮次同步
 src/
   constants.mjs              常量、18769 端口、/mcp URL 规范化、超时层级与路径解析
@@ -90,10 +89,10 @@ src/
   mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
   harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、8步/60K 主动换页与权限映射
   browser.mjs                受管独立 Chromium 启动、Chrome 兼容、纯谓词 PGID 归属校验与静默隐藏
-  daemon.mjs                 常驻协调核（多会话并发 Fiber + 10s 闪断恢复 + Compaction/Fork/Elicitation + ReAct 循环）
+  daemon.mjs                 常驻协调核（多会话并发 Fiber + 无审批写工具 Fail-Closed + openWorld HITL + 真实限额熔断）
   acp.mjs                    标准 ACP v1 服务端（Compaction + session/fork + elicitation/create + plan + EPIPE 收敛）
-  host-mcp.mjs               8 工具宿主侧 stdio MCP（供纯 MCP 客户端后台调度）
-  cli.mjs                    多态 CLI 入口（daemon / launch-browser / setup / acp --approval-mode / status）
+  host-mcp.mjs               默认 4 工具只读观测 stdio MCP（--full 或环境变量可回退 8 工具）
+  cli.mjs                    多态 CLI 入口（daemon / launch-browser / setup / acp --approval-mode / host-mcp / status）
 test/
   acp-standard-features.test.mjs
   acp-host-mcp.test.mjs
@@ -140,23 +139,89 @@ node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
 npm run build:release
 ```
 
-## 常驻与自愈（launchd）
+## 守护进程托管模式（Release 三态契约）
 
-`daemon` 由 LaunchAgent `com.local.gemini-web-acp.daemon` 托管（plist 在
-`~/Library/LaunchAgents/`），登录即启动，异常退出自动拉起。`KeepAlive` 只配
-`SuccessfulExit=false`，`ThrottleInterval=20`，避免端口占用时形成密集重试。
+`gemini-web-acp` 守护进程默认监听 `127.0.0.1:18769`，并做单实例互斥保护（若同端口已运行本服务，重复启动会安全退出而不会损坏 SQLite WAL）。可通过 `node src/cli.mjs status` 或会话内 `/health` 查看当前实例的 `hostingMode` 字段，精确区分以下三种托管形态：
 
-```bash
-launchctl print gui/$UID/com.local.gemini-web-acp.daemon   # 状态与最近退出码
-launchctl kickstart -k gui/$UID/com.local.gemini-web-acp.daemon   # 托管下的重启方式
-launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon        # 真正停掉（再次 bootstrap 才恢复）
+### 1. 默认开箱即用：按需自动拉起（`hostingMode: "acp-autospawn"`，零配置 / 跨平台）
+
+- **Release 发行包开箱默认形态，无需预装 `launchd` 或手动常开终端**。
+- 当 T3 Code（`gemini-web-acp acp`）或 Orca（`gemini-web-acp --acp`）发起请求且 `127.0.0.1:18769` 尚未监听时，`createDaemonBackend` 会自动单次合并拉起后台 `daemon` 进程，并将结构化日志写入 `<GEMINI_WEB_ACP_DIR>/daemon.log`（默认 `<install-dir>/runtime-data/daemon.log`）。
+
+### 2. 手动 CLI 启停（`hostingMode: "cli-foreground"` / `"cli-detached"`）
+
+- `node src/cli.mjs daemon`：前台运行（调试排障用，`cli-foreground`）。
+- `node src/cli.mjs restart-daemon`：优雅请求 `/internal/shutdown` 排空旧实例并重启后台守护进程。
+  - **与 `launchd` 零抢端口协同**：在 macOS 上，`restart-daemon` 会自动探测 `launchctl print gui/$UID/<label>`。若检测到本机已加载 LaunchAgent，排空旧端口后**自动移交 `launchctl kickstart -k` 重启（保持 `hostingMode: "launchd"`）**，绝不会私自拉起脱管孤儿进程抢占 `launchd` 端口；仅在未注册 LaunchAgent（或显式传入 `--standalone`）时才以 `cli-detached` 模式后台启动。
+- `node src/cli.mjs stop-daemon`：通过 `/internal/shutdown` 干净退出当前实例（退出码 `0`）；若本机已注册 LaunchAgent，输出会明确提示如需彻底卸载登录自启请执行 `launchctl bootout`。
+
+### 3. 可选系统级常驻与崩溃自愈（macOS `launchd`，`hostingMode: "launchd"`）
+
+需要开机登录即就绪、意外非零退出自动拉起的 macOS 用户，可将以下模板保存为 `~/Library/LaunchAgents/com.local.gemini-web-acp.daemon.plist`（将 `/Users/example/.local/share/gemini-web-acp` 与 Node 24 路径替换为本机实际路径）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.gemini-web-acp.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>--no-warnings</string>
+    <string>/Users/example/.local/share/gemini-web-acp/src/cli.mjs</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>20</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/example/Library/Logs/gemini-web-acp/daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/example/Library/Logs/gemini-web-acp/daemon.log</string>
+</dict>
+</plist>
 ```
 
-托管模式下进程的事件日志在 `~/Library/Logs/gemini-web-acp/daemon.log`。不能沿用
-`runtime-data/daemon.log`：该路径在 `~/Desktop`，而 launchd 打开 `StandardOutPath`
-时没有 Desktop 的 TCC 授权，会以 `EX_CONFIG (78)` 直接启动失败。手工运行
-`daemon` / `restart-daemon` 时仍写 `runtime-data/daemon.log`。
+```bash
+mkdir -p ~/Library/Logs/gemini-web-acp
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.local.gemini-web-acp.daemon.plist
+launchctl print gui/$UID/com.local.gemini-web-acp.daemon       # 查看运行态与最近退出码
+node src/cli.mjs restart-daemon                                # 自动协同 kickstart -k 重启
+launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并卸载托管
+```
 
-`stop-daemon` 走的是 `/internal/shutdown` 的干净退出，但 launchd 会在节流窗口后
-把它重新拉起，因此托管期间请用上面的 `bootout` 停、`kickstart` 重启；`restart-daemon`
-会与 launchd 抢同一个端口，托管期间不要使用。
+**macOS TCC 路径注意事项**：
+- **推荐安装目录**：建议将 Release 发行包解压至 `~/.local/share/gemini-web-acp` 或 `~/opt/gemini-web-acp` 等非 TCC 保护目录。
+- **桌面/文稿目录限制**：若代码位于 `~/Desktop`、`~/Documents` 或 `~/Downloads`，macOS `launchd` 在无额外 Full Disk Access 授权时无法打开这些目录下的 `StandardOutPath`（会直接报 `EX_CONFIG (78)` 启动失败），因此 plist 中的日志路径务必指向 `~/Library/Logs/gemini-web-acp/daemon.log`。
+- **`SuccessfulExit: false` 语义**：正常执行 `stop-daemon`（退出码 `0`）不会触发 `launchd` 死循环重拉；仅当进程崩溃（非零退出码）时才在 `20s` 节流窗口后自动自愈拉起。
+
+## 运行时与五段式换页调优配置
+
+| 环境变量 | 默认值 | 作用说明 |
+|---|---|---|
+| `GEMINI_WEB_ACP_PORT` | `18769` | 本地 HTTP/SSE 与 `/ws/extension` 监听端口 |
+| `GEMINI_WEB_ACP_DIR` | `<repo>/runtime-data` | SQLite 台账、`0600` 令牌与受管浏览器独立 Profile 存储根目录 |
+| `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮用户提问允许的最大本地工具往返步数（触顶时自动撤除 `nonce` 执行最后一次强制汇总步） |
+| `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS` | `10` | 单个网页标签页触发五段式主动压缩换页的步数阈值（`0` 表示仅按字符阈值或网页报错换页） |
+| `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS` | `90000` | 单个网页标签页累计往返字符触发五段式主动换页的阈值 |
+| `GEMINI_WEB_ACP_MAX_CONTEXT_ROLLOVERS` | `3` | 单轮任务内允许的最大自动换页接力次数 |
+| `GEMINI_WEB_ACP_LAUNCHD_LABEL` | `com.local.gemini-web-acp.daemon` | `status` 与 `restart-daemon` 识别的 macOS LaunchAgent 标签名 |
+
+## 安全护栏与保留回退开关
+
+| 护栏边界 | 默认行为 | 保留回退开关 |
+|---|---|---|
+| `host-mcp` 无人值守边界 | 默认只读观测模式（仅暴露 `gemini_health`、`gemini_list_models`、`gemini_get_weekly_quota`、`gemini_get_result`；未挂载 ACP 审批通道的任务在 `daemon` 内对写工具一律 Fail-Closed） | `GEMINI_WEB_ACP_HOST_MCP_MODE=full` 或 `node src/cli.mjs host-mcp --full` 恢复旧版 8 工具 |
+| 跨 Agent 编排 `openWorldHint` 人工确认 | 保留 MCP `2025-06-18` `ToolAnnotations`；即使在 `--yolo` 下，带 `openWorldHint: true` 的非只读宿主工具（如 `delegate_task`、`schedule_task`、`create_threads`、`t3_thread_send`）仍强制弹出 ACP `session/request_permission` | `GEMINI_WEB_ACP_OPEN_WORLD_HITL=0` 恢复 `--yolo` 全量放行 |
+| 真实 `ERR_QUOTA_LIMIT` 事件熔断 | 正常请求 0ms 额外延迟；仅当浏览器收到真实 `ERR_QUOTA_LIMIT` / `QUOTA_NOTICE` 时熔断 `60000ms`（或解析 `resetAt`），后续请求秒级返回 `429` 不再盲敲网页，收到 `TURN_DONE` 或到期自动恢复 | `GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS=0` 关闭熔断器 |
+| `allow-always` 与 `auto-edit` 细粒度范围及软链边界 | `allow-always` 仅按无元字符安全子命令（如 `cmd:git:status`、`cmd:npm:test`）或 `realpathSync.native` 工作区根目录内纯 `edit` 缓存，永不缓存 `delete`、`openWorldHint: true` 或解释器/破坏性命令；`--approval-mode auto-edit` 强制校验根目录包含并拦截 `delete` / `move` | `GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0` 恢复按 `${source}:${name}` 工具名缓存与旧版 `auto-edit` 范围 |
+| Google 原生确认卡片（`remy-confirmation-card-v2`）人工聚焦确认 | 默认不向网页发送合成点击（防止宿主 `full-access` 模式 1ms 静默代点原生安全卡），收到 `APPROVAL_REQUEST` 时推送 `in_progress` 提示并通过 `FOCUS_TAB` + `focusManagedWindow` 切出目标页签由人工真实点击，卡片消失后自动标记 `completed` | `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1` 恢复 `session/request_permission -> APPROVE_CARD / REJECT_CARD` 宿主代点 |
+

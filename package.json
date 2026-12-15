@@ -13,7 +13,6 @@
     "extension/manifest.json",
     "extension/background.js",
     "extension/content.js",
-    "extension/keep-awake.js",
     "extension/popup.html",
     "extension/popup.js",
     "scripts/",
@@ -22,6 +21,7 @@
     "THIRD_PARTY_NOTICES.md",
     "README.md",
     "DESIGN.md",
+    "CHANGELOG.md",
     "CONTRIBUTING.md",
     "AGENTS.md"
   ],

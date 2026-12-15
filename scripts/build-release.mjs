@@ -22,7 +22,6 @@ const EXTENSION_RELEASE_FILES = [
   'manifest.json',
   'background.js',
   'content.js',
-  'keep-awake.js',
   'popup.html',
   'popup.js',
 ];
@@ -34,6 +33,7 @@ const ROOT_RELEASE_FILES = [
   'THIRD_PARTY_NOTICES.md',
   'README.md',
   'DESIGN.md',
+  'CHANGELOG.md',
   'CONTRIBUTING.md',
   'AGENTS.md',
 ];

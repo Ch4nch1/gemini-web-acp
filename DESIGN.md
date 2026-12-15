@@ -19,21 +19,21 @@
 
 | 模块 / 接口 | 出处 | 最小理由 |
 |---|---|---|
-| `src/constants.mjs`（`18769` 端口、`0700`/`0600` 权限、超时层级 `120s < 133s < 600s`） | M；Z | 本机回环零信任鉴权边界与 `toolCall < wsRpc < turnTotal` 不变量 |
+| `src/constants.mjs`（`18769` 端口、`0700`/`0600` 权限、超时层级 `120s < 133s < 600s`、5 个策略回退开关） | M；Z | 本机回环零信任鉴权边界、`toolCall < wsRpc < turnTotal` 不变量与 `HOST_MCP_MODE` / `OPEN_WORLD_HITL` / `QUOTA_COOLDOWN_MS` / `STRICT_PERMISSION_GRANTS` / `AUTO_CLICK_NATIVE_CARD` 可回退开关 |
 | `src/ws-hub.mjs`（零依赖 Node 24 RFC 6455 `/ws/extension` + `Origin` 校验） | K；M | 替代高频 HTTP 轮询，且拒绝任意非 `chrome-extension://` 网页跨域连接 |
-| `src/browser.mjs`（受管独立 `--user-data-dir`、PGID 三重归属校验、`open -g -j` 零抢焦点） | K；M | 物理隔离日常浏览器，杜绝误杀外部浏览器进程或打断前台输入焦点 |
+| `src/browser.mjs`（受管独立 `--user-data-dir`、C++ `MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling` 引擎层防遮挡冻结/降频、PGID 三重归属校验、`open -g -n` 零抢焦点后台窗口） | K；M | 物理隔离日常浏览器并在浏览器引擎层保障被遮挡后台窗口持续渲染与流式生成，零 `MAIN` world 页面原型污染 |
 | `src/store.mjs`（`node:sqlite` WAL 会话/任务台账、幂等 `prompt_hash`、原地平滑迁移、单事务 `forkSession`） | M；O `#40169` | 零外部依赖持久化 `sessionId <-> conversation_url`、崩溃恢复 `attention_required` 与原子分叉 |
-| `src/webcodex.mjs`（`127.0.0.1` WebCodex 按 `cwd` 自动发现/拉起、多 Worktree 精确路由、同轮同页签 3 行 `nonce` 续步头） | W；M | 已安装 WebCodex 时提供 8 个带乐观锁与 `observe_jobs` 的成熟本地工具，并消除同页签 ReAct 续步重复注入完整工具表的上下文膨胀 |
+| `src/webcodex.mjs`（`127.0.0.1` WebCodex 按 `cwd` 自动发现/拉起、多 Worktree 精确路由、同轮同页签 3 行 `nonce` 续步头、原生批量字段事实对齐） | W；M | 已安装 WebCodex 时提供 8 个带乐观锁与 `observe_jobs` 的成熟本地工具，消除同页签 ReAct 续步上下文膨胀并对齐 `read_files.items` / `search_project_texts.queries` 批量协议 |
 | `src/builtin-tools.mjs`（内置 Node 24 零依赖 4 工作区工具 + 多处命中硬拒绝与整文件覆写锁 + `ask_user` + `update_plan`） | A；W | 未安装外部 `webcodex` 时保证单仓 Release 开箱即用，杜绝 `old_text` 多处命中静默误改第 1 处或无证据整文件盲覆写，并承载标准 ACP 表单问答与计划结构校验 |
-| `src/mcp-stdio.mjs`（会话级内存态宿主 Stdio MCP 桥 + `5s` 启动发现超时与僵尸进程回收 + 截图块回传） | H；A | 原样直通 T3 Code 等宿主下发的 stdio `mcpServers` 与预览截图，区分 `5s` 握手发现窗口与 `60s` 执行窗口且凭据不落盘 SQLite |
-| `src/harness.mjs`（只读并发批处理、24K 弹性预算、死循环熔断、五段式压缩 + 70%/30% 切分、主动换页） | O；G；Z | 控制 Web 提示词膨胀、阻断无进展重复读文件循环，并在换页/压缩时保留结构化任务记忆 |
-| `src/daemon.mjs`（多会话并发 Fiber、10s 闪断恢复、临时页签 `/compact`、`session/fork`、权限/表单挂起池） | K；O；A；M | 无沙箱常驻协调核，使短生命周期 `cli.mjs acp` 跨连接共享多页签池且不触发宿主沙箱 `spawn EPERM` |
-| `src/acp.mjs`（ACP v1 全生命周期、嵌套 `request_permission`、`compaction_update`、`session/fork`、`elicitation/create`、`plan`、`EPIPE` 收敛） | A；H；M | 标准 ACP v1 极薄协议层，按 `clientCapabilities` 动态协商宿主高级能力并在管道断开时立即取消后台生成 |
-| `src/host-mcp.mjs`（8 工具宿主侧 stdio MCP 入口） | M | 供仅支持 MCP（不支持 ACP）的客户端异步调用同一本地 `daemon` |
-| `src/cli.mjs`（`acp` / `--acp` / `--approval-mode` / `setup` / `status` / `stop-daemon`） | G；H | 同时满足 T3 Code `acpRegistry`、Orca `gemini` 槽位多态参数与安全启停管理 |
-| `extension/background.js`（`ensurePoolHydrated` 唤醒门闩、`pendingWsOutbox`、`2200ms` 轮换、`/usage` 直达静默配额探测与原活动页签恢复） | K；Z | 消除 MV3 Service Worker 休眠重连 `no_bound_tab` 竞态，维持多页签后台并发与 `/usage` 额度抓取不被 Chromium 节流且不抢系统焦点 |
-| `extension/content.js`（中英文周期表/列表模型探测、家族零弹窗匹配与回读校验、图片粘贴、流式扣留、`/sync` 增量读回、`/usage` 异步轮询与中英文整数/小数配额解析） | K；Z；M | 屏蔽 Gemini Web Angular DOM 重排、中文/英文文案差异与未闭合代码块闪烁 |
-| `extension/keep-awake.js` + `popup.html` / `popup.js` | Z | `MAIN` world 页面防后台挂起，以及工具栏可视化查看连接态与切换浏览器自动拉起开关 |
+| `src/mcp-stdio.mjs`（会话级内存态宿主 Stdio MCP 桥 + MCP `2025-06-18` `ToolAnnotations` 全字段保留 + `5s` 启动发现超时与僵尸进程回收 + 截图块回传） | H；A | 原样直通 T3 Code 等宿主下发的 stdio `mcpServers`、`readOnlyHint` / `destructiveHint` / `openWorldHint` 元数据与预览截图，且凭据不落盘 SQLite |
+| `src/harness.mjs`（只读并发批处理、24K 弹性预算、死循环熔断、五段式压缩 + 70%/30% 切分、主动换页、软链安全 `realpathSync.native` 根目录包含与按子命令/根目录的会话授权键） | O；G；Z；H | 控制 Web 提示词膨胀、阻断无进展重复读文件循环，并对 `allow-always` 与 `auto-edit` 实施防软链越界与安全子命令细粒度约束 |
+| `src/daemon.mjs`（多会话并发 Fiber、无审批通道写工具 Fail-Closed、`auto-edit` 根目录与纯编辑门控、`openWorldHint` 强制 HITL、原生确认卡默认人工聚焦接管、`ERR_QUOTA_LIMIT` 真实事件熔断、10s 闪断恢复、`/compact`、`session/fork`） | K；O；A；H；M | 无沙箱常驻协调核，封堵无人值守写工具与越界 `auto-edit`、防止 T3 `full-access` 1ms 静默代点 Google 原生确认卡并在真实限额触发时秒级 `429` 止损 |
+| `src/acp.mjs`（ACP v1 全生命周期、按子命令/根目录细粒度缓存的 `request_permission`、原生卡人工确认进度通知、`compaction_update`、`session/fork`、`elicitation/create`、`plan`、`EPIPE` 收敛） | A；H；M | 标准 ACP v1 极薄协议层，杜绝一次 `Allow for session` 放行整会话任意危险 Shell 命令或 `delete` |
+| `src/host-mcp.mjs`（默认 4 工具只读观测 stdio MCP 入口；`--full` / `GEMINI_WEB_ACP_HOST_MCP_MODE=full` 回退 8 工具） | M；H | 默认仅暴露健康/模型/配额/结果查询以切断无审批通道的 Agent-to-Agent 自动传话，同时保留显式开关回退旧版 8 工具 |
+| `src/cli.mjs`（`acp` / `--acp` / `--approval-mode` / `host-mcp [--full]` / `setup` / `status` / `stop-daemon`） | G；H | 同时满足 T3 Code `acpRegistry`、Orca `gemini` 槽位多态参数与安全启停管理 |
+| `extension/background.js`（`ensurePoolHydrated` 唤醒门闩、`pendingWsOutbox`、`2200ms` 多页签轮换 + `GWA_TICK_TURN` `ISOLATED` world IPC 保活心跳、`FOCUS_TAB` 聚焦切换、`/usage` 直达静默配额探测） | K；Z | 消除 MV3 Service Worker 休眠重连竞态，并在不注入任何 `MAIN` world 脚本的前提下驱动后台/最小化页签进度检查 |
+| `extension/content.js`（中英文周期表/列表模型探测、家族零弹窗匹配与回读校验、图片粘贴、流式扣留、`GWA_TICK_TURN` 被动推进、`APPROVAL_CARD_CLEARED` 状态回传、`/sync` 增量读回、`/usage` 配额解析） | K；Z；M | 屏蔽 Gemini Web Angular DOM 重排、中文/英文文案差异与未闭合代码块闪烁 |
+| `extension/popup.html` / `popup.js` | Z | 工具栏可视化查看连接态、受管页签池状态与切换浏览器自动拉起开关 |
 | `scripts/check-open-source-hygiene.mjs` + `scripts/build-release.mjs` + `.github/workflows/{ci,release}.yml` | M | 提交前与发版前强制拦截凭证/路径泄露、锁定四处版本号一致并产出可校验的单仓 Release 包 |
 | `scripts/journeys/{disconnect-journey,t3-journey}.mjs` | M | 显式 `--real` 门控端到端旅程，拆分「提交验收」与「完成验收」，单次尝试不盲重试 |
 
@@ -50,7 +50,8 @@
 
 | 已删除项 | 删除原因 |
 |---|---|
-| `extension/auto-allow.js` | 盲点网页原生授权弹窗违反宿主编排安全边界；已统一由 `APPROVAL_REQUEST -> session/request_permission` 宿主策略裁决替代 |
+| `extension/keep-awake.js`（及 `manifest.json` / `background.js` 的 `world: "MAIN"` 注入） | 在页面 `MAIN` world 篡改 `Document.prototype.hidden` / `visibilityState` / `hasFocus` 会留下显式的 `Function.prototype.toString()` 非 `[native code]` 指纹（ZeroG 与 MCP-SuperAssistant 均不使用该手法）；已彻底移除并由引擎层 `--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling` + `open -g -n` 无抢焦后台窗口 + 扩展 `ISOLATED` world `GWA_TICK_TURN` IPC 心跳干净替代 |
+| `extension/auto-allow.js` | 盲点网页原生授权弹窗违反宿主编排安全边界；原生卡片现默认切前台交由人工真实点击（`FOCUS_TAB` + `focusManagedWindow`），可选显式开启宿主 `session/request_permission` 代理 |
 | `extension/background.js` `AA_EVENT` 与 `src/daemon.mjs` `AA_APPROVED` | `auto-allow.js` 停用后彻底无调用方的死事件分支；`src/acp.mjs` 中宿主批准原生卡片的通知已正名为 `Gemini Web confirmation approved` |
 | `extension/manifest.json` `web_accessible_resources` 暴露 `bridge-config.json` | 会让任意网页脚本读取本地回环 Bearer Token；已彻底移除并由 `check-open-source-hygiene.mjs` 永久封禁 |
 | 扁平非标准 `RequestPermissionResponse` 兼容分支 | 容忍 `{ outcome: "selected" }` 扁平结构会制造离线假绿测试；强制只接受 ACP v1 标准嵌套 `{ outcome: { outcome: "selected", optionId } }` |
