@@ -440,7 +440,7 @@ function findBalancedJsonEnd(text, openBraceIdx, limitIdx) {
     } else if (ch === '}') {
       depth -= 1;
       if (depth === 0) return i;
-    } else if (!/[\s[\]:,0-9.+\-eEtfnruael]/.test(ch)) {
+    } else if (!/[\s[\]:,0-9.+\-eEtfnruaels]/.test(ch)) {
       return -1;
     }
   }
@@ -490,7 +490,7 @@ function scanUnfencedEnvelopeSpans(text, gapStart, gapEnd) {
       let endLineIdx = idx;
       while (endLineIdx + 1 < subLines.length) {
         const nextLine = subLines[endLineIdx + 1].line;
-        if (!nextLine.trim() || !/^[ \t]*["{}\[\],0-9-]/.test(nextLine)) break;
+        if (!nextLine.trim() || !/^[ \t]*(?:["{}\[\],0-9-]|(?:true|false|null)\b)/.test(nextLine)) break;
         endLineIdx += 1;
       }
       const endRec = subLines[endLineIdx];

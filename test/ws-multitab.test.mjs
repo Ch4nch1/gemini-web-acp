@@ -328,6 +328,31 @@ test('Mid-stream nonce self-correction monologue with prose fences recovers vali
     assert.ok(!streamCleaned.includes(finalValidEnvelopeJson));
   }
 
+  // Multi-line pretty-printed unfenced envelope with boolean `false` / `true` / `null` literals
+  const prettyUnfencedFalse = [
+    'Calling tool directly:',
+    JSON.stringify({
+      gwa_mcp_call: {
+        nonce: activeNonce,
+        calls: [
+          {
+            tool: 't3-code__t3_thread_list',
+            project: '/Users/test/workspace/project-core',
+            arguments: { flags: [false, true, null], allProjects: false },
+          },
+        ],
+      },
+    }, null, 2),
+  ].join('\n');
+  const prettyCalls = parseLoopbackToolCalls(prettyUnfencedFalse, { nonce: activeNonce, tools });
+  assert.equal(prettyCalls.length, 1);
+  assert.deepEqual(prettyCalls[0].arguments, { flags: [false, true, null], allProjects: false });
+  assert.equal(inspectInvalidToolEnvelope(prettyUnfencedFalse, { nonce: activeNonce, tools }), null);
+  assert.equal(
+    stripLoopbackToolBlocks(prettyUnfencedFalse, { streaming: false, nonce: activeNonce, tools }),
+    'Calling tool directly:',
+  );
+
   // Counterexample: a valid envelope followed by a LATER aborted/wrong-nonce draft must still fail closed!
   const validThenBroken = [
     '```json',
