@@ -1138,3 +1138,70 @@ test('5-section rollover compacts >20K host-wrapped prompts without silent trunc
   }
 });
 
+test('steering after mid-turn cancel waits for CANCEL_TURN to settle before submitting next prompt', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const order = [];
+  let sendCount = 0;
+
+  wsHub.request = async (command, payload) => {
+    if (command === 'SEND_TURN') {
+      sendCount += 1;
+      const n = sendCount;
+      order.push(`SEND_TURN:${n}`);
+      if (n === 2) {
+        queueMicrotask(() => {
+          wsHub.emit('event', {
+            type: 'TURN_DONE',
+            turnId: payload.turnId,
+            finalText: 'Steered reply ok',
+            conversationUrl: 'https://gemini.google.com/app/conv_steer',
+          });
+        });
+      }
+      return { accepted: true };
+    }
+    if (command === 'CANCEL_TURN') {
+      order.push('CANCEL_TURN:start');
+      await new Promise((r) => setTimeout(r, 60));
+      order.push('CANCEL_TURN:settled');
+      return { ok: true, clickedStop: true, settled: true };
+    }
+    return {};
+  };
+
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 2000 });
+  try {
+    coordinator.submit({
+      taskId: 't_steer_1',
+      sessionId: 's_steer',
+      prompt: 'Long running first turn',
+      mode: 'chat',
+    });
+    await until(() => order.includes('SEND_TURN:1'));
+
+    const cancelPromise = coordinator.cancel('t_steer_1');
+    coordinator.submit({
+      taskId: 't_steer_2',
+      sessionId: 's_steer',
+      prompt: 'Steered follow-up prompt',
+      mode: 'chat',
+    });
+
+    await cancelPromise;
+    await until(() => store.get('t_steer_2')?.status === 'completed');
+
+    assert.equal(store.get('t_steer_1')?.status, 'cancelled');
+    assert.equal(store.get('t_steer_2')?.reply, 'Steered reply ok');
+    assert.deepEqual(order, [
+      'SEND_TURN:1',
+      'CANCEL_TURN:start',
+      'CANCEL_TURN:settled',
+      'SEND_TURN:2',
+    ]);
+  } finally {
+    store.close();
+  }
+});
+

@@ -225,6 +225,8 @@ export class WebTaskCoordinator {
     // Multi-session concurrent task execution:
     // Distinct sessions execute concurrently in separate managed browser tabs!
     this.inFlightTasks = new Map(); // taskId -> { sessionId, currentTurnId, abortController }
+    this.pendingCancels = new Map(); // taskId -> Promise<task>
+    this.sessionCancels = new Map(); // sessionId -> Promise<task>
     this.turnWaiters = new Map(); // turnId -> { taskId, sessionId, onDelta, onThought, resolve, reject }
     this.pendingPermissions = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
     this.pendingElicitations = new Map(); // `${taskId}:${callId}` -> { taskId, callId, resolve }
@@ -1165,6 +1167,13 @@ export class WebTaskCoordinator {
         429,
       );
     }
+    const pendingSessionCancel = sessionId ? this.sessionCancels.get(sessionId) : null;
+    if (pendingSessionCancel) {
+      await pendingSessionCancel.catch(() => {});
+      if (slot.abortController.signal.aborted) {
+        throw new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499);
+      }
+    }
     await this.#ensureExtensionOnline({
       signal: slot.abortController.signal,
       budgetMs: timeoutMs,
@@ -2071,42 +2080,55 @@ export class WebTaskCoordinator {
   }
 
   async cancel(taskId) {
+    const existingCancel = this.pendingCancels.get(taskId);
+    if (existingCancel) return existingCancel;
+
     const current = this.store.get(taskId);
     if (!current) throw new WebAcpError('ERR_TASK_NOT_FOUND', `Unknown task: ${taskId}`, 404);
     if (TERMINAL_STATUSES.has(current.status)) return current;
 
-    const cancelled = this.store.cancel(taskId);
-    this.#clearPendingPermissionsForTask(taskId);
-    this.#clearPendingElicitationsForTask(taskId);
-    this.taskRuntimeOptions.delete(taskId);
     const slot = this.inFlightTasks.get(taskId);
-    if (slot) {
-      const cancelledTurnId = slot.currentTurnId;
-      slot.abortController.abort();
-      if (cancelledTurnId) {
-        const waiter = this.turnWaiters.get(cancelledTurnId);
-        this.turnWaiters.delete(cancelledTurnId);
-        waiter?.reject(new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499));
-      }
-      if (this.wsHub.isOnline()) {
-        // The page reports `settled` only after the Stop button and cancel dialog are gone.
-        // Wait for it so a replacement prompt is not submitted mid-answer.
-        const res = await this.wsHub.request('CANCEL_TURN', {
-          sessionId: slot.sessionId || taskId,
-          turnId: cancelledTurnId,
-        }, { timeoutMs: 12_000 }).catch(() => null);
-        if (res && res.settled === false) {
-          this.log({
-            event: 'cancel_did_not_settle',
-            taskId,
-            sessionId: slot.sessionId || null,
-            detail: String(res.reason || '').slice(0, 120),
-          });
+    const sessionKey = slot?.sessionId || current.session_id || null;
+    const cancelPromise = (async () => {
+      const cancelled = this.store.cancel(taskId);
+      this.#clearPendingPermissionsForTask(taskId);
+      this.#clearPendingElicitationsForTask(taskId);
+      this.taskRuntimeOptions.delete(taskId);
+      if (slot) {
+        const cancelledTurnId = slot.currentTurnId;
+        slot.abortController.abort();
+        if (cancelledTurnId) {
+          const waiter = this.turnWaiters.get(cancelledTurnId);
+          this.turnWaiters.delete(cancelledTurnId);
+          waiter?.reject(new WebAcpError('ERR_TASK_CANCELLED', 'Task cancelled.', 499));
+        }
+        if (this.wsHub.isOnline()) {
+          // The page reports `settled` only after the Stop button and cancel dialog are gone.
+          // Wait for it so a replacement prompt is not submitted mid-answer.
+          const res = await this.wsHub.request('CANCEL_TURN', {
+            sessionId: slot.sessionId || taskId,
+            turnId: cancelledTurnId,
+          }, { timeoutMs: 12_000 }).catch(() => null);
+          if (res && res.settled === false) {
+            this.log({
+              event: 'cancel_did_not_settle',
+              taskId,
+              sessionId: slot.sessionId || null,
+              detail: String(res.reason || '').slice(0, 120),
+            });
+          }
         }
       }
-    }
-    this.emitTaskEvent(taskId, { type: 'terminal', status: 'cancelled', task: cancelled });
-    return cancelled;
+      this.emitTaskEvent(taskId, { type: 'terminal', status: 'cancelled', task: cancelled });
+      return cancelled;
+    })().finally(() => {
+      if (this.pendingCancels.get(taskId) === cancelPromise) this.pendingCancels.delete(taskId);
+      if (sessionKey && this.sessionCancels.get(sessionKey) === cancelPromise) this.sessionCancels.delete(sessionKey);
+    });
+
+    this.pendingCancels.set(taskId, cancelPromise);
+    if (sessionKey) this.sessionCancels.set(sessionKey, cancelPromise);
+    return cancelPromise;
   }
 
   async deleteSessionAndTab(sessionId) {

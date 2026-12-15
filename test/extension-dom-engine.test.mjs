@@ -2301,3 +2301,55 @@ test('unfocused Quill composer (hasFocus=false) preserves tracked <p> Block blot
   assert.equal(dom.hasUnclosedFence('```json\n{"gwa_mcp_call":{"nonce":"abc"}}\n```'), false);
 });
 
+test('explicit stop wait confirms Gemini two-option cancel dialog (ZH & EN) and settles idle for steering', async () => {
+  const { dom, body } = loadContentEngine();
+
+  const stopZh = h('button', { 'aria-label': '停止回答', class: 'send-button' }, []);
+  body.appendChild(stopZh);
+  const keepZh = h('button', {}, ['继续生成']);
+  keepZh.onclick = () => { keepZh.clicked = true; };
+  const confirmZh = h('button', {}, ['取消生成']);
+  const dialogZh = h('div', { role: 'dialog' }, [
+    h('p', {}, ['要取消生成回答吗？']),
+    keepZh,
+    confirmZh,
+  ]);
+  confirmZh.onclick = () => {
+    confirmZh.clicked = true;
+    dialogZh.remove();
+    stopZh.remove();
+  };
+  body.appendChild(dialogZh);
+
+  const idleZh = await dom.waitForComposerIdle({ timeoutMs: 500, pollMs: 20, confirmCancel: true });
+  assert.equal(idleZh.ok, true);
+  assert.equal(confirmZh.clicked, true);
+  assert.equal(keepZh.clicked, undefined);
+  assert.equal(dom.isStopButtonVisible(), false);
+  assert.equal(dom.hasPendingCancelDialog(), false);
+
+  const stopEn = h('button', { 'aria-label': 'Stop response', class: 'send-button' }, []);
+  body.appendChild(stopEn);
+  const keepEn = h('button', {}, ['Keep generating']);
+  keepEn.onclick = () => { keepEn.clicked = true; };
+  const confirmEn = h('button', {}, ['Cancel']);
+  const dialogEn = h('div', { role: 'dialog' }, [
+    h('p', {}, ['Cancel generating a response?']),
+    keepEn,
+    confirmEn,
+  ]);
+  confirmEn.onclick = () => {
+    confirmEn.clicked = true;
+    dialogEn.remove();
+    stopEn.remove();
+  };
+  body.appendChild(dialogEn);
+
+  const idleEn = await dom.waitForComposerIdle({ timeoutMs: 500, pollMs: 20, confirmCancel: true });
+  assert.equal(idleEn.ok, true);
+  assert.equal(confirmEn.clicked, true);
+  assert.equal(keepEn.clicked, undefined);
+  assert.equal(dom.isStopButtonVisible(), false);
+  assert.equal(dom.hasPendingCancelDialog(), false);
+});
+

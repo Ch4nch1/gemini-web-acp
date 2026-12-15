@@ -193,14 +193,18 @@
     return false;
   }
 
-  function isStopButtonVisible() {
-    const list = document.querySelectorAll(
-      'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"], button[aria-label*="中断"], button[aria-label*="终止"], button.stop, .stop-icon, button.send-button',
-    );
-    for (const el of list) {
-      if (isStopButtonElement(el)) return true;
+  const STOP_BUTTON_SELECTOR =
+    'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"], button[aria-label*="中断"], button[aria-label*="终止"], button.stop, .stop-icon, button.send-button';
+
+  function findStopButton() {
+    for (const el of document.querySelectorAll(STOP_BUTTON_SELECTOR)) {
+      if (isStopButtonElement(el)) return el;
     }
-    return false;
+    return null;
+  }
+
+  function isStopButtonVisible() {
+    return Boolean(findStopButton());
   }
 
   // Answers without evaluation chrome may only finish by the idle fallback after this grace,
@@ -229,46 +233,71 @@
     return false;
   }
 
-  // Gemini shows this dialog when a new prompt arrives before the previous answer stops.
-  function hasPendingCancelDialog() {
+  const CANCEL_DIALOG_TEXT_RE =
+    /(cancel\s+(generating|the\s+response|response|task)|stop\s+(generating|responding|response|task)|取消生成|取消回答|停止生成|停止回答|中断生成|终止生成|要取消|是否取消|是否停止)/i;
+  const CANCEL_DIALOG_KEEP_RE =
+    /(wait|keep\s+generating|continue|stay|don'?t\s+(cancel|stop)|\bno\b|继续|等待|稍后|保留|关闭|dismiss|d\s*'accord|不(?:要)?(?:取消|停止))/i;
+  const CANCEL_DIALOG_CONFIRM_RE =
+    /(^(cancel|stop|confirm|yes|ok)$|\b(cancel\s+(generating|the\s+response|response|task)|stop\s+(generating|responding|response|task)|confirm|discard)\b|取消生成|停止生成|确认取消|确定取消|确定停止|确认停止|终止|中断|^(?:取消|停止|确定|确认)$)/i;
+
+  function findCancelDialog() {
     const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
     for (const node of nodes) {
       if (!isCssVisible(node)) continue;
       const text = normText(node.innerText || node.textContent || '');
-      if (/(cancel\s+(generating|the\s+response)|stop\s+generating|取消生成|取消回答|停止生成)/i.test(text)) return true;
+      if (CANCEL_DIALOG_TEXT_RE.test(text)) return node;
     }
-    return false;
+    return null;
+  }
+
+  // Gemini shows this dialog when a stop or new prompt collides with an active generation.
+  function hasPendingCancelDialog() {
+    return Boolean(findCancelDialog());
   }
 
   // Closes the cancel dialog by choosing wait/dismiss. It never presses a destructive button.
   function dismissCancelDialog() {
-    const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
-    for (const node of nodes) {
-      if (!isCssVisible(node)) continue;
-      const text = normText(node.innerText || node.textContent || '');
-      if (!/(cancel\s+(generating|the\s+response)|stop\s+generating|取消生成|取消回答|停止生成)/i.test(text)) continue;
-      for (const btn of node.querySelectorAll('button')) {
-        if (!isCssVisible(btn) || btn.disabled) continue;
-        const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
-        if (/(wait|keep\s+generating|继续|等待|稍后|保留|关闭|dismiss|d\s*'accord)/i.test(label)) {
-          dispatchRealClick(btn);
-          return { dismissed: true, label };
-        }
+    const node = findCancelDialog();
+    if (!node) return { dismissed: false };
+    for (const btn of node.querySelectorAll('button')) {
+      if (!isCssVisible(btn) || btn.disabled) continue;
+      const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+      if (CANCEL_DIALOG_KEEP_RE.test(label)) {
+        dispatchRealClick(btn);
+        return { dismissed: true, label };
       }
     }
     return { dismissed: false };
   }
 
-  // A new turn may start only after the previous answer stops. It never forces a stop;
-  // when the page stays busy the caller reports it instead of submitting into a dialog.
-  async function waitForComposerIdle({ timeoutMs = 20_000, pollMs = 200 } = {}) {
+  // Confirms cancellation in Gemini's two-option cancel dialog. Only called during an explicit
+  // user/host stop request (GWA_STOP_TURN) so steering never stalls on the confirmation prompt.
+  function confirmCancelDialog() {
+    const node = findCancelDialog();
+    if (!node) return { confirmed: false };
+    for (const btn of node.querySelectorAll('button')) {
+      if (!isCssVisible(btn) || btn.disabled) continue;
+      const label = normText(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '');
+      if (!label || CANCEL_DIALOG_KEEP_RE.test(label)) continue;
+      if (CANCEL_DIALOG_CONFIRM_RE.test(label)) {
+        dispatchRealClick(btn);
+        return { confirmed: true, label };
+      }
+    }
+    return { confirmed: false };
+  }
+
+  // A new turn may start only after the previous answer stops. Passive waits never force a stop;
+  // explicit stop requests pass confirmCancel: true to confirm Gemini's cancel dialog.
+  async function waitForComposerIdle({ timeoutMs = 20_000, pollMs = 200, confirmCancel = false } = {}) {
+    const handleCancelDialog = () => (confirmCancel ? confirmCancelDialog() : dismissCancelDialog());
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (hasPendingCancelDialog()) dismissCancelDialog();
+      if (hasPendingCancelDialog()) handleCancelDialog();
       if (!isStopButtonVisible() && !hasPendingCancelDialog()) return { ok: true, reason: '' };
       await sleep(Math.min(pollMs, Math.max(5, deadline - Date.now())));
     }
-    if (hasPendingCancelDialog()) dismissCancelDialog();
+    if (hasPendingCancelDialog()) handleCancelDialog();
     return {
       ok: !isStopButtonVisible() && !hasPendingCancelDialog(),
       reason: 'still_generating',
@@ -2668,16 +2697,14 @@
       if (msg.type === 'GWA_STOP_TURN') {
         if (activeTurn) activeTurn.cancel();
         let clickedStop = false;
-        for (const el of document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"], button.send-button')) {
-          if (isStopButtonElement(el)) {
-            dispatchRealClick(el);
-            clickedStop = true;
-            break;
-          }
+        const stopBtn = findStopButton();
+        if (stopBtn) {
+          dispatchRealClick(stopBtn);
+          clickedStop = true;
         }
-        // Report only after the page leaves the generating state, so a later prompt is not
-        // submitted into Gemini's "cancel generating?" dialog.
-        waitForComposerIdle({ timeoutMs: 8000, pollMs: 150 })
+        // Confirm Gemini's "cancel generating?" dialog when stopping explicitly, and report only
+        // after the page leaves the generating state so a steering prompt can submit immediately.
+        waitForComposerIdle({ timeoutMs: 8000, pollMs: 150, confirmCancel: true })
           .then((idle) => sendResponse({ ok: true, clickedStop, settled: idle.ok, reason: idle.reason }))
           .catch(() => sendResponse({ ok: true, clickedStop, settled: false }));
         return true;
@@ -2739,6 +2766,7 @@
     hasFinishedAnswerChrome,
     hasPendingCancelDialog,
     dismissCancelDialog,
+    confirmCancelDialog,
     waitForComposerIdle,
     ensureKeepalivePort,
     getActiveModelLabel,
