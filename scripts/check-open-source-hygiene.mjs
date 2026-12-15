@@ -140,6 +140,12 @@ export function auditRepositoryHygiene({
       if (autoAllowInjected) {
         issues.push('extension/manifest.json must not auto-inject auto-allow.js.');
       }
+      const keepAwakeOrMainWorld = (manifest.content_scripts || []).some(
+        (cs) => (cs.js || []).includes('keep-awake.js') || String(cs.world || '').toUpperCase() === 'MAIN',
+      );
+      if (keepAwakeOrMainWorld) {
+        issues.push('extension/manifest.json must never inject keep-awake.js or world:"MAIN" content scripts.');
+      }
     } catch (err) {
       issues.push(`extension/manifest.json is invalid JSON: ${err.message}`);
     }

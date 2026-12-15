@@ -299,7 +299,7 @@ test('SingletonLock and extensionless branded Chrome upgrade flag are detected c
   }
 });
 
-test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSocket traffic', () => {
+test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSocket traffic and disables C++ window occlusion throttling cleanly', () => {
   const unpackedArgs = buildChromiumLaunchArgs({
     profileDir: '/tmp/gwa-p',
     extDir: '/tmp/gwa-ext',
@@ -307,6 +307,7 @@ test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSoc
   });
   assert.ok(unpackedArgs.includes('--proxy-bypass-list=127.0.0.1;localhost;<-loopback>'));
   assert.ok(unpackedArgs.includes('--disable-extensions-except=/tmp/gwa-ext'));
+  assert.ok(unpackedArgs.includes('--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling'));
 
   const brandedArgs = buildChromiumLaunchArgs({
     profileDir: '/tmp/gwa-p',
@@ -314,6 +315,7 @@ test('buildChromiumLaunchArgs always bypasses system proxies for loopback WebSoc
     supportsUnpackedExtension: false,
   });
   assert.ok(brandedArgs.includes('--proxy-bypass-list=127.0.0.1;localhost;<-loopback>'));
+  assert.ok(brandedArgs.includes('--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling'));
   assert.ok(!brandedArgs.some((a) => a.startsWith('--disable-extensions-except=')));
 });
 
@@ -443,7 +445,7 @@ test('a second daemon exits before opening SQLite when this package already serv
   }
 });
 
-test('macOS background launch resolves .app bundle paths and builds open -g -j -n arguments without stealing focus', () => {
+test('macOS background launch resolves .app bundle paths and builds open -g -n arguments without -j NSApp hide or focus stealing', () => {
   assert.equal(
     resolveMacAppBundlePath('/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'),
     '/Applications/Google Chrome for Testing.app',
@@ -460,9 +462,9 @@ test('macOS background launch resolves .app bundle paths and builds open -g -j -
     appBundlePath: '/Applications/Microsoft Edge.app',
     chromiumArgs: ['--user-data-dir=/Users/test/p', '--no-first-run'],
   });
+  assert.equal(args.includes('-j'), false, 'must never pass -j ([NSApp hide:] freezes Blink rAF=0)');
   assert.deepEqual(args, [
     '-g',
-    '-j',
     '-n',
     '-a',
     '/Applications/Microsoft Edge.app',

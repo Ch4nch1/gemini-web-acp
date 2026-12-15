@@ -410,7 +410,13 @@ export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } =
 
   for (const { body } of collectCandidateJsonBlocks(markdownText)) {
     const rawObj = parseRawJsonObject(body);
-    if (!rawObj || !Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) continue;
+    if (!rawObj) {
+      if (looksLikeMalformedToolEnvelope(body)) {
+        return `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block; emit one complete valid JSON object echoing the active prompt nonce.`;
+      }
+      continue;
+    }
+    if (!Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY)) continue;
     const envelope = readToolCallEnvelope(rawObj);
     if (!envelope) {
       return `Invalid "${TOOL_CALL_ENVELOPE_KEY}" envelope shape: expected {"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"...","calls":[{"tool":"<name>","arguments":{...}}]}} with 1..${MAX_TOOL_CALLS_PER_TURN} calls and no extra keys.`;
@@ -431,6 +437,11 @@ function hasSingleEnvelopeRootKey(text) {
   return Boolean(rawObj && Object.keys(rawObj).length === 1 && Object.hasOwn(rawObj, TOOL_CALL_ENVELOPE_KEY));
 }
 
+function looksLikeMalformedToolEnvelope(text) {
+  const trimmed = String(text || '').trim();
+  return /^\{\s*"gwa_mcp_call"\s*:/.test(trimmed);
+}
+
 // Strips tool-call envelopes and holds back unfinished fences while streaming,
 // so ACP clients see clean prose and visible prefixes never shrink.
 export function stripLoopbackToolBlocks(markdownText, { streaming = false, nonce, tools = [] } = {}) {
@@ -440,16 +451,16 @@ export function stripLoopbackToolBlocks(markdownText, { streaming = false, nonce
     const isEnvelope = hasValidationCtx
       ? parseLoopbackToolCalls(full, { nonce, tools }).length > 0 ||
         Boolean(parseToolCallEnvelope(body)) ||
-        hasSingleEnvelopeRootKey(body)
-      : Boolean(parseToolCallEnvelope(body)) || hasSingleEnvelopeRootKey(body);
+        hasSingleEnvelopeRootKey(body) ||
+        looksLikeMalformedToolEnvelope(body)
+      : Boolean(parseToolCallEnvelope(body)) || hasSingleEnvelopeRootKey(body) || looksLikeMalformedToolEnvelope(body);
     return isEnvelope ? '' : full;
   });
 
   const trimmedOut = out.trim();
   if (
     trimmedOut.startsWith('{') &&
-    trimmedOut.endsWith('}') &&
-    (parseToolCallEnvelope(trimmedOut) || hasSingleEnvelopeRootKey(trimmedOut))
+    (parseToolCallEnvelope(trimmedOut) || hasSingleEnvelopeRootKey(trimmedOut) || looksLikeMalformedToolEnvelope(trimmedOut))
   ) {
     out = '';
   }
@@ -506,10 +517,10 @@ export function buildLoopbackStepNonceReminder({ nonce = '', mode = 'task', proj
     ? `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","project":"<exact worktree path>","arguments":{...}}]}}`
     : `{"${TOOL_CALL_ENVELOPE_KEY}":{"nonce":"${nonce || '<nonce>'}","calls":[{"tool":"<name>","arguments":{...}}]}}`;
   const scopeLine = mode === 'plan'
-    ? 'Mode: PLAN (Read-Only) — inspect freely, do NOT call mutating tools.'
+    ? 'Mode: PLAN (Read-Only) — batch parallel reads via `read_files.items` / `search_project_texts.queries` or multiple `calls` entries; do NOT call mutating tools.'
     : (multiTarget && multiWorktree
-        ? 'Use only the tools and exact `"project":"<worktree path>"` targets listed earlier in this tab.'
-        : 'Use only the tools listed earlier in this tab.');
+        ? 'Batch independent reads in one `calls` array (up to 8 entries) and use exact `"project":"<worktree path>"` targets listed earlier in this tab.'
+        : 'Batch independent reads in one `calls` array (`read_files.items`, `search_project_texts.queries`) to minimize round-trips; use only tools listed earlier in this tab.');
   return [
     `[Local tool protocol | mode=${mode} | nonce=${nonce || '(missing)'}]`,
     `To call local tools, emit one fenced \`\`\`json object with only "${TOOL_CALL_ENVELOPE_KEY}" and stop: ${callShape}`,
@@ -543,10 +554,10 @@ export function buildLoopbackToolSystemHeader({ cwd, sid, tools, projectRef = ''
     return `- \`${sig}\`${desc ? `: ${desc}` : ''}`;
   });
   const modePolicy = mode === 'plan'
-    ? 'Active mode is PLAN (Read-Only): inspect code with read-only tools and deliver a concrete plan; mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, and non-read-only host MCP tools) are blocked by the local harness.'
-    : 'Active mode is TASK (Read-Write): you may emit multiple independent read-only tool calls in a single `calls` array for parallel execution.';
+    ? 'Active mode is PLAN (Read-Only): batch independent code inspections in one step via `read_files` (`items`), `search_project_texts` (`queries`), or multiple read-only entries in `calls` (up to 8 per step), and deliver a concrete plan; mutating tools (edit_project_files, run_shell, stop_job, call_runtime_tool, and non-read-only host MCP tools) are blocked by the local harness.'
+    : 'Active mode is TASK (Read-Write): batch independent local reads in one step via `read_files` (`items`), `search_project_texts` (`queries`), or multiple read-only entries in `calls` (up to 8 per step) to minimize browser round-trips, and handle same-provider parallel reasoning natively rather than delegating across external agent threads unless explicitly requested.';
   const hostLine = Array.isArray(hostTools) && hostTools.length > 0
-    ? 'Host orchestrator MCP tools (`<server>__<tool>`) are also bridged via stdio for subagent delegation, thread/worktree handoff, or preview inspection; mutating calls run under host approval policy.'
+    ? 'Host MCP tools (`<server>__<tool>`) are bridged via stdio; non-read-only and open-world calls run under host approval policy.'
     : null;
 
   return [

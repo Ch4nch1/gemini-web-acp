@@ -4,7 +4,12 @@ import { existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import readline from 'node:readline';
 import { parseAcpElicitationResponse } from './builtin-tools.mjs';
-import { VALID_APPROVAL_MODES, VALID_MODES, isAgenticMode } from './harness.mjs';
+import {
+  VALID_APPROVAL_MODES,
+  VALID_MODES,
+  computeSessionPermissionGrantKey,
+  isAgenticMode,
+} from './harness.mjs';
 import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
@@ -17,6 +22,7 @@ import {
   port,
   repoRoot,
   sleep,
+  strictPermissionGrants,
   syncExtensionBootstrapFile,
   tokenPath,
 } from './constants.mjs';
@@ -129,6 +135,7 @@ function defaultSpawnDaemon() {
   const child = spawn(process.execPath, ['--no-warnings', cliEntry, 'daemon'], {
     detached: true,
     stdio: ['ignore', logFd, logFd],
+    env: { ...process.env, GEMINI_WEB_ACP_HOSTING_MODE: 'acp-autospawn' },
   });
   child.unref?.();
   return child;
@@ -413,12 +420,15 @@ function formatHealthReport(health) {
   const ws = health?.ws || {};
   const br = health?.browser || {};
   const wc = health?.webcodex || {};
+  const qc = health?.quotaCircuit || {};
   return [
     `### ${PACKAGE_NAME} v${health?.version || PACKAGE_VERSION}`,
+    `- **Daemon Hosting**: ${health?.hostingMode || 'standalone'}${health?.pid ? ` (PID ${health.pid})` : ''}`,
     `- **Extension WebSocket**: ${ws.online ? `connected (${ws.extension?.managedTabs?.length ?? 0} managed tab(s))` : 'offline (run `gemini-web-acp launch-browser`)'}`,
     `- **Managed Browser**: ${br.running ? `running (PID ${br.pid}, profile \`${br.profileDir}\`)` : 'not running'}`,
     `- **Loopback WebCodex MCP**: ${wc.connected ? `connected at \`${wc.url}\` (${wc.toolCount} tools)` : `not connected (\`${wc.url || '127.0.0.1:3006'}\`)`}`,
     `- **Concurrent Active Sessions**: ${health?.activeSessionsCount ?? 0}`,
+    ...(qc.active ? [`- **Quota Circuit Breaker**: active${qc.resetAt ? ` (resets ${qc.resetAt})` : ''} — ${qc.detail || 'usage limit active'}`] : []),
   ].join('\n');
 }
 
@@ -482,8 +492,10 @@ export function createAcpHandler({
   write = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`),
   connectionSignal,
   approvalMode = 'default',
+  env = process.env,
 } = {}) {
   const effectiveApprovalMode = VALID_APPROVAL_MODES.has(approvalMode) ? approvalMode : 'default';
+  const strictGrants = strictPermissionGrants(env);
   let initialized = false;
   let negotiatedClientCapabilities = {
     elicitationForm: false,
@@ -541,8 +553,13 @@ export function createAcpHandler({
 
   async function requestToolPermissionFromHost(session, evt, signal) {
     const isNativeCard = evt.name === 'gemini_native_confirmation' || evt.source === 'native_card';
-    const grantKey = `${evt.source || 'tool'}:${evt.name}`;
-    if (!isNativeCard && session.alwaysAllowedTools?.has(grantKey)) {
+    const sessionRoots = [session.cwd, ...(session.additionalDirectories || [])];
+    const grantKey = computeSessionPermissionGrantKey(evt, {
+      cwd: session.cwd,
+      roots: sessionRoots,
+      strict: strictGrants,
+    });
+    if (grantKey && session.alwaysAllowedTools?.has(grantKey)) {
       return true;
     }
     try {
@@ -569,7 +586,7 @@ export function createAcpHandler({
         options: ACP_PERMISSION_OPTIONS,
       }, { signal });
       const decision = parseAcpPermissionDecision(result);
-      if (!isNativeCard && decision.allowed && decision.scope === 'session') {
+      if (grantKey && decision.allowed && decision.scope === 'session') {
         session.alwaysAllowedTools?.add(grantKey);
       }
       return decision.allowed;
@@ -798,7 +815,7 @@ export function createAcpHandler({
       const live = await backend.listModels?.(session.mode, probeSid, signal);
       const discovered = Array.isArray(live?.models) ? live.models : [];
       if (discovered.length > 0) {
-        session.availableModels = [
+        const nextModels = [
           SUPPORTED_MODELS[0],
           ...discovered.map((m) => ({
             value: m.label,
@@ -806,9 +823,27 @@ export function createAcpHandler({
             description: m.selected ? 'Currently active in Gemini Web' : 'Unlocked in Gemini Web',
           })),
         ];
-        if (typeof live.selected === 'string' && live.selected) {
+        if (
+          (!session.model || session.model === 'default')
+          && probeSid !== null
+          && typeof live.selected === 'string'
+          && live.selected
+        ) {
           session.model = live.selected;
         }
+        if (
+          typeof session.model === 'string'
+          && session.model
+          && !nextModels.some((m) => m.value === session.model)
+        ) {
+          const prev = session.availableModels.find((m) => m.value === session.model);
+          nextModels.push(prev || {
+            value: session.model,
+            name: session.model,
+            description: 'Configured session model',
+          });
+        }
+        session.availableModels = nextModels;
         sendNotification(session.sessionId, {
           sessionUpdate: 'config_option_update',
           configOptions: buildConfigOptions(session),
@@ -1302,6 +1337,22 @@ export function createAcpHandler({
                   action: answered.action,
                   content: answered.content,
                 })?.catch?.(() => {});
+              } else if (evt.type === 'native_card_manual_required') {
+                sendNotification(sessionId, {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: evt.callId || `card-manual-${taskId}`,
+                  title: `Manual confirmation required in Gemini Web (${evt.label || 'Allow'})`,
+                  kind: 'other',
+                  status: 'in_progress',
+                  rawInput: { label: evt.label || 'Allow', text: evt.text || '' },
+                });
+              } else if (evt.type === 'native_card_cleared') {
+                sendNotification(sessionId, {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: evt.callId || `card-manual-${taskId}`,
+                  status: 'completed',
+                  rawOutput: 'Resolved directly in Gemini Web browser tab.',
+                });
               } else if (evt.type === 'approval') {
                 sendNotification(sessionId, {
                   sessionUpdate: 'tool_call',
@@ -1380,6 +1431,7 @@ export function serveAcp({
   output = process.stdout,
   backend,
   approvalMode = 'default',
+  env = process.env,
 } = {}) {
   const disconnectController = new AbortController();
   let resolvedBackend = backend;
@@ -1421,6 +1473,7 @@ export function serveAcp({
     write: safeWrite,
     connectionSignal: disconnectController.signal,
     approvalMode,
+    env,
   });
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });

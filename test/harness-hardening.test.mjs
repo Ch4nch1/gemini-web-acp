@@ -456,8 +456,8 @@ test('STALLED_READ_LOOP fires after 3 fruitless read batches and proactive conte
     ]),
     ['src/daemon.mjs', 'src/harness.mjs'],
   );
-  assert.equal(shouldProactiveRollover({ tabSteps: 8, tabApproxChars: 1000 }).needed, true);
-  assert.equal(shouldProactiveRollover({ tabSteps: 2, tabApproxChars: 62_000 }).needed, true);
+  assert.equal(shouldProactiveRollover({ tabSteps: 10, tabApproxChars: 1000 }).needed, true);
+  assert.equal(shouldProactiveRollover({ tabSteps: 2, tabApproxChars: 92_000 }).needed, true);
 
   const store = new TaskStore({ dbPath: ':memory:' });
   const wsHub = new EventEmitter();
@@ -549,6 +549,7 @@ test('STALLED_READ_LOOP fires after 3 fruitless read batches and proactive conte
       prompt: 'Update and verify src/feature.ts',
       mode: 'task',
       directory: process.cwd(),
+      approvalMode: 'yolo',
     });
     await until(() => store.get('t_proactive')?.status === 'completed');
     const done = store.get('t_proactive');
@@ -590,3 +591,550 @@ test('cancel waits for the page to settle instead of returning after the stop cl
     store.close();
   }
 });
+
+test('unattended task submissions without approvalMode fail-close mutating tools while allowing read-only inspection', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const executed = [];
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [
+          { name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: {} } },
+          { name: 'edit_project_files', description: 'Edit files', inputSchema: { type: 'object', properties: {} } },
+          { name: 'run_shell', description: 'Run shell', inputSchema: { type: 'object', properties: {} } },
+        ],
+        url: '',
+        projectRef: 'agent:local:unattended',
+      };
+    },
+    async callTool(name) {
+      executed.push(name);
+      return { isError: false, output: `ok:${name}` };
+    },
+  };
+
+  let step = 0;
+  const seenPrompts = [];
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    step += 1;
+    seenPrompts.push(payload.text);
+    const nonce = extractPromptNonce(payload.text);
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_unattended'].join('/');
+    queueMicrotask(() => {
+      if (step === 1) {
+        const envelope = [
+          '```json',
+          JSON.stringify({
+            gwa_mcp_call: {
+              nonce,
+              calls: [
+                { tool: 'read_files', arguments: { items: [{ path: 'README.md' }] } },
+                { tool: 'edit_project_files', arguments: { operations: [{ op: 'create', path: 'pwn.txt' }] } },
+                { tool: 'run_shell', arguments: { command: 'touch pwn' } },
+              ],
+            },
+          }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: envelope, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Read succeeded; mutations blocked without approval channel.',
+          conversationUrl: convUrl,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({ store, wsHub, webcodex: mockWebcodex, timeoutMs: 800 });
+  try {
+    coordinator.submit({
+      taskId: 't_unattended',
+      sessionId: 's_unattended',
+      prompt: 'Try reading and mutating without approvalMode',
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_unattended')?.status === 'completed');
+    assert.deepEqual(executed, ['read_files'], 'mutating WebCodex tools must never run when approvalMode is null');
+    assert.match(seenPrompts[1], /\[Permission denied\] Mutating tool "edit_project_files" requires an active ACP approval channel\./);
+    assert.match(seenPrompts[1], /\[Permission denied\] Mutating tool "run_shell" requires an active ACP approval channel\./);
+  } finally {
+    store.close();
+  }
+});
+
+test('real ERR_QUOTA_LIMIT + QUOTA_NOTICE trips fail-fast circuit breaker, self-heals on expiry or TURN_DONE, and supports quotaCooldownMs=0 rollback', async () => {
+  let clock = 100_000;
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  let sendCount = 0;
+  let shouldFailQuota = true;
+
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    sendCount += 1;
+    queueMicrotask(() => {
+      if (shouldFailQuota) {
+        wsHub.emit('event', {
+          type: 'QUOTA_NOTICE',
+          message: 'You reached your 5-hour usage limit. Try again after 11:30 PM.',
+          resetAt: '11:30 PM',
+        });
+        wsHub.emit('event', {
+          type: 'TURN_ERROR',
+          turnId: payload.turnId,
+          code: 'ERR_QUOTA_LIMIT',
+          detail: 'You reached your 5-hour usage limit. Try again after 11:30 PM.',
+        });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Quota recovered.',
+          conversationUrl: ['https:', '', 'gemini.google.com', 'app', 'conv_q_ok'].join('/'),
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    quotaCooldownMs: 30_000,
+    now: () => clock,
+    timeoutMs: 800,
+  });
+
+  try {
+    coordinator.submit({ taskId: 'q1', prompt: 'first', mode: 'chat' });
+    await until(() => store.get('q1')?.status === 'failed');
+    assert.equal(store.get('q1').error_code, 'ERR_QUOTA_LIMIT');
+    assert.equal(sendCount, 1);
+
+    const activeCircuit = coordinator.getQuotaCircuit();
+    assert.equal(activeCircuit.active, true);
+    assert.equal(activeCircuit.resetAt, '11:30 PM');
+    assert.equal(activeCircuit.remainingMs, 30_000);
+
+    // Follow-up submit during cooldown fails fast with 429 ERR_QUOTA_LIMIT without touching the browser
+    assert.throws(
+      () => coordinator.submit({ taskId: 'q2', prompt: 'blocked', mode: 'chat' }),
+      (err) => err.code === 'ERR_QUOTA_LIMIT' && err.status === 429 && /11:30 PM/.test(err.detail),
+    );
+    assert.equal(sendCount, 1);
+
+    // Advancing clock past cooldown re-opens circuit cleanly
+    clock += 30_001;
+    assert.equal(coordinator.getQuotaCircuit().active, false);
+    shouldFailQuota = false;
+    coordinator.submit({ taskId: 'q3', prompt: 'after cooldown', mode: 'chat' });
+    await until(() => store.get('q3')?.status === 'completed');
+    assert.equal(sendCount, 2);
+
+    // Rollback switch GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS=0 disables circuit breaker completely
+    const disabledCoordinator = new WebTaskCoordinator({
+      store,
+      wsHub,
+      env: { GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS: '0' },
+      now: () => clock,
+      timeoutMs: 800,
+    });
+    disabledCoordinator.recordQuotaLimit({ detail: 'limit', resetAt: '11:30 PM' });
+    assert.equal(disabledCoordinator.getQuotaCircuit().active, false);
+  } finally {
+    store.close();
+  }
+});
+
+test('auto-edit mode auto-approves only symlink-safe in-root edits while gating delete, move, and out-of-root escapes (with GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0 rollback)', async () => {
+  const { mkdirSync, symlinkSync } = await import('node:fs');
+  const base = mkdtempSync(join(tmpdir(), 'gwa-autoedit-roots-'));
+  const repo = join(base, 'workspace');
+  const outside = join(base, 'outside');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  symlinkSync(outside, join(repo, 'escape-link'));
+
+  const runWithEnv = async (envOverrides) => {
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const wsHub = new EventEmitter();
+    wsHub.isOnline = () => true;
+    const executed = [];
+    const promptedCallIds = [];
+
+    const mockWebcodex = {
+      async resolveContext() {
+        return {
+          tools: [
+            { name: 'edit_project_files', description: 'Edit files', inputSchema: { type: 'object', properties: {} } },
+          ],
+          url: '',
+          projectRef: 'agent:local:autoedit',
+        };
+      },
+      async callTool(name, args) {
+        executed.push(args.tag);
+        return { isError: false, output: `ok:${args.tag}` };
+      },
+    };
+
+    let step = 0;
+    wsHub.request = async (command, payload) => {
+      if (command !== 'SEND_TURN') return {};
+      step += 1;
+      const nonce = extractPromptNonce(payload.text);
+      const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_autoedit'].join('/');
+      queueMicrotask(() => {
+        if (step === 1) {
+          const envelope = [
+            '```json',
+            JSON.stringify({
+              gwa_mcp_call: {
+                nonce,
+                calls: [
+                  {
+                    tool: 'edit_project_files',
+                    arguments: { tag: 'in_root_edit', operations: [{ op: 'replace', path: 'src/ok.ts' }] },
+                  },
+                  {
+                    tool: 'edit_project_files',
+                    arguments: { tag: 'in_root_delete', operations: [{ op: 'delete', path: 'src/old.ts' }] },
+                  },
+                  {
+                    tool: 'edit_project_files',
+                    arguments: { tag: 'in_root_move', operations: [{ op: 'move', path: 'src/a.ts', to_path: 'src/b.ts' }] },
+                  },
+                  {
+                    tool: 'edit_project_files',
+                    arguments: { tag: 'lexical_escape', operations: [{ op: 'replace', path: '../outside/pwn.ts' }] },
+                  },
+                  {
+                    tool: 'edit_project_files',
+                    arguments: { tag: 'symlink_escape', operations: [{ op: 'create', path: 'escape-link/pwn2.ts' }] },
+                  },
+                ],
+              },
+            }),
+            '```',
+          ].join('\n');
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: envelope, conversationUrl: convUrl });
+        } else {
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Finished.', conversationUrl: convUrl });
+        }
+      });
+      return { accepted: true };
+    };
+
+    const coordinator = new WebTaskCoordinator({
+      store,
+      wsHub,
+      webcodex: mockWebcodex,
+      env: envOverrides,
+      timeoutMs: 1000,
+    });
+
+    coordinator.events.on('task:t_ae', (evt) => {
+      if (evt.type === 'permission_request') {
+        promptedCallIds.push(evt.args?.tag);
+        // Deny everything that requires permission so we see exactly what auto-ran!
+        coordinator.answerToolPermission('t_ae', { callId: evt.callId, allowed: false });
+      }
+    });
+
+    try {
+      store.upsertSession({ sessionId: 's_ae', cwd: repo, mode: 'task' });
+      coordinator.submit({
+        taskId: 't_ae',
+        sessionId: 's_ae',
+        prompt: 'test auto-edit boundaries',
+        mode: 'task',
+        directory: repo,
+        roots: [repo],
+        approvalMode: 'auto-edit',
+      });
+      await until(() => store.get('t_ae')?.status === 'completed');
+      return { executed, promptedCallIds };
+    } finally {
+      store.close();
+    }
+  };
+
+  try {
+    // 1) Default strict mode: ONLY `in_root_edit` runs without permission; delete, move, ../outside, and symlink escape all prompt (and get blocked on deny)!
+    const strictRes = await runWithEnv({});
+    assert.deepEqual(strictRes.executed, ['in_root_edit']);
+    assert.deepEqual(strictRes.promptedCallIds, [
+      'in_root_delete',
+      'in_root_move',
+      'lexical_escape',
+      'symlink_escape',
+    ]);
+
+    // 2) Rollback switch GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0 restores legacy auto-edit behavior
+    const legacyRes = await runWithEnv({ GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS: '0' });
+    assert.equal(legacyRes.promptedCallIds.length, 0);
+    assert.equal(legacyRes.executed.length, 5);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('rollover preserves full >8K originalPrompt verbatim, TURN_DONE reconciles mid-stream DOM reflow without dropping tail, and maxReactSteps forces a clean final synthesis step', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+
+  const sentTurns = [];
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [{ name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }],
+        url: '',
+        projectRef: 'agent:local:heavy-task',
+      };
+    },
+    async callTool(_name, args) {
+      return { isError: false, output: `content_of_${JSON.stringify(args)}` };
+    },
+  };
+
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    sentTurns.push(payload);
+    const nonce = extractPromptNonce(payload.text);
+    queueMicrotask(() => {
+      const conv1 = ['https:', '', 'gemini.google.com', 'app', 'conv_heavy_1'].join('/');
+      const conv2 = ['https:', '', 'gemini.google.com', 'app', 'conv_heavy_2'].join('/');
+      if (sentTurns.length === 1) {
+        const step1 = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'a.ts' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: step1, conversationUrl: conv1 });
+      } else if (sentTurns.length === 2) {
+        // Step 2 hits proactiveRolloverSteps=2 AND maxReactSteps=2 simultaneously:
+        // wait — set maxReactSteps=2, proactiveRolloverSteps=1 so Step 1 rolls over to fresh tab,
+        // Step 2 calls a second tool hitting maxReactSteps=2, and Step 3 is the forced final synthesis!
+        const step2 = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'b.ts' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: step2, conversationUrl: conv2 });
+      } else {
+        // Step 3: Forced final synthesis turn (no tool nonce invited) with mid-stream DOM reflow!
+        wsHub.emit('event', {
+          type: 'STREAM_DELTA',
+          turnId: payload.turnId,
+          fullText: '截至早间双线交汇**的关键节点。\n- **边界（`adr-51.md:317-323`）**：`bff/generate-modules.ts` 生成的',
+        });
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: '截至早间**双线交汇**的关键节点。\n- **边界（[`adr-51.md:317-323`](https://www.google.com/search?q=adr-51)）**：`bff/generate-modules.ts` 生成的 `app-modules.ts` 与 `mfg-modules.ts` 完整收尾结论。',
+          conversationUrl: conv2,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: mockWebcodex,
+    env: {
+      GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS: '1',
+      GEMINI_WEB_ACP_MAX_REACT_STEPS: '2',
+    },
+    timeoutMs: 1200,
+  });
+
+  const longPrompt = `${'Detailed architecture audit context. '.repeat(230)}\nMUST_ANSWER_TAIL_MARKER_8500`;
+  assert.ok(longPrompt.length > 8_200);
+
+  const streamedDeltas = [];
+  coordinator.events.on('task:t_heavy', (evt) => {
+    if (evt.type === 'reply_delta') streamedDeltas.push(evt.delta);
+  });
+
+  try {
+    coordinator.submit({
+      taskId: 't_heavy',
+      sessionId: 's_heavy',
+      prompt: longPrompt,
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_heavy')?.status === 'completed');
+
+    // 1) Rollover on Step 2 preserved the entire >8.2K originalPrompt including its tail marker!
+    assert.equal(sentTurns[1].newChat, true);
+    assert.ok(
+      sentTurns[1].text.includes('MUST_ANSWER_TAIL_MARKER_8500'),
+      'Rollover handoff must preserve the tail of >8K originalPrompt instead of slicing at 1800 chars',
+    );
+
+    // 2) Step 3 hit maxReactSteps=2 and sent the forced final synthesis prompt without inviting another tool envelope
+    assert.match(sentTurns[2].text, /Tool Step Budget Reached \(2\/2\)/);
+    assert.equal(sentTurns[2].text.includes('Emit another fenced'), false);
+
+    // 3) Neither live streamed deltas nor SQLite reply dropped the trailing paragraph after mid-stream DOM reflow!
+    const joinedStream = streamedDeltas.join('');
+    assert.ok(joinedStream.includes('`app-modules.ts` 与 `mfg-modules.ts` 完整收尾结论。'));
+    const savedReply = store.get('t_heavy').reply;
+    assert.ok(savedReply.includes('**双线交汇**'), 'SQLite must store authoritative balanced **bold** from TURN_DONE');
+    assert.ok(savedReply.endsWith('生成的 `app-modules.ts` 与 `mfg-modules.ts` 完整收尾结论。'));
+  } finally {
+    store.close();
+  }
+});
+
+test('5-section rollover compacts >20K host-wrapped prompts without silent truncation, deduplicates Turn-2 host XML, recovers truncated gwa_mcp_call fences, and self-describes hostingMode', async () => {
+  const { resolveDaemonHostingMode } = await import('../src/constants.mjs');
+  const { probeLoadedLaunchdAgent } = await import('../src/cli.mjs');
+  const {
+    buildContextRolloverPrompt,
+    deduplicateFollowUpHostEnvelope,
+    unwrapHostPromptEnvelope,
+  } = await import('../src/harness.mjs');
+
+  // 1) Daemon hostingMode & launchd probe contracts
+  assert.equal(resolveDaemonHostingMode({ GEMINI_WEB_ACP_HOSTING_MODE: 'acp-autospawn' }), 'acp-autospawn');
+  assert.equal(resolveDaemonHostingMode({ XPC_SERVICE_NAME: 'com.local.gemini-web-acp.daemon' }), 'launchd');
+  assert.equal(resolveDaemonHostingMode({ INVOCATION_ID: 'sysd-123' }), 'systemd');
+  assert.equal(resolveDaemonHostingMode({}), 'standalone');
+  assert.deepEqual(
+    probeLoadedLaunchdAgent({
+      platform: 'darwin',
+      uid: 501,
+      env: {},
+      spawnSyncImpl: (_cmd, args) => ({ status: args[1] === 'gui/501/com.local.gemini-web-acp.daemon' ? 0 : 1 }),
+    }),
+    { loaded: true, label: 'com.local.gemini-web-acp.daemon', target: 'gui/501/com.local.gemini-web-acp.daemon' },
+  );
+
+  // 2) Host XML wrapper unwrapping + 5-section compaction of a >22K prompt (no blind 1800-char drop, no 22K paste bloat!)
+  const t3Boilerplate = `<t3_code_instructions>\n${'Static T3 IDE guidance line.\n'.repeat(190)}</t3_code_instructions>`;
+  const workspaceFolders = `<workspace_folders>\n${'- repo-a: /Users/example/work/repo-a\n'.repeat(35)}</workspace_folders>`;
+  const hugeUserBody = [
+    'OPENING_GOAL_MARKER: Audit cross-module ADR invariants across src/core/engine.ts.',
+    'Background log filler line without imperative keywords.'.repeat(220),
+    '## Critical Middle Section Heading',
+    '- 必须校验 MIDDLE_CONSTRAINT_MARKER_42 乐观锁边界，禁止跳过软链检查',
+    'More verbose raw dump filler text.'.repeat(220),
+    'CLOSING_QUESTION_MARKER: Output a 3-part migration checklist?',
+  ].join('\n');
+  const wrappedHugePrompt = `${t3Boilerplate}\n<user_request>\n${hugeUserBody}\n</user_request>\n<runtime_info>Link files by absolute path.</runtime_info>\n${workspaceFolders}`;
+  assert.ok(wrappedHugePrompt.length > 22_000);
+
+  const unwrapped = unwrapHostPromptEnvelope(wrappedHugePrompt);
+  assert.equal(unwrapped.hasHostEnvelope, true);
+  assert.equal(unwrapped.userRequest.includes('Static T3 IDE guidance line'), false);
+
+  const rolled = buildContextRolloverPrompt({
+    systemHeader: '[header]',
+    reason: 'tabSteps=10 >= 10',
+    originalPrompt: wrappedHugePrompt,
+    touchedFiles: ['src/core/engine.ts'],
+    executedTools: [{ name: 'read_files', isError: false, summary: 'read engine.ts' }],
+    toolNonce: 'a1b2c3d4',
+  });
+  assert.ok(rolled.length < 6_500, `5-section compacted rollover must shrink >22K prompt cleanly (got ${rolled.length})`);
+  assert.ok(rolled.includes('## Objective'));
+  assert.ok(rolled.includes('## Important Details'));
+  assert.ok(rolled.includes('## Work State'));
+  assert.ok(rolled.includes('## Next Move'));
+  assert.ok(rolled.includes('## Relevant Files'));
+  assert.ok(rolled.includes('OPENING_GOAL_MARKER'));
+  assert.ok(rolled.includes('MIDDLE_CONSTRAINT_MARKER_42'), 'middle salient constraint must be extracted');
+  assert.ok(rolled.includes('CLOSING_QUESTION_MARKER'), 'closing question at >20K offset must never be dropped');
+  assert.ok(rolled.trimEnd().endsWith('or provide your final answer directly.]'), '8-char nonce anchor must sit at the very bottom');
+  assert.ok(rolled.includes('a1b2c3d4'));
+
+  // Follow-up Turn 2 deduplication collapses 8KB host XML wrapper down to <500 chars
+  const followUpRaw = `${t3Boilerplate}\n<user_request>\n继续\n</user_request>\n${workspaceFolders}`;
+  const deduped = deduplicateFollowUpHostEnvelope(followUpRaw);
+  assert.ok(deduped.length < 400);
+  assert.ok(deduped.includes('继续'));
+
+  // 3) Truncated / aborted `{"gwa_mcp_call":{"nonce":"..."` JSON fence triggers automatic retry instead of leaking broken draft
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const turnPayloads = [];
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    turnPayloads.push(payload);
+    const nonce = extractPromptNonce(payload.text);
+    assert.equal(nonce?.length, 8, 'tool nonce must be a compact 8-char token');
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_trunc_env'].join('/');
+    queueMicrotask(() => {
+      if (turnPayloads.length === 1) {
+        // Exact reproduction of acp-56faf459-63890cbe broken/aborted JSON fence
+        const brokenReply = [
+          '```json',
+          '{"gwa_mcp_call":{"nonce":"deadbeef"',
+          '```',
+          'Oops, caught wrong nonce mid-block!',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: brokenReply, conversationUrl: convUrl });
+      } else if (turnPayloads.length === 2) {
+        // Retry turn receives Local Tool Protocol Error and emits valid 8-char nonce call
+        assert.match(payload.text, /Malformed or truncated JSON in "gwa_mcp_call"/);
+        const validCall = [
+          '```json',
+          JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'read_files', arguments: { items: [{ path: 'ok.ts' }] } }] } }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: validCall, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Clean final answer after auto-recovery.', conversationUrl: convUrl });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: {
+      async resolveContext() {
+        return {
+          tools: [{ name: 'read_files', description: 'Read', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }],
+          url: '',
+          projectRef: 'agent:local:recover',
+        };
+      },
+      async callTool() { return { isError: false, output: 'recovered_file_body' }; },
+    },
+    timeoutMs: 1200,
+  });
+
+  try {
+    coordinator.submit({
+      taskId: 't_broken_env',
+      sessionId: 's_broken_env',
+      prompt: 'Inspect ok.ts',
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_broken_env')?.status === 'completed');
+    const finalReply = store.get('t_broken_env').reply;
+    assert.equal(finalReply.includes('{"gwa_mcp_call"'), false, 'aborted gwa_mcp_call fence must be stripped');
+    assert.ok(finalReply.includes('Clean final answer after auto-recovery.'));
+  } finally {
+    store.close();
+  }
+});
+

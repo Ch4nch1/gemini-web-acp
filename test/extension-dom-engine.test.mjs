@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -262,8 +262,12 @@ class MockElement {
     this._listeners.set(type, arr);
   }
   dispatchEvent(evt) {
-    const arr = this._listeners?.get(evt?.type) || [];
-    for (const fn of arr) fn(evt);
+    let cur = this;
+    while (cur) {
+      const arr = cur._listeners?.get(evt?.type) || [];
+      for (const fn of arr) fn(evt);
+      cur = evt?.bubbles ? cur.parentElement : null;
+    }
     return true;
   }
   click() {
@@ -275,16 +279,19 @@ function h(tag, attrs = {}, children = []) {
   return new MockElement(tag, attrs, children);
 }
 
-function loadContentEngine() {
+function loadContentEngine({ freezeSetInterval = false } = {}) {
   const html = h('html', {}, [h('body', {}, [])]);
   const events = [];
   const connectedPorts = [];
+  const messageListeners = [];
   const doc = {
     documentElement: html,
     get body() {
       return html.children[0];
     },
     title: 'Google Gemini',
+    hidden: false,
+    hasFocus: () => true,
     createElement: (tag) => h(tag),
     querySelectorAll: (sel) => html.querySelectorAll(sel),
     querySelector: (sel) => html.querySelector(sel),
@@ -295,7 +302,7 @@ function loadContentEngine() {
     console,
     setTimeout,
     clearTimeout,
-    setInterval,
+    setInterval: freezeSetInterval ? (() => 0) : setInterval,
     clearInterval,
     Date,
     Math,
@@ -305,9 +312,24 @@ function loadContentEngine() {
     atob,
     Blob,
     File,
-    Event: class { constructor(type) { this.type = type; } },
-    InputEvent: class { constructor(type) { this.type = type; } },
-    KeyboardEvent: class { constructor(type) { this.type = type; } },
+    Event: class { constructor(type, init = {}) { this.type = type; this.bubbles = Boolean(init?.bubbles); } },
+    InputEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+        this.composed = Boolean(init?.composed);
+        this.inputType = init?.inputType || '';
+        this.data = init?.data ?? null;
+      }
+    },
+    KeyboardEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+        this.composed = Boolean(init?.composed);
+        this.key = init?.key || '';
+      }
+    },
     MouseEvent: class { constructor(type) { this.type = type; } },
     PointerEvent: class { constructor(type) { this.type = type; } },
     ClipboardEvent: class { constructor(type, init = {}) { this.type = type; this.clipboardData = init.clipboardData || null; } },
@@ -326,7 +348,7 @@ function loadContentEngine() {
     document: doc,
     chrome: {
       runtime: {
-        onMessage: { addListener() {} },
+        onMessage: { addListener(fn) { messageListeners.push(fn); } },
         connect({ name }) {
           const disconnectListeners = [];
           const port = {
@@ -360,7 +382,23 @@ function loadContentEngine() {
 
   const code = readFileSync(join(extensionDir(), 'content.js'), 'utf8');
   vm.runInNewContext(code, sandbox, { filename: 'content.js' });
-  return { dom: sandbox.GeminiWebAcpDOM, doc, body: doc.body, win: sandbox.window, events, connectedPorts, location: sandbox.location };
+  return {
+    dom: sandbox.GeminiWebAcpDOM,
+    doc,
+    body: doc.body,
+    win: sandbox.window,
+    events,
+    connectedPorts,
+    messageListeners,
+    sendRuntimeMessage(msg) {
+      let response = null;
+      for (const listener of messageListeners) {
+        listener(msg, {}, (res) => { response = res; });
+      }
+      return response;
+    },
+    location: sandbox.location,
+  };
 }
 
 test('DOM engine extracts tables, blockquotes, language-* code fences, and deduplicated Google Search citations while excluding thoughts', () => {
@@ -448,6 +486,42 @@ test('Streaming holdback withholds incomplete code fences & table rows, and comp
   assert.equal(
     computeMonotonicStreamDelta('Summary: Key finding: verified', 'Summary: **Key finding**: verified.'),
     '.',
+  );
+
+  // Mid-document Google Search linkification / colon reflow before trailing Chinese inline-code span
+  // (exact reproduction of acp-56faf459-e8c1f906 truncation at "生成的" -> "`app-modules.ts`")
+  const reflowPrev =
+    '前文双线交汇**的关键节点。\n- **边界（`adr-51.md:317-323`）**：：`bff/generate-modules.ts`（含 `b955da16b`）生成的';
+  const reflowNextWithSpace =
+    '前文**双线交汇**的关键节点。\n- **边界（[`adr-51.md:317-323`](https://www.google.com/search?q=adr-51)）**：`bff/generate-modules.ts`（含 `b955da16b`）生成的 `app-modules.ts` 与 `mfg-modules.ts` 尾段。';
+  const reflowNextZeroSpace =
+    '前文**双线交汇**的关键节点。\n- **边界（[`adr-51.md:317-323`](https://www.google.com/search?q=adr-51)）**：`bff/generate-modules.ts`（含 `b955da16b`）生成的`app-modules.ts` 与 `mfg-modules.ts` 尾段。';
+  assert.equal(
+    computeMonotonicStreamDelta(reflowPrev, reflowNextWithSpace),
+    ' `app-modules.ts` 与 `mfg-modules.ts` 尾段。',
+  );
+  assert.equal(
+    computeMonotonicStreamDelta(reflowPrev, reflowNextZeroSpace),
+    '`app-modules.ts` 与 `mfg-modules.ts` 尾段。',
+  );
+  // Terminal ACP deduplication: when streamedText already reached the end despite earlier formatting drift, remaining delta is ''
+  assert.equal(
+    computeMonotonicStreamDelta(`${reflowPrev} \`app-modules.ts\` 与 \`mfg-modules.ts\` 尾段。`, reflowNextWithSpace),
+    '',
+  );
+
+  // Bare .md:line-range and repo doc filenames unwrap from Google Search shells without misclassifying .md web domains
+  assert.deepEqual(
+    { ...dom.unwrapGoogleWrappedUrl('https://www.google.com/search?q=http://adr-51-package-by-feature-annotated.md:317-323') },
+    { target: 'adr-51-package-by-feature-annotated.md:317-323', kind: 'code' },
+  );
+  assert.deepEqual(
+    { ...dom.unwrapGoogleWrappedUrl('https://www.google.com/search?q=http://CLAUDE.md') },
+    { target: 'CLAUDE.md', kind: 'code' },
+  );
+  assert.deepEqual(
+    { ...dom.unwrapGoogleWrappedUrl('https://www.google.com/url?q=https://gov.md/en') },
+    { target: 'https://gov.md/en', kind: 'http' },
   );
 });
 
@@ -1677,52 +1751,85 @@ test('inline code-block Copy button inside message-content never triggers premat
   );
 });
 
-test('keep-awake.js keeps Document visibility and focus active in MAIN world and respects gwaKeepAwake=0', () => {
-  class FakeDocProto {}
-  Object.defineProperty(FakeDocProto.prototype, 'hidden', {
-    configurable: true,
-    get() { return true; },
-  });
-  Object.defineProperty(FakeDocProto.prototype, 'visibilityState', {
-    configurable: true,
-    get() { return 'hidden'; },
-  });
-  FakeDocProto.prototype.hasFocus = function hasFocus() { return false; };
+test('keep-awake.js MAIN-world tampering is permanently removed while ISOLATED-world GWA_TICK_TURN IPC drives background turns and APPROVAL_CARD_CLEARED', async () => {
+  // 1) Zero MAIN-world script injection in manifest.json or background.js
+  const manifest = JSON.parse(readFileSync(join(extensionDir(), 'manifest.json'), 'utf8'));
+  const backgroundSrc = readFileSync(join(extensionDir(), 'background.js'), 'utf8');
+  assert.equal(existsSync(join(extensionDir(), 'keep-awake.js')), false);
+  assert.ok(manifest.content_scripts.every((entry) => entry.world !== 'MAIN'));
+  assert.ok(manifest.content_scripts.every((entry) => !entry.js.includes('keep-awake.js')));
+  assert.equal(backgroundSrc.includes('keep-awake.js'), false);
+  assert.equal(backgroundSrc.includes("world: 'MAIN'"), false);
 
-  const listeners = new Map();
-  const doc = Object.create(FakeDocProto.prototype);
-  doc.documentElement = { dataset: {} };
-  doc.addEventListener = (name, fn) => {
-    listeners.set(`doc:${name}`, fn);
-  };
-
-  const sandbox = {
-    Document: FakeDocProto,
-    document: doc,
-    addEventListener(name, fn) {
-      listeners.set(`win:${name}`, fn);
+  // 2) Even when page setInterval is completely frozen (occluded/minimized tab without MutationObserver),
+  // Service Worker GWA_TICK_TURN IPC advances checkProgress(), reports APPROVAL_REQUEST + APPROVAL_CARD_CLEARED,
+  // and settles TURN_DONE cleanly!
+  const { dom, body, events, sendRuntimeMessage } = loadContentEngine({ freezeSetInterval: true });
+  const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+  let cardEl = null;
+  let respEl = null;
+  const sendBtn = h('button', {
+    class: 'send-button',
+    onclick: () => {
+      const submitted = editor.textContent;
+      editor.textContent = '';
+      body.appendChild(h('user-query', {}, [submitted]));
+      cardEl = h('remy-confirmation-card-v2', {}, [
+        h('div', { class: 'button-group' }, [
+          h('button', {}, ['Deny']),
+          h('button', {}, ['Allow once']),
+        ]),
+      ]);
+      body.appendChild(cardEl);
     },
-  };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-  vm.runInNewContext(readFileSync(join(extensionDir(), 'keep-awake.js'), 'utf8'), sandbox, { filename: 'keep-awake.js' });
+  }, ['Send']);
+  body.appendChild(editor);
+  body.appendChild(sendBtn);
 
-  assert.equal(doc.hidden, false);
-  assert.equal(doc.visibilityState, 'visible');
-  assert.equal(doc.hasFocus(), true);
+  const turnPromise = dom.runTurn({
+    turnId: 't_isolated_tick',
+    sessionId: 's_isolated_tick',
+    text: '[gwa:887766554433]\nRun background tick test',
+    pasteWaitMs: 15,
+    sendWaitMs: 40,
+    ackTimeoutMs: 250,
+    settleMs: 30,
+    chromeSettleMs: 20,
+    timeoutMs: 2000,
+  });
 
-  let visStopped = false;
-  listeners.get('doc:visibilitychange')?.({ stopImmediatePropagation() { visStopped = true; } });
-  assert.equal(visStopped, true);
+  await new Promise((r) => setTimeout(r, 90));
+  // Frozen setInterval means no progress poll ran yet; trigger ISOLATED-world GWA_TICK_TURN IPC!
+  const tick1 = sendRuntimeMessage({ type: 'GWA_TICK_TURN', turnId: 't_isolated_tick' });
+  assert.deepEqual({ ...tick1 }, { ok: true, running: true });
+  const approvalEvt = events.find((e) => e.type === 'APPROVAL_REQUEST' && e.turnId === 't_isolated_tick');
+  assert.ok(approvalEvt, 'GWA_TICK_TURN should detect pending native confirmation card');
 
-  let blurStopped = false;
-  listeners.get('win:blur')?.({ target: doc, stopImmediatePropagation() { blurStopped = true; } });
-  assert.equal(blurStopped, true);
+  // User clicks directly on the webpage -> card disappears and final answer + footer chrome render
+  cardEl.remove();
+  respEl = h('model-response', {}, [
+    h('message-content', {}, [h('p', {}, ['Completed via ISOLATED-world IPC tick.'])]),
+    h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy response' }, [])]),
+  ]);
+  body.appendChild(respEl);
 
-  doc.documentElement.dataset.gwaKeepAwake = '0';
-  assert.equal(doc.hidden, true);
-  assert.equal(doc.visibilityState, 'hidden');
-  assert.equal(doc.hasFocus(), false);
+  sendRuntimeMessage({ type: 'GWA_TICK_TURN', turnId: 't_isolated_tick' });
+  assert.ok(
+    events.some((e) => e.type === 'APPROVAL_CARD_CLEARED' && e.fingerprint === approvalEvt.fingerprint),
+    'clearing a reported native confirmation card must emit APPROVAL_CARD_CLEARED',
+  );
+
+  await new Promise((r) => setTimeout(r, 45));
+  sendRuntimeMessage({ type: 'GWA_TICK_TURN', turnId: 't_isolated_tick' });
+  await turnPromise;
+
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_isolated_tick');
+  assert.ok(doneEvt);
+  assert.equal(doneEvt.finalText, 'Completed via ISOLATED-world IPC tick.');
+  assert.deepEqual(
+    { ...sendRuntimeMessage({ type: 'GWA_TICK_TURN', turnId: 't_isolated_tick' }) },
+    { ok: true, running: false },
+  );
 });
 
 test('unfocused composer re-acquires live editor after model switch, anchors Selection Range before insertText, and classifies encountered-an-error snackbar/reply as ERR_UPSTREAM_PAGE', async () => {
@@ -2084,5 +2191,105 @@ test('readOfficialQuota opens /usage directly, activates quietly only when idle,
     assert.equal(hydrated.weekly.used_percent, 1.25);
     assert.equal(hydrated.weekly.reset_display, '11月23日15:29');
   }
+});
+
+test('unfocused Quill composer (hasFocus=false) preserves tracked <p> Block blot, awaits MutationObserver microtask before bubbling input, and enables Send button', async () => {
+  const { dom, doc, body, events } = loadContentEngine();
+  doc.hidden = true;
+  doc.hasFocus = () => false;
+
+  // Unfocused window: execCommand fails and Quill ignores synthetic paste because document.hasFocus() === false.
+  doc.execCommand = () => false;
+
+  const trackedBlotP = h('p', {}, []);
+  const editor = h('div', { class: 'ql-editor ql-blank', contenteditable: 'true' }, [trackedBlotP]);
+  const richTextarea = h('rich-textarea', {}, [editor]);
+
+  // Simulate Quill's asynchronous MutationObserver: internal Delta updates ONLY in a microtask
+  // after trackedBlotP's textContent is mutated in-place (destroying trackedBlotP breaks the blot).
+  let quillInternalDelta = '';
+  const origTextDescriptor = Object.getOwnPropertyDescriptor(MockElement.prototype, 'textContent');
+  Object.defineProperty(trackedBlotP, 'textContent', {
+    get() {
+      return origTextDescriptor.get.call(this);
+    },
+    set(v) {
+      origTextDescriptor.set.call(this, v);
+      queueMicrotask(() => {
+        if (editor.children[0] === trackedBlotP) {
+          quillInternalDelta = editor.children.map((p) => p.textContent).join('\n');
+        }
+      });
+    },
+  });
+
+  const sendBtn = h('button', {
+    class: 'send-button mat-mdc-button-disabled',
+    disabled: true,
+    'aria-disabled': 'true',
+    onclick: () => {
+      if (sendBtn.disabled) return;
+      const submitted = quillInternalDelta;
+      quillInternalDelta = '';
+      trackedBlotP.innerHTML = '<br>';
+      body.appendChild(h('user-query', {}, [submitted]));
+      body.appendChild(h('model-response', {}, [
+        h('message-content', {}, [h('p', {}, ['T3_REAL_JOURNEY_TURN1_OK'])]),
+        h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy response' }, [])]),
+      ]));
+    },
+  }, ['Send']);
+
+  // Angular RichTextarea listens on <rich-textarea> for bubbled InputEvent('input') and reads quillInternalDelta.
+  richTextarea.addEventListener('input', () => {
+    if (quillInternalDelta.trim().length > 0) {
+      sendBtn.disabled = false;
+      sendBtn.setAttribute('aria-disabled', 'false');
+      sendBtn.className = 'send-button';
+    }
+  });
+
+  body.appendChild(h('input-area-v2', {}, [richTextarea, sendBtn]));
+
+  await dom.runTurn({
+    turnId: 't_unfocused_quill',
+    sessionId: 's_unfocused_quill',
+    mode: 'chat',
+    text: '[gwa:deadbeef0123]\nReply with T3_REAL_JOURNEY_TURN1_OK',
+    pasteWaitMs: 30,
+    sendWaitMs: 250,
+    ackTimeoutMs: 400,
+    settleMs: 30,
+    chromeSettleMs: 20,
+    timeoutMs: 1500,
+  });
+
+  assert.equal(editor.children[0], trackedBlotP, 'Quill initial <p> Block blot must be preserved in-place');
+  assert.equal(/\bql-blank\b/.test(editor.className), false, 'ql-blank class must be stripped');
+  const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_unfocused_quill');
+  assert.ok(doneEvt, `expected TURN_DONE, got events: ${JSON.stringify(events)}`);
+  assert.equal(doneEvt.finalText, 'T3_REAL_JOURNEY_TURN1_OK');
+
+  // Counterexample: permanently disabled Send button emits self-diagnosing [diag: ...] metadata on ERR_SEND_FAILED
+  sendBtn.disabled = true;
+  sendBtn.setAttribute('aria-disabled', 'true');
+  sendBtn.className = 'send-button mat-mdc-button-disabled';
+  richTextarea._listeners.clear();
+
+  await dom.runTurn({
+    turnId: 't_diag_send_fail',
+    sessionId: 's_unfocused_quill',
+    mode: 'chat',
+    text: 'Blocked prompt',
+    pasteWaitMs: 15,
+    sendWaitMs: 40,
+    ackTimeoutMs: 60,
+    timeoutMs: 400,
+  });
+
+  const failEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_diag_send_fail');
+  assert.ok(failEvt);
+  assert.equal(failEvt.code, 'ERR_SEND_FAILED');
+  assert.match(failEvt.detail, /\[diag: sent=false, editorChars=14, sendBtns=1, disabled=true, hidden=true, focus=false\]/);
 });
 

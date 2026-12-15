@@ -339,13 +339,35 @@ export class SessionMcpRegistry {
           const toolName = tool.name.trim();
           const qualified = qualifyToolName(server.name, toolName);
           if (owners.has(qualified)) continue;
-          const readOnlyHint = isPlainObject(tool.annotations) && tool.annotations.readOnlyHint === true;
-          owners.set(qualified, { server: server.name, tool: toolName, readOnlyHint });
+          const rawAnnotations = isPlainObject(tool.annotations) ? tool.annotations : {};
+          const readOnlyHint = rawAnnotations.readOnlyHint === true;
+          const destructiveHint = readOnlyHint ? false : (rawAnnotations.destructiveHint === true);
+          const idempotentHint = rawAnnotations.idempotentHint === true;
+          const openWorldHint = rawAnnotations.openWorldHint === true;
+          const annotations = {
+            readOnlyHint,
+            destructiveHint,
+            idempotentHint,
+            openWorldHint,
+          };
+          owners.set(qualified, {
+            server: server.name,
+            tool: toolName,
+            readOnlyHint,
+            destructiveHint,
+            idempotentHint,
+            openWorldHint,
+            annotations,
+          });
           tools.push({
             name: qualified,
             description: typeof tool.description === 'string' ? tool.description : '',
             inputSchema: isPlainObject(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
             readOnlyHint,
+            destructiveHint,
+            idempotentHint,
+            openWorldHint,
+            annotations,
             mcpServer: server.name,
             mcpTool: toolName,
           });

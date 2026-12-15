@@ -19,8 +19,10 @@ export const DEFAULT_TURN_TIMEOUT_MS = 600_000;
 export const DEFAULT_MCP_SETTLE_GRACE_MS = 3_000;
 export const DEFAULT_WS_RECONNECT_GRACE_MS = 10_000;
 export const DEFAULT_WS_CONNECT_WAIT_MS = 15_000;
-export const DEFAULT_MAX_REACT_STEPS = 12;
+export const DEFAULT_QUOTA_COOLDOWN_MS = 60_000;
+export const DEFAULT_MAX_REACT_STEPS = 16;
 export const TAB_ROTATE_INTERVAL_MS = 2_200;
+export const DEFAULT_LAUNCHD_LABEL = 'com.local.gemini-web-acp.daemon';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -110,8 +112,81 @@ export function shortSid(sessionId) {
   return `s${sha256(sessionId).slice(0, 6)}`;
 }
 
+function buildFormattingStrippedIndex(str) {
+  let plain = '';
+  const afterIndices = [];
+  let boldOpen = false;
+  let codeOpen = false;
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] === '*' && str[i + 1] === '*') {
+      boldOpen = !boldOpen;
+      i += 2;
+      continue;
+    }
+    if (str[i] === '*') {
+      i += 1;
+      continue;
+    }
+    if (str[i] === '`') {
+      codeOpen = !codeOpen;
+      i += 1;
+      continue;
+    }
+    plain += str[i];
+    let after = i + 1;
+    let bOpen = boldOpen;
+    let cOpen = codeOpen;
+    while (after < str.length) {
+      if (bOpen && str[after] === '*' && str[after + 1] === '*') {
+        bOpen = false;
+        after += 2;
+        continue;
+      }
+      if (cOpen && str[after] === '`') {
+        cOpen = false;
+        after += 1;
+        continue;
+      }
+      break;
+    }
+    afterIndices.push(after);
+    i += 1;
+  }
+  return { plain, afterIndices };
+}
+
+function findClosestAnchorIndex(haystack, needle, expectedPos) {
+  const start = Math.max(0, expectedPos - 512);
+  const end = Math.min(haystack.length, expectedPos + 2048);
+  let best = -1;
+  let bestDist = Infinity;
+  let pos = haystack.indexOf(needle, start);
+  while (pos !== -1 && pos <= end) {
+    const dist = Math.abs(pos - expectedPos);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = pos;
+    }
+    pos = haystack.indexOf(needle, pos + 1);
+  }
+  if (best !== -1) return best;
+  if (needle.length >= 16) {
+    pos = haystack.indexOf(needle);
+    while (pos !== -1) {
+      const dist = Math.abs(pos - expectedPos);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = pos;
+      }
+      pos = haystack.indexOf(needle, pos + 1);
+    }
+  }
+  return best;
+}
+
 // Computes an append-only stream delta even when Gemini Web's Angular renderer
-// retroactively wraps already-streamed words in **bold** markers mid-sentence.
+// retroactively wraps already-streamed words in **bold**, `code`, or Google Search links mid-answer.
 export function computeMonotonicStreamDelta(emittedText, nextText) {
   const prev = String(emittedText || '');
   const next = String(nextText || '');
@@ -130,6 +205,26 @@ export function computeMonotonicStreamDelta(emittedText, nextText) {
       if (next[cut] !== '*') need -= 1;
     }
     return next.slice(cut);
+  }
+
+  const pIdx = buildFormattingStrippedIndex(prev);
+  const nIdx = buildFormattingStrippedIndex(next);
+  if (!pIdx.plain || !nIdx.plain) return '';
+
+  for (const back of [0, 12, 24]) {
+    for (const len of [32, 20, 12, 6]) {
+      if (back > 0 && len < 12) continue;
+      if (pIdx.plain.length < len + back) continue;
+      const anchorEnd = pIdx.plain.length - back;
+      const anchorStart = anchorEnd - len;
+      const anchor = pIdx.plain.slice(anchorStart, anchorEnd);
+      const hit = findClosestAnchorIndex(nIdx.plain, anchor, anchorStart);
+      if (hit !== -1) {
+        const resumePlainIdx = hit + len + back;
+        if (resumePlainIdx >= nIdx.plain.length) return '';
+        return next.slice(nIdx.afterIndices[resumePlainIdx - 1]);
+      }
+    }
   }
   return '';
 }
@@ -292,6 +387,67 @@ export function defaultToolTransport(env = process.env) {
   const raw = (env.GEMINI_WEB_ACP_TOOL_TRANSPORT || 'loopback').trim().toLowerCase();
   if (raw === 'native' || raw === 'none') return raw;
   return 'loopback';
+}
+
+export function hostMcpMode(env = process.env) {
+  const raw = (env.GEMINI_WEB_ACP_HOST_MCP_MODE || 'readonly').trim().toLowerCase();
+  return raw === 'full' ? 'full' : 'readonly';
+}
+
+export function openWorldHitlRequired(env = process.env) {
+  const parsed = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_OPEN_WORLD_HITL);
+  return parsed !== null ? parsed : true;
+}
+
+export function quotaCooldownMs(env = process.env) {
+  const raw = env.GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_QUOTA_COOLDOWN_MS;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_QUOTA_COOLDOWN_MS;
+}
+
+export function strictPermissionGrants(env = process.env) {
+  const parsed = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS);
+  return parsed !== null ? parsed : true;
+}
+
+export function autoClickNativeCard(env = process.env) {
+  const parsed = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD);
+  return parsed !== null ? parsed : false;
+}
+
+export function parsePositiveIntEnv(raw, fallback, { min = 1, max = 10_000_000 } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  const floored = Math.floor(parsed);
+  if (floored < min || floored > max) return fallback;
+  return floored;
+}
+
+export function maxReactSteps(env = process.env) {
+  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_MAX_REACT_STEPS, DEFAULT_MAX_REACT_STEPS, { min: 1, max: 100 });
+}
+
+export function launchdLabel(env = process.env) {
+  const raw = typeof env.GEMINI_WEB_ACP_LAUNCHD_LABEL === 'string'
+    ? env.GEMINI_WEB_ACP_LAUNCHD_LABEL.trim()
+    : '';
+  return raw || DEFAULT_LAUNCHD_LABEL;
+}
+
+export function resolveDaemonHostingMode(env = process.env) {
+  const explicit = typeof env.GEMINI_WEB_ACP_HOSTING_MODE === 'string'
+    ? env.GEMINI_WEB_ACP_HOSTING_MODE.trim().toLowerCase()
+    : '';
+  if (explicit) return explicit;
+  const xpc = typeof env.XPC_SERVICE_NAME === 'string' ? env.XPC_SERVICE_NAME.trim() : '';
+  if (xpc && xpc === launchdLabel(env)) return 'launchd';
+  const systemdId = typeof env.INVOCATION_ID === 'string' ? env.INVOCATION_ID.trim() : '';
+  if (systemdId) return 'systemd';
+  return 'standalone';
 }
 
 export function isAllowedLoopbackOrigin(originHeader) {

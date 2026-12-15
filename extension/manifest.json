@@ -28,18 +28,6 @@
         "https://*.gemini.google.com/*"
       ],
       "js": [
-        "keep-awake.js"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN",
-      "all_frames": false
-    },
-    {
-      "matches": [
-        "https://gemini.google.com/*",
-        "https://*.gemini.google.com/*"
-      ],
-      "js": [
         "content.js"
       ],
       "run_at": "document_idle",

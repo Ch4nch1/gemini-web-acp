@@ -1,5 +1,6 @@
-import { isAbsolute, sep } from 'node:path';
-import { isPlainObject } from './constants.mjs';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { isPlainObject, parsePositiveIntEnv } from './constants.mjs';
 
 export const VALID_MODES = new Set(['task', 'plan', 'chat']);
 export const VALID_APPROVAL_MODES = new Set(['default', 'auto-edit', 'yolo']);
@@ -29,11 +30,219 @@ export function isReadOnlyWebCodexTool(toolName) {
 export function resolvePermissionLocationPath(rawPath, cwd = null) {
   if (typeof rawPath !== 'string') return null;
   const trimmed = rawPath.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.includes('\0')) return null;
   if (isAbsolute(trimmed)) return trimmed;
   if (typeof cwd !== 'string' || !cwd.trim()) return null;
   const cleanCwd = cwd.trim();
   return `${cleanCwd}${cleanCwd.endsWith(sep) ? '' : sep}${trimmed}`;
+}
+
+// Ported from T3 Code `acpCanonicalPathForContainment` (clientPolicy.ts):
+// Resolves the deepest existing ancestor via `realpathSync.native` BEFORE lexical `..` collapsing
+// so `workspace/symlink_outside/../secret` cannot masquerade as an in-workspace path, and broken
+// symlinks fail closed.
+export function canonicalPathForContainment(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) return null;
+  let candidate = rawPath.trim();
+  const missingSuffix = [];
+
+  for (;;) {
+    try {
+      const realFn = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+      return resolve(realFn(candidate), ...missingSuffix);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+    }
+
+    try {
+      // If lstat succeeds after realpath failed with ENOENT, candidate is a broken symlink -> fail closed.
+      lstatSync(candidate);
+      return null;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+    }
+
+    const parent = dirname(candidate);
+    if (parent === candidate) return null;
+    missingSuffix.unshift(basename(candidate));
+    candidate = parent;
+  }
+}
+
+function isWithinCanonicalRoot(targetCanonical, rootCanonical) {
+  const rel = relative(rootCanonical, targetCanonical);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export function areLocationsWithinRoots(locations, { cwd = null, roots = [] } = {}) {
+  if (!Array.isArray(locations) || locations.length === 0) return false;
+
+  const rawRoots = [cwd, ...(Array.isArray(roots) ? roots : [])]
+    .filter((r) => typeof r === 'string' && r.trim() && isAbsolute(r.trim()) && r.trim() !== '/');
+  const canonicalRoots = [];
+  for (const r of rawRoots) {
+    const canon = canonicalPathForContainment(r);
+    if (canon && canon !== '/' && !canonicalRoots.includes(canon)) {
+      canonicalRoots.push(canon);
+    }
+  }
+  if (canonicalRoots.length === 0) return false;
+
+  for (const loc of locations) {
+    const rawLoc = typeof loc === 'string' ? loc : loc?.path;
+    const joined = resolvePermissionLocationPath(rawLoc, cwd);
+    const canonicalTarget = joined ? canonicalPathForContainment(joined) : null;
+    if (!canonicalTarget || !canonicalRoots.some((root) => isWithinCanonicalRoot(canonicalTarget, root))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function hasNonEditMutationOp(args) {
+  if (!isPlainObject(args)) return false;
+  for (const list of [args.operations, args.files, args.edits, args.changes]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!isPlainObject(item)) continue;
+      const op = String(item.op || '').trim().toLowerCase();
+      if (op && op !== 'replace' && op !== 'create') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const SHELL_UNSAFE_GRANT_CHARS_RE = /[\r\n;&|<>`$()*?[\]~\\]/;
+
+const NEVER_CACHE_SHELL_BINARIES = new Set([
+  'rm', 'rmdir', 'unlink', 'mv', 'cp', 'dd', 'mkfs',
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'csh', 'fish',
+  'sudo', 'su', 'doas', 'env', 'xargs', 'find',
+  'curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'ssh', 'scp', 'sftp', 'rsync',
+  'chmod', 'chown', 'chgrp', 'kill', 'pkill', 'killall', 'launchctl', 'osascript', 'open', 'defaults', 'security',
+  'eval', 'exec', 'nohup', 'crontab', 'at',
+  'python', 'python2', 'python3', 'perl', 'ruby', 'php', 'lua', 'awk', 'sed',
+]);
+
+const RUNTIME_TEST_ONLY_BINARIES = new Set(['node', 'deno', 'bun']);
+const ALLOWED_RUNTIME_SUBCOMMANDS = new Set(['--test', 'test', 'check', '--check']);
+
+const SUBCOMMAND_SCOPED_CLIS = new Set([
+  'git', 'npm', 'pnpm', 'yarn', 'cargo', 'go', 'uv', 'pip', 'pip3', 'poetry',
+]);
+
+const NEVER_CACHE_SUBCOMMANDS = new Set([
+  'push', 'publish', 'exec', 'dlx', 'create', 'init',
+  'install', 'add', 'remove', 'uninstall', 'link', 'unlink',
+  'login', 'logout', 'token', 'config', 'remote',
+  'clean', 'reset', 'checkout', 'restore', 'rebase', 'merge', 'cherry-pick', 'am', 'apply', 'filter-branch',
+  'submodule', 'worktree', 'tag', 'branch', 'stash', 'commit', 'rm', 'mv', 'run-script',
+]);
+
+const SAFE_STANDALONE_DEV_BINARIES = new Set([
+  'pytest', 'vitest', 'jest', 'mocha', 'tsc', 'eslint', 'biome', 'ruff', 'mypy', 'pyright', 'flake8',
+  'ls', 'pwd', 'which', 'whoami', 'uname', 'date', 'wc', 'stat',
+]);
+
+function tokenizeSimpleShellCommand(command) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return null; // unbalanced quote -> fail closed
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+export function extractSafeShellSessionGrant(args, { cwd = null, roots = [] } = {}) {
+  const command = typeof args?.command === 'string' ? args.command.trim() : '';
+  if (!command || SHELL_UNSAFE_GRANT_CHARS_RE.test(command)) return null;
+  if (typeof args?.cwd === 'string' && args.cwd.trim()) {
+    if (!areLocationsWithinRoots([{ path: args.cwd }], { cwd, roots })) {
+      return null;
+    }
+  }
+  const tokens = tokenizeSimpleShellCommand(command);
+  if (!tokens || tokens.length === 0) return null;
+  // Leading VAR=val assignments can hijack LD_PRELOAD / PATH / GIT_SSH_COMMAND -> never cache.
+  if (tokens[0].includes('=')) return null;
+
+  const prog = basename(tokens[0]).toLowerCase();
+  if (!/^[a-z0-9._+-]+$/.test(prog) || NEVER_CACHE_SHELL_BINARIES.has(prog)) {
+    return null;
+  }
+
+  if (RUNTIME_TEST_ONLY_BINARIES.has(prog)) {
+    const sub = (tokens[1] || '').toLowerCase();
+    return ALLOWED_RUNTIME_SUBCOMMANDS.has(sub) ? `cmd:${prog}:${sub}` : null;
+  }
+
+  if (SUBCOMMAND_SCOPED_CLIS.has(prog)) {
+    const sub = (tokens[1] || '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(sub) || NEVER_CACHE_SUBCOMMANDS.has(sub)) {
+      return null;
+    }
+    if (sub === 'run') {
+      const scriptName = (tokens[2] || '').toLowerCase();
+      if (!/^[a-z0-9][a-z0-9:_-]*$/.test(scriptName)) return null;
+      return `cmd:${prog}:run:${scriptName}`;
+    }
+    return `cmd:${prog}:${sub}`;
+  }
+
+  if (SAFE_STANDALONE_DEV_BINARIES.has(prog)) {
+    return `cmd:${prog}`;
+  }
+
+  return null;
+}
+
+export function computeSessionPermissionGrantKey(evt, { cwd = null, roots = [], strict = true } = {}) {
+  if (!isPlainObject(evt)) return null;
+  const isNativeCard = evt.name === 'gemini_native_confirmation' || evt.source === 'native_card';
+  if (isNativeCard) return null;
+  if (evt._meta?.openWorldHint === true || evt.openWorldHint === true) return null;
+
+  const source = String(evt.source || 'tool').trim() || 'tool';
+  const name = String(evt.name || '').trim();
+  if (!name) return null;
+
+  if (!strict) {
+    return `${source}:${name}`;
+  }
+
+  if (evt.kind === 'delete') return null;
+
+  if (name === 'run_shell' || name === 'stop_job' || evt.kind === 'execute') {
+    if (name === 'stop_job') return null;
+    const shellGrant = extractSafeShellSessionGrant(evt.args, { cwd, roots });
+    return shellGrant ? `${source}:${name}:${shellGrant}` : null;
+  }
+
+  if (name === 'edit_project_files' || evt.kind === 'edit' || evt.kind === 'move') {
+    if (evt.kind !== 'edit' || hasNonEditMutationOp(evt.args)) return null;
+    if (!areLocationsWithinRoots(evt.locations, { cwd, roots })) return null;
+    return `${source}:${name}:workspace_edit`;
+  }
+
+  return `${source}:${name}`;
 }
 
 export function describeToolCall({
@@ -43,6 +252,7 @@ export function describeToolCall({
   mcpServer = null,
   mcpTool = null,
   readOnly = false,
+  openWorldHint = false,
 } = {}) {
   const toolName = String(name || '').trim();
   const safeArgs = isPlainObject(args) ? args : {};
@@ -52,7 +262,11 @@ export function describeToolCall({
       kind: readOnly ? 'read' : 'other',
       title: `${mcpTool} (${mcpServer} MCP Server)`,
       locations: undefined,
-      _meta: { serverId: mcpServer, toolName: mcpTool },
+      _meta: {
+        serverId: mcpServer,
+        toolName: mcpTool,
+        ...(openWorldHint === true ? { openWorldHint: true } : {}),
+      },
     };
   }
 
@@ -167,9 +381,22 @@ export function canonicalToolSignature(toolName, args) {
   return `${String(toolName || '').trim()}:${stableStringify(isPlainObject(args) ? args : {})}`;
 }
 
-export const DEFAULT_PROACTIVE_ROLLOVER_STEPS = 8;
-export const DEFAULT_PROACTIVE_ROLLOVER_CHARS = 60_000;
+export const DEFAULT_PROACTIVE_ROLLOVER_STEPS = 10;
+export const DEFAULT_PROACTIVE_ROLLOVER_CHARS = 90_000;
 export const DEFAULT_MAX_CONTEXT_ROLLOVERS = 3;
+export const DEFAULT_ROLLOVER_MAX_ORIGINAL_PROMPT_CHARS = 64_000;
+
+export function proactiveRolloverSteps(env = process.env) {
+  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS, DEFAULT_PROACTIVE_ROLLOVER_STEPS, { min: 0, max: 100 });
+}
+
+export function proactiveRolloverChars(env = process.env) {
+  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS, DEFAULT_PROACTIVE_ROLLOVER_CHARS, { min: 0, max: 1_000_000 });
+}
+
+export function maxContextRollovers(env = process.env) {
+  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_MAX_CONTEXT_ROLLOVERS, DEFAULT_MAX_CONTEXT_ROLLOVERS, { min: 0, max: 20 });
+}
 
 function extractReadTargetKeys(toolName, args) {
   const t = String(toolName || '').trim();
@@ -549,6 +776,190 @@ export function shouldProactiveRollover({
   return { needed: false, reason: '' };
 }
 
+const HOST_STATIC_WRAPPER_RE =
+  /<(t3_code_instructions|pull_request_linking|workspace_folders)>[\s\S]*?<\/\1>/gi;
+const HOST_RUNTIME_INFO_RE = /<runtime_info>([\s\S]*?)<\/runtime_info>/gi;
+const HOST_USER_REQUEST_RE = /<user_request>([\s\S]*?)<\/user_request>/i;
+
+// Unwraps host-injected system XML wrappers (such as T3 Code's ~8.1KB <t3_code_instructions> +
+// <pull_request_linking> + <workspace_folders>) so compaction, rollover, and follow-up turns isolate
+// the user's real request and essential runtime rules without 8KB of repeated boilerplate.
+export function unwrapHostPromptEnvelope(rawPrompt) {
+  const raw = String(rawPrompt || '');
+  const userMatch = raw.match(HOST_USER_REQUEST_RE);
+  const hasStaticWrapper = /<(?:t3_code_instructions|pull_request_linking|workspace_folders)>/i.test(raw);
+  if (!userMatch && !hasStaticWrapper) {
+    return {
+      hasHostEnvelope: false,
+      userRequest: raw.trim(),
+      runtimeHint: '',
+    };
+  }
+
+  const runtimeSnippets = [];
+  for (const m of raw.matchAll(HOST_RUNTIME_INFO_RE)) {
+    const cleaned = String(m[1] || '').replace(/\s+/g, ' ').trim();
+    if (cleaned) runtimeSnippets.push(cleaned);
+  }
+
+  const extraOutside = raw
+    .replace(HOST_STATIC_WRAPPER_RE, '')
+    .replace(HOST_RUNTIME_INFO_RE, '')
+    .replace(HOST_USER_REQUEST_RE, '')
+    .trim();
+
+  const primaryUser = userMatch ? String(userMatch[1] || '').trim() : '';
+  const combinedUser = [primaryUser, extraOutside].filter(Boolean).join('\n\n').trim();
+  return {
+    hasHostEnvelope: true,
+    userRequest: combinedUser || raw.trim(),
+    runtimeHint: runtimeSnippets.join(' ').slice(0, 420),
+  };
+}
+
+// On Turn 2+ inside an already-initialized Gemini Web conversation tab, collapses repeated static
+// host system blocks (<t3_code_instructions>, <pull_request_linking>, <workspace_folders>) that were
+// already delivered on Turn 1 of the same tab, cutting 8KB+ of redundant paste/prefill latency.
+export function deduplicateFollowUpHostEnvelope(rawPrompt) {
+  const unwrapped = unwrapHostPromptEnvelope(rawPrompt);
+  if (!unwrapped.hasHostEnvelope) return String(rawPrompt || '');
+  const parts = [
+    '[Host instructions & workspace folders active from earlier in this conversation tab]',
+    `<user_request>\n${unwrapped.userRequest}\n</user_request>`,
+  ];
+  if (unwrapped.runtimeHint) {
+    parts.push(`<runtime_info>${unwrapped.runtimeHint}</runtime_info>`);
+  }
+  return parts.join('\n\n');
+}
+
+function sliceCleanLinesHead(text, budgetChars) {
+  if (text.length <= budgetChars) return text;
+  const cut = text.slice(0, budgetChars);
+  const nl = cut.lastIndexOf('\n');
+  return (nl > budgetChars * 0.6 ? cut.slice(0, nl) : cut).trim();
+}
+
+function sliceCleanLinesTail(text, budgetChars) {
+  if (text.length <= budgetChars) return text;
+  const start = text.length - budgetChars;
+  const cut = text.slice(start);
+  const nl = cut.indexOf('\n');
+  return (nl !== -1 && nl < budgetChars * 0.4 ? cut.slice(nl + 1) : cut).trim();
+}
+
+const SALIENT_PROMPT_LINE_RE =
+  /^(?:#{1,6}\s+\S|[-*•]\s+\S|\d+[.)、]\s+\S)|(?:\?|？|必须|禁止|不要|切勿|注意|要求|确保|务必|对比|分析|检查|修复|\b(?:must|never|do\s+not|don't|important|constraint|requirement|ensure|verify|fix|avoid)\b)/i;
+
+// Scans 100% of an arbitrarily large user prompt (never blind-slicing `.slice(0, 1800)`) and distills
+// oversized inputs + in-flight tool progress into the unified 5-section opencode compaction structure
+// (`## Objective`, `## Important Details`, `## Work State`, `## Next Move`, `## Relevant Files`).
+export function buildFiveSectionRolloverState({
+  originalPrompt = '',
+  compactionSummary = '',
+  touchedFiles = [],
+  executedTools = [],
+  accumulatedReply = '',
+  directPromptMaxChars = 2_400,
+} = {}) {
+  const { userRequest, runtimeHint } = unwrapHostPromptEnvelope(originalPrompt);
+  const cleanReq = String(userRequest || '').trim();
+
+  const objectiveLines = [];
+  const detailLines = [];
+
+  if (!cleanReq) {
+    objectiveLines.push('- Continue and complete the active coding session task.');
+  } else if (cleanReq.length <= directPromptMaxChars) {
+    objectiveLines.push(cleanReq);
+  } else {
+    const headBudget = 950;
+    const tailBudget = 1_150;
+    const head = sliceCleanLinesHead(cleanReq, headBudget);
+    const tail = sliceCleanLinesTail(cleanReq, tailBudget);
+    objectiveLines.push(
+      '[Opening Request Framing]',
+      head,
+      '',
+      '[Closing Questions & Deliverable Requirements]',
+      tail,
+    );
+
+    const middleRaw = cleanReq.slice(head.length, Math.max(head.length, cleanReq.length - tail.length));
+    const seenSalient = new Set();
+    let salientChars = 0;
+    for (const rawLine of middleRaw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.length < 4 || line.length > 260) continue;
+      if (!SALIENT_PROMPT_LINE_RE.test(line)) continue;
+      if (seenSalient.has(line)) continue;
+      seenSalient.add(line);
+      const bullet = line.startsWith('-') || line.startsWith('*') ? line : `- ${line}`;
+      if (salientChars + bullet.length > 1_800) break;
+      detailLines.push(bullet);
+      salientChars += bullet.length;
+    }
+  }
+
+  if (runtimeHint) {
+    detailLines.push(`- Host runtime rule: ${runtimeHint}`);
+  }
+  if (typeof compactionSummary === 'string' && compactionSummary.trim()) {
+    detailLines.push(`[Prior Session Compaction Summary]\n${compactionSummary.trim().slice(0, 3_600)}`);
+  }
+  if (detailLines.length === 0) {
+    detailLines.push('- Preserve all user constraints, exact file paths, and output language.');
+  }
+
+  const completedLines = [];
+  if (Array.isArray(touchedFiles) && touchedFiles.length > 0) {
+    completedLines.push(`- Touched files (${touchedFiles.length}): ${touchedFiles.slice(-24).map((f) => `\`${f}\``).join(', ')}`);
+  }
+  if (Array.isArray(executedTools) && executedTools.length > 0) {
+    for (const t of executedTools.slice(-16)) {
+      const sum = String(t.summary || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      completedLines.push(`- \`${t.name}\` (${t.isError ? 'error' : 'ok'}): ${sum || '(done)'}`);
+    }
+  }
+  if (completedLines.length === 0) completedLines.push('- (none yet)');
+
+  const cleanAccum = String(accumulatedReply || '').trim();
+  const activeLines = cleanAccum
+    ? [`[Findings distilled before tab rotation]\n${sliceCleanLinesTail(cleanAccum, 2_400)}`]
+    : ['- In-progress inspection / synthesis across rolled-over tab.'];
+
+  const extractedFiles = extractRelevantFilesFromText([
+    ...(Array.isArray(touchedFiles) ? touchedFiles : []),
+    cleanReq,
+    cleanAccum,
+  ]);
+  const allFiles = [...new Set([...(Array.isArray(touchedFiles) ? touchedFiles : []), ...extractedFiles])].slice(0, 24);
+
+  return [
+    '## Objective',
+    ...objectiveLines,
+    '',
+    '## Important Details',
+    ...detailLines,
+    '',
+    '## Work State',
+    '### Completed',
+    ...completedLines,
+    '',
+    '### Active',
+    ...activeLines,
+    '',
+    '### Blocked',
+    '- (none)',
+    '',
+    '## Next Move',
+    '1. Use `[Latest Local WebCodex Tool Results]` below (if present) and complete every requirement in `## Objective` and `## Important Details` without repeating already-succeeded tool calls.',
+    '',
+    '## Relevant Files',
+    ...(allFiles.length > 0 ? allFiles.map((f) => `- \`${f}\``) : ['- (none)']),
+  ].join('\n');
+}
+
 export function buildContextRolloverPrompt({
   systemHeader = '',
   reason = 'ERR_CONTEXT_LIMIT',
@@ -559,38 +970,34 @@ export function buildContextRolloverPrompt({
   accumulatedReply = '',
   pendingToolBatch = '',
   loopDirective = '',
+  toolNonce = '',
 }) {
   const parts = [];
   if (systemHeader) parts.push(systemHeader);
   parts.push(
-    '[Context Window Rollover Handoff]',
-    `The previous Gemini Web conversation tab rotated cleanly (${reason}) to prevent context window overflow or attention degradation. Continue seamlessly from the state below without repeating completed work:`,
+    '[Context Window Rollover Handoff — 5-Section Compacted State]',
+    `The previous Gemini Web conversation tab rotated cleanly (${reason}) to keep latency low and attention sharp. Continue seamlessly from the 5-section compacted state below:`,
+    buildFiveSectionRolloverState({
+      originalPrompt,
+      compactionSummary,
+      touchedFiles,
+      executedTools,
+      accumulatedReply,
+    }),
   );
-  if (typeof compactionSummary === 'string' && compactionSummary.trim()) {
-    parts.push('[Prior Multi-Turn Session Summary]', compactionSummary.trim().slice(0, 8_000));
-  }
-  if (originalPrompt) {
-    parts.push(`Current turn user request:\n${String(originalPrompt).trim().slice(0, 1_800)}`);
-  }
-  if (Array.isArray(touchedFiles) && touchedFiles.length > 0) {
-    parts.push(`Touched files (${touchedFiles.length}): ${touchedFiles.slice(-30).map((f) => `\`${f}\``).join(', ')}`);
-  }
-  if (Array.isArray(executedTools) && executedTools.length > 0) {
-    const lines = executedTools
-      .slice(-20)
-      .map((t) => `- ${t.name} (${t.isError ? 'error' : 'ok'}): ${String(t.summary || '').replace(/\s+/g, ' ').slice(0, 140)}`);
-    parts.push(`Executed local tools (${lines.length}):\n${lines.join('\n')}`);
-  }
-  if (accumulatedReply && accumulatedReply.trim()) {
-    parts.push(`Findings accumulated before rollover:\n${accumulatedReply.trim().slice(-2_200)}`);
-  }
   if (pendingToolBatch && pendingToolBatch.trim()) {
     parts.push('[Latest Local WebCodex Tool Results]', pendingToolBatch.trim());
   }
   if (loopDirective && loopDirective.trim()) {
     parts.push(loopDirective.trim());
   }
-  parts.push('Proceed directly with the remaining inspection/edits or provide the final answer.');
+  if (toolNonce && String(toolNonce).trim()) {
+    parts.push(
+      `[Active tool-call nonce for this reply: ${String(toolNonce).trim()} — echo this exact nonce in "gwa_mcp_call.nonce" if calling local tools, or provide your final answer directly.]`,
+    );
+  } else {
+    parts.push('Proceed directly with the remaining inspection/edits or provide the final answer.');
+  }
   return parts.join('\n\n');
 }
 
@@ -602,7 +1009,13 @@ export const DEFAULT_COMPACTION_PRESERVE_RATIO = 0.3;
 function truncateCompactionField(value, maxChars = COMPACTION_TURN_MAX_CHARS) {
   const text = String(value || '').trim();
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n[truncated]`;
+  const head = sliceCleanLinesHead(text, Math.floor(maxChars * 0.5));
+  const tail = sliceCleanLinesTail(text, Math.floor(maxChars * 0.45));
+  return `${head}\n...[middle compacted]...\n${tail}`;
+}
+
+function extractCleanUserPromptForSummary(rawPrompt) {
+  return unwrapHostPromptEnvelope(rawPrompt).userRequest;
 }
 
 function extractRelevantFilesFromText(texts = []) {
@@ -636,7 +1049,7 @@ export function splitTasksForCompaction(tasks = [], {
   if (list.length <= 1) {
     return { head: list, recent: [] };
   }
-  const sizes = list.map((t) => String(t.prompt || '').length + String(t.reply || '').length);
+  const sizes = list.map((t) => extractCleanUserPromptForSummary(t.prompt).length + String(t.reply || '').length);
   const totalChars = sizes.reduce((a, b) => a + b, 0);
   const targetKeepBudget = Math.min(maxPreserveChars, Math.max(800, Math.floor(totalChars * preserveRatio)));
 
@@ -662,7 +1075,7 @@ export function buildSessionCompactionPrompt({
 } = {}) {
   const serialized = (Array.isArray(tasks) ? tasks : [])
     .map((task, idx) => [
-      `[Turn #${idx + 1} User]: ${truncateCompactionField(task.prompt)}`,
+      `[Turn #${idx + 1} User]: ${truncateCompactionField(extractCleanUserPromptForSummary(task.prompt))}`,
       `[Turn #${idx + 1} Assistant]: ${truncateCompactionField(task.reply || '(no reply)')}`,
     ].join('\n'))
     .join('\n\n');
@@ -711,9 +1124,11 @@ export function buildDeterministicCompactionSummary({
   customInstructions = '',
 } = {}) {
   const list = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t.prompt === 'string') : [];
-  const firstPrompt = list[0]?.prompt ? String(list[0].prompt).replace(/\s+/g, ' ').trim().slice(0, 260) : '';
+  const firstClean = list[0]?.prompt ? extractCleanUserPromptForSummary(list[0].prompt) : '';
+  const firstPrompt = firstClean ? firstClean.replace(/\s+/g, ' ').trim().slice(0, 260) : '';
   const latestTask = list.length > 0 ? list[list.length - 1] : null;
-  const latestPrompt = latestTask?.prompt ? String(latestTask.prompt).replace(/\s+/g, ' ').trim().slice(0, 260) : '';
+  const latestClean = latestTask?.prompt ? extractCleanUserPromptForSummary(latestTask.prompt) : '';
+  const latestPrompt = latestClean ? latestClean.replace(/\s+/g, ' ').trim().slice(0, 260) : '';
 
   const objectiveBullets = [];
   if (firstPrompt) objectiveBullets.push(`- Initial goal: ${firstPrompt}`);
@@ -734,14 +1149,14 @@ export function buildDeterministicCompactionSummary({
   if (detailBullets.length === 0) detailBullets.push('- (none)');
 
   const completedBullets = list.slice(-8).map((t, idx) => {
-    const p = String(t.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const p = extractCleanUserPromptForSummary(t.prompt).replace(/\s+/g, ' ').trim().slice(0, 120);
     const r = String(t.reply || '').replace(/\s+/g, ' ').trim().slice(0, 180);
     return `- Turn ${Math.max(1, list.length - Math.min(8, list.length) + idx + 1)}: asked "${p}" -> ${r || '(completed)'}`;
   });
 
   const files = extractRelevantFilesFromText([
     priorSummary,
-    ...list.flatMap((t) => [t.prompt, t.reply]),
+    ...list.flatMap((t) => [extractCleanUserPromptForSummary(t.prompt), t.reply]),
   ]);
 
   return [
@@ -791,10 +1206,11 @@ export function buildSeededTabContextBlock({
   }
   if (recent.length > 0) {
     const formattedRecent = recent.slice(-3).map((t, i) => [
-      `[Recent Turn #${i + 1} User]: ${truncateCompactionField(t.prompt, 1_600)}`,
+      `[Recent Turn #${i + 1} User]: ${truncateCompactionField(extractCleanUserPromptForSummary(t.prompt), 1_600)}`,
       `[Recent Turn #${i + 1} Assistant]: ${truncateCompactionField(t.reply || '', 2_000)}`,
     ].join('\n')).join('\n\n');
     parts.push('[Preserved Recent Verbatim Turns]', formattedRecent);
   }
   return parts.join('\n\n');
 }
+

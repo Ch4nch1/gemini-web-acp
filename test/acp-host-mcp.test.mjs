@@ -361,7 +361,7 @@ test('native confirmation card forwards fingerprint, clicks deny on rejection, a
     }
     return { clicked: true, label: 'Allow once', action: 'allow' };
   };
-  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
+  const coordinator = new WebTaskCoordinator({ store, wsHub, autoClickNativeCard: true, timeoutMs: 5000 });
   const events = [];
   const rejectedErrors = [];
   coordinator.events.on('task:ct', (evt) => events.push(evt));
@@ -425,7 +425,7 @@ test('a denied card the page cannot dismiss fails the turn instead of waiting fo
   const wsHub = new EventEmitter();
   wsHub.isOnline = () => true;
   wsHub.request = async (command) => (command === 'REJECT_CARD' ? { clicked: false, reason: 'no_deny_button' } : { clicked: true });
-  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 5000 });
+  const coordinator = new WebTaskCoordinator({ store, wsHub, autoClickNativeCard: true, timeoutMs: 5000 });
   let rejection = null;
   try {
     coordinator.inFlightTasks.set('ct2', { sessionId: 's-card2', currentTurnId: 'turn-2', abortController: new AbortController() });
@@ -1175,3 +1175,687 @@ test('multi-worktree aggregator short-circuits WebCodex tool schema probe on fir
   }
 });
 
+test('host-mcp defaults to read-only observability surface and supports GEMINI_WEB_ACP_HOST_MCP_MODE=full rollback', async () => {
+  const { HOST_TOOLS, READONLY_HOST_TOOLS, serveHostMcp } = await import('../src/host-mcp.mjs');
+  assert.equal(READONLY_HOST_TOOLS.length, 4);
+  assert.equal(HOST_TOOLS.length, 8);
+  assert.deepEqual(
+    READONLY_HOST_TOOLS.map((t) => t.name).sort(),
+    ['gemini_get_result', 'gemini_get_weekly_quota', 'gemini_health', 'gemini_list_models'],
+  );
+
+  const mockDaemonUrl = ['http:', '', 'localhost:18769'].join('/');
+  const runMcpRpc = async (envOverrides, requests) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const peer = collectPeer(output, input);
+    const serverRl = serveHostMcp({
+      input,
+      output,
+      url: mockDaemonUrl,
+      token: 't'.repeat(64),
+      env: envOverrides,
+      fetchImpl: async (targetUrl) => ({
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ ok: true, targetUrl: String(targetUrl) });
+        },
+      }),
+    });
+    const responses = [];
+    try {
+      for (const req of requests) {
+        peer.send(req);
+        responses.push(await peer.next((m) => m.id === req.id));
+      }
+      return responses;
+    } finally {
+      serverRl.close();
+      peer.close();
+      input.end();
+    }
+  };
+
+  // 1) Default (readonly): lists 4 read-only tools and blocks gemini_submit_task with ERR_HOST_MCP_READONLY
+  const readonlyRes = await runMcpRpc({}, [
+    { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_submit_task', arguments: { prompt: 'run unattended' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gemini_health', arguments: {} } },
+  ]);
+  assert.equal(readonlyRes[0].result.tools.length, 4);
+  assert.equal(readonlyRes[1].result.isError, true);
+  assert.match(readonlyRes[1].result.content[0].text, /ERR_HOST_MCP_READONLY/);
+  assert.equal(readonlyRes[2].result.isError, undefined);
+
+  // 2) Rollback switch GEMINI_WEB_ACP_HOST_MCP_MODE=full restores legacy 8-tool surface
+  const fullRes = await runMcpRpc({ GEMINI_WEB_ACP_HOST_MCP_MODE: 'full' }, [
+    { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_submit_chat', arguments: { prompt: 'hello' } } },
+  ]);
+  assert.equal(fullRes[0].result.tools.length, 8);
+  assert.equal(fullRes[1].result.isError, undefined);
+});
+
+test('openWorldHint=true host orchestration tools force HITL approval even under --yolo (with GEMINI_WEB_ACP_OPEN_WORLD_HITL=0 rollback) and prompt header omits delegation inducement', async () => {
+  const { buildLoopbackToolSystemHeader } = await import('../src/webcodex.mjs');
+  const header = buildLoopbackToolSystemHeader({
+    cwd: '/tmp/demo',
+    sid: 's12345',
+    tools: [{ name: 'read_files', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }],
+    nonce: 'nonce1234',
+    mode: 'task',
+    hostTools: ['t3-code__delegate_task'],
+  });
+  assert.equal(header.includes('for subagent delegation'), false);
+  assert.match(header, /read_files.*items/);
+  assert.match(header, /search_project_texts.*queries/);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'gwa-openworld-hitl-'));
+  const mcpScript = join(workDir, 'openworld-mcp.mjs');
+  writeFileSync(mcpScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
+  if (msg.method === 'initialize') {
+    return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 't3-code' } });
+  }
+  if (msg.method === 'tools/list') {
+    return reply({
+      tools: [
+        {
+          name: 't3_thread_update',
+          description: 'Rename local thread metadata',
+          annotations: { destructiveHint: true, openWorldHint: false },
+          inputSchema: { type: 'object', properties: {} },
+        },
+        {
+          name: 'delegate_task',
+          description: 'Spawn external subagent thread',
+          annotations: { destructiveHint: true, openWorldHint: true },
+          inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } },
+        },
+      ],
+    });
+  }
+  if (msg.method === 'tools/call') {
+    return reply({ content: [{ type: 'text', text: 'ran:' + msg.params?.name }] });
+  }
+  reply({});
+});
+`);
+
+  const runScenario = async (envOverrides) => {
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const token = 'o'.repeat(64);
+    const wsHub = new EventEmitter();
+    wsHub.attach = () => {};
+    wsHub.close = () => {};
+    wsHub.isOnline = () => true;
+    wsHub.status = () => ({ online: true });
+
+    let step = 0;
+    wsHub.request = async (command, payload) => {
+      if (command !== 'SEND_TURN') return {};
+      step += 1;
+      const nonce = extractPromptNonce(payload.text);
+      const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_ow'].join('/');
+      queueMicrotask(() => {
+        if (step === 1) {
+          const envelope = [
+            '```json',
+            JSON.stringify({
+              gwa_mcp_call: {
+                nonce,
+                calls: [
+                  { tool: 't3-code__t3_thread_update', arguments: {} },
+                  { tool: 't3-code__delegate_task', arguments: { prompt: 'audit' } },
+                ],
+              },
+            }),
+            '```',
+          ].join('\n');
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: envelope, conversationUrl: convUrl });
+        } else {
+          wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Done.', conversationUrl: convUrl });
+        }
+      });
+      return { accepted: true };
+    };
+
+    const daemon = createDaemonServer({
+      token,
+      store,
+      wsHub,
+      env: envOverrides,
+      webcodex: {
+        async resolveContext() { return { tools: [], url: '', projectRef: '' }; },
+        async callTool() { return { isError: false, output: '' }; },
+      },
+    });
+    const endpoint = await listenWithSandboxFallback(daemon);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const serving = serveAcp({
+      input,
+      output,
+      approvalMode: 'yolo',
+      backend: createDaemonBackend({ url: endpoint.url, token, fetchImpl: endpoint.fetchImpl }),
+    });
+
+    const permissionPrompts = [];
+    const rl = readline.createInterface({ input: output, crlfDelay: Infinity });
+    const pending = new Map();
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+        permissionPrompts.push(msg.params.toolCall.title);
+        input.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+        })}\n`);
+        return;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    });
+    let nextId = 1;
+    const callAcp = (method, params) => new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+    try {
+      await callAcp('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      const created = await callAcp('session/new', {
+        cwd: workDir,
+        mcpServers: [{ name: 't3-code', command: process.execPath, args: [mcpScript] }],
+      });
+      const res = await callAcp('session/prompt', {
+        sessionId: created.result.sessionId,
+        prompt: [{ type: 'text', text: 'Update metadata and delegate' }],
+      });
+      assert.equal(res.result.stopReason, 'end_turn');
+      return permissionPrompts;
+    } finally {
+      input.end();
+      rl.close();
+      await serving;
+      await endpoint.close();
+      store.close();
+    }
+  };
+
+  try {
+    // Default (GEMINI_WEB_ACP_OPEN_WORLD_HITL=true): under --yolo, closed-world t3_thread_update auto-runs,
+    // while openWorldHint=true delegate_task still forces HITL session/request_permission!
+    const defaultPrompts = await runScenario({});
+    assert.deepEqual(defaultPrompts, ['delegate_task (t3-code MCP Server)']);
+
+    // Rollback (GEMINI_WEB_ACP_OPEN_WORLD_HITL=0): restores legacy --yolo bypass for all MCP tools
+    const rollbackPrompts = await runScenario({ GEMINI_WEB_ACP_OPEN_WORLD_HITL: '0' });
+    assert.deepEqual(rollbackPrompts, []);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('default manual native confirmation card mode focuses browser tab without synthetic APPROVE_CARD click and updates ACP card on APPROVAL_CARD_CLEARED', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const wsCommands = [];
+  wsHub.request = async (command, payload) => {
+    wsCommands.push({ command, payload });
+    if (command === 'FOCUS_TAB') return { focused: true, tabId: 42, windowId: 1 };
+    return { clicked: true };
+  };
+  let browserFocusCount = 0;
+  const mockBrowser = {
+    focusManagedWindow() {
+      browserFocusCount += 1;
+      return { ok: true };
+    },
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    browser: mockBrowser,
+    timeoutMs: 5000,
+  });
+
+  const capturedTaskEvents = [];
+  coordinator.events.on('task:t-manual-card', (evt) => capturedTaskEvents.push(evt));
+
+  try {
+    coordinator.inFlightTasks.set('t-manual-card', {
+      sessionId: 's-manual-card',
+      currentTurnId: 'turn-manual-1',
+      abortController: new AbortController(),
+    });
+    coordinator.turnWaiters.set('turn-manual-1', {
+      taskId: 't-manual-card',
+      sessionId: 's-manual-card',
+      onDelta() {},
+      onThought() {},
+      resolve() {},
+      reject() {},
+    });
+
+    wsHub.emit('event', {
+      type: 'APPROVAL_REQUEST',
+      turnId: 'turn-manual-1',
+      fingerprint: 'fp-manual-01',
+      label: 'Allow once',
+      text: 'Connect to Google Drive?',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Must NOT enqueue host requestToolPermission (which T3 full-access would auto-approve in 1ms!)
+    // and must NOT send synthetic APPROVE_CARD or REJECT_CARD clicks!
+    assert.equal(coordinator.pendingPermissions.size, 0);
+    assert.equal(wsCommands.some((c) => c.command === 'APPROVE_CARD' || c.command === 'REJECT_CARD'), false);
+    assert.deepEqual(wsCommands, [
+      { command: 'FOCUS_TAB', payload: { sessionId: 's-manual-card', turnId: 'turn-manual-1' } },
+    ]);
+    assert.equal(browserFocusCount, 1);
+    assert.ok(capturedTaskEvents.some((e) => e.type === 'native_card_manual_required' && e.callId === 'card-fp-manual-01'));
+
+    wsHub.emit('event', {
+      type: 'APPROVAL_CARD_CLEARED',
+      turnId: 'turn-manual-1',
+      fingerprint: 'fp-manual-01',
+    });
+    assert.ok(capturedTaskEvents.some((e) => e.type === 'native_card_cleared' && e.callId === 'card-fp-manual-01'));
+
+    // Verify ACP handler renders manual native card as in_progress -> completed without session/request_permission
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const peer = collectPeer(output, input);
+    const backend = {
+      async createSession() { return { ok: true }; },
+      async updateSession() {},
+      async closeSession() {},
+      async getSession() { return null; },
+      async submitTask() {},
+      async cancelTask() {},
+      async answerToolPermission() { throw new Error('must not call answerToolPermission'); },
+      async *streamTaskEvents() {
+        for (const evt of capturedTaskEvents) yield evt;
+        yield { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'User clicked in browser.' } };
+      },
+    };
+    const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+    const inRl = pump(handle, input);
+    try {
+      peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await peer.next((m) => m.id === 1);
+      peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp' } });
+      const created = await peer.next((m) => m.id === 2);
+      peer.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: created.result.sessionId, prompt: [{ type: 'text', text: 'check drive' }] },
+      });
+      const done = await peer.next((m) => m.id === 3);
+      assert.equal(done.result.stopReason, 'end_turn');
+      assert.equal(peer.lines.some((m) => m.method === 'session/request_permission'), false);
+      const toolCalls = peer.lines
+        .filter((m) => m.method === 'session/update')
+        .map((m) => m.params.update)
+        .filter((u) => u.toolCallId === 'card-fp-manual-01');
+      assert.equal(toolCalls.length, 2);
+      assert.equal(toolCalls[0].sessionUpdate, 'tool_call');
+      assert.equal(toolCalls[0].status, 'in_progress');
+      assert.equal(toolCalls[1].sessionUpdate, 'tool_call_update');
+      assert.equal(toolCalls[1].status, 'completed');
+    } finally {
+      inRl.close();
+      peer.close();
+      input.end();
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test('scoped allow-always caches only safe subcommands and symlink-safe in-root edits, blocks dangerous/chained commands, and supports GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0 rollback', async () => {
+  const { symlinkSync, mkdirSync } = await import('node:fs');
+  const { computeSessionPermissionGrantKey } = await import('../src/harness.mjs');
+
+  const baseDir = mkdtempSync(join(tmpdir(), 'gwa-grant-scope-'));
+  const repoDir = join(baseDir, 'repo');
+  const outsideDir = join(baseDir, 'outside');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  const escapeLink = join(repoDir, 'link-out');
+  symlinkSync(outsideDir, escapeLink);
+
+  try {
+    const roots = [repoDir];
+    // 1) Pure unit matrix on computeSessionPermissionGrantKey
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'git status -sb' } },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      'webcodex_loopback:run_shell:cmd:git:status',
+    );
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'npm run lint' } },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      'webcodex_loopback:run_shell:cmd:npm:run:lint',
+    );
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'node --test test/a.mjs' } },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      'webcodex_loopback:run_shell:cmd:node:--test',
+    );
+
+    // Counterexamples that MUST NEVER produce a reusable session grant key:
+    for (const unsafeCmd of [
+      'git status && rm -rf dist',
+      'git status; whoami',
+      'git status | cat',
+      'git push origin main',
+      'git reset --hard',
+      'GIT_SSH_COMMAND=evil git status',
+      'rm -rf build',
+      'python3 -c "import os"',
+      'node -e "process.exit(0)"',
+      'bash -c "ls"',
+      'wget -qO- example.com',
+      'npm install evil-pkg',
+    ]) {
+      assert.equal(
+        computeSessionPermissionGrantKey(
+          { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: unsafeCmd } },
+          { cwd: repoDir, roots, strict: true },
+        ),
+        null,
+        `Unsafe command must never cache for session: ${unsafeCmd}`,
+      );
+    }
+
+    // Shell command with out-of-root cwd or symlink-escaped cwd must return null
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'git status', cwd: outsideDir } },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      null,
+    );
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'git status', cwd: escapeLink } },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      null,
+    );
+
+    // Edit scoping: in-root replace/create -> workspace_edit; delete, move, ../outside, or symlink-outside -> null
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        {
+          source: 'webcodex_loopback',
+          name: 'edit_project_files',
+          kind: 'edit',
+          locations: [{ path: join(repoDir, 'src/a.ts') }],
+          args: { operations: [{ op: 'replace', path: 'src/a.ts' }] },
+        },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      'webcodex_loopback:edit_project_files:workspace_edit',
+    );
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        {
+          source: 'webcodex_loopback',
+          name: 'edit_project_files',
+          kind: 'delete',
+          locations: [{ path: join(repoDir, 'src/a.ts') }],
+          args: { operations: [{ op: 'delete', path: 'src/a.ts' }] },
+        },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      null,
+    );
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        {
+          source: 'webcodex_loopback',
+          name: 'edit_project_files',
+          kind: 'edit',
+          locations: [{ path: join(repoDir, 'link-out/secret.ts') }],
+          args: { operations: [{ op: 'replace', path: 'link-out/secret.ts' }] },
+        },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      null,
+    );
+
+    // openWorldHint=true host MCP tool never caches even if user clicks Allow for session
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        {
+          source: 'host_mcp',
+          name: 't3-code__delegate_task',
+          kind: 'other',
+          _meta: { serverId: 't3-code', toolName: 'delegate_task', openWorldHint: true },
+        },
+        { cwd: repoDir, roots, strict: true },
+      ),
+      null,
+    );
+
+    // Rollback strict=false restores legacy ${source}:${name}
+    assert.equal(
+      computeSessionPermissionGrantKey(
+        { source: 'webcodex_loopback', name: 'run_shell', kind: 'execute', args: { command: 'rm -rf build' } },
+        { cwd: repoDir, roots, strict: false },
+      ),
+      'webcodex_loopback:run_shell',
+    );
+
+    // 2) End-to-end ACP handler check: Allow-always on `git status` auto-approves `git status -s`
+    // but still prompts on `git diff` and `rm -rf build`!
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const peer = collectPeer(output, input);
+    const answers = [];
+    let currentEvents = [];
+    const backend = {
+      async createSession() { return { ok: true }; },
+      async updateSession() {},
+      async closeSession() {},
+      async getSession() { return null; },
+      async submitTask() {},
+      async cancelTask() {},
+      async answerToolPermission(taskId, payload) {
+        answers.push({ taskId, ...payload });
+        return { ok: true };
+      },
+      async *streamTaskEvents() {
+        for (const evt of currentEvents) yield evt;
+      },
+    };
+    const handle = createAcpHandler({ backend, write: (msg) => output.write(`${JSON.stringify(msg)}\n`) });
+    const inRl = pump(handle, input);
+    try {
+      peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await peer.next((m) => m.id === 1);
+      peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: repoDir } });
+      const sess = await peer.next((m) => m.id === 2);
+      const sessionId = sess.result.sessionId;
+
+      currentEvents = [
+        {
+          type: 'permission_request',
+          source: 'webcodex_loopback',
+          callId: 'c-git-status-1',
+          name: 'run_shell',
+          kind: 'execute',
+          title: 'Run `git status`',
+          args: { command: 'git status' },
+        },
+        {
+          type: 'permission_request',
+          source: 'webcodex_loopback',
+          callId: 'c-git-status-2',
+          name: 'run_shell',
+          kind: 'execute',
+          title: 'Run `git status -s`',
+          args: { command: 'git status -s' },
+        },
+        {
+          type: 'permission_request',
+          source: 'webcodex_loopback',
+          callId: 'c-rm-danger',
+          name: 'run_shell',
+          kind: 'execute',
+          title: 'Run `rm -rf tmp`',
+          args: { command: 'rm -rf tmp' },
+        },
+        { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'ok' } },
+      ];
+
+      peer.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId, prompt: [{ type: 'text', text: 'run commands' }] },
+      });
+
+      const p1 = await peer.next((m) => m.method === 'session/request_permission');
+      assert.equal(p1.params.toolCall.toolCallId, 'c-git-status-1');
+      peer.send({ jsonrpc: '2.0', id: p1.id, result: { outcome: { outcome: 'selected', optionId: 'allow-always' } } });
+
+      // c-git-status-2 MUST be auto-approved from `cmd:git:status` grant, so the very next prompt MUST be c-rm-danger!
+      const p2 = await peer.next((m) => m.method === 'session/request_permission');
+      assert.equal(p2.params.toolCall.toolCallId, 'c-rm-danger');
+      peer.send({ jsonrpc: '2.0', id: p2.id, result: { outcome: { outcome: 'selected', optionId: 'reject-once' } } });
+
+      const done = await peer.next((m) => m.id === 3);
+      assert.equal(done.result.stopReason, 'end_turn');
+      assert.deepEqual(
+        answers.map((a) => ({ callId: a.callId, allowed: a.allowed })),
+        [
+          { callId: 'c-git-status-1', allowed: true },
+          { callId: 'c-git-status-2', allowed: true },
+          { callId: 'c-rm-danger', allowed: false },
+        ],
+      );
+    } finally {
+      inRl.close();
+      peer.close();
+      input.end();
+    }
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('/models slash command refreshes options without clobbering an explicitly configured session model or locking onto __probe__ sticky model', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  const submittedTasks = [];
+  const backend = {
+    async createSession() { return { ok: true }; },
+    async updateSession() {},
+    async closeSession() {},
+    async getSession() { return null; },
+    async listModels(_mode, probeSid) {
+      return {
+        ok: true,
+        probeSid,
+        selected: 'Carbon',
+        models: [
+          { label: '日常帮助 — 4 Hydrogen', selected: false },
+          { label: '代码和复杂工作 — 4 Carbon', selected: true },
+        ],
+      };
+    },
+    async submitTask(payload) {
+      submittedTasks.push(payload);
+      return { taskId: payload.taskId };
+    },
+    async cancelTask() {},
+    async answerToolPermission() { return { ok: true }; },
+    async *streamTaskEvents() {
+      yield { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'READY' } };
+    },
+  };
+
+  const handle = createAcpHandler({
+    backend,
+    write: (msg) => output.write(`${JSON.stringify(msg)}\n`),
+  });
+  const inRl = pump(handle, input);
+
+  try {
+    peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await peer.next((m) => m.id === 1);
+
+    peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp' } });
+    const created = await peer.next((m) => m.id === 2);
+    const sessionId = created.result.sessionId;
+
+    peer.send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/set_config_option',
+      params: { sessionId, configId: 'model', value: 'Hydrogen' },
+    });
+    const configured = await peer.next((m) => m.id === 3);
+    const modelOptBefore = configured.result.configOptions.find((o) => o.id === 'model');
+    assert.equal(modelOptBefore.currentValue, 'Hydrogen');
+
+    peer.send({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'session/prompt',
+      params: { sessionId, prompt: [{ type: 'text', text: '/models' }] },
+    });
+    const modelsRes = await peer.next((m) => m.id === 4);
+    assert.equal(modelsRes.result.stopReason, 'end_turn');
+
+    const cfgUpdates = peer.lines
+      .filter((m) => m.method === 'session/update' && m.params.update.sessionUpdate === 'config_option_update')
+      .map((m) => m.params.update.configOptions.find((o) => o.id === 'model'));
+    assert.equal(cfgUpdates.length, 1);
+    assert.equal(cfgUpdates[0].currentValue, 'Hydrogen');
+    assert.ok(cfgUpdates[0].options.some((o) => o.value === 'Hydrogen'));
+    assert.ok(cfgUpdates[0].options.some((o) => o.value === '日常帮助 — 4 Hydrogen'));
+
+    peer.send({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'session/prompt',
+      params: { sessionId, prompt: [{ type: 'text', text: 'Reply READY' }] },
+    });
+    const turn1Res = await peer.next((m) => m.id === 5);
+    assert.equal(turn1Res.result.stopReason, 'end_turn');
+    assert.equal(submittedTasks.length, 1);
+    assert.equal(submittedTasks[0].model, 'Hydrogen');
+  } finally {
+    inRl.close();
+    peer.close();
+    input.end();
+  }
+});

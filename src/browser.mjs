@@ -68,6 +68,7 @@ export function buildChromiumLaunchArgs({
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
+    '--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling',
     '--window-size=1280,900',
     startUrl,
   ];
@@ -314,15 +315,21 @@ export function buildMacOpenBackgroundArgs({ appBundlePath, chromiumArgs = [] } 
   if (typeof appBundlePath !== 'string' || !appBundlePath) {
     throw new Error('appBundlePath is required.');
   }
-  return ['-g', '-j', '-n', '-a', appBundlePath, '--args', ...chromiumArgs];
+  // Use `-g` (do not bring application to foreground / zero focus steal) WITHOUT `-j`:
+  // on macOS, `-j` invokes `[NSApp hide:]` (Cmd+H), which forces Chromium's
+  // RenderWidgetHostViewMac::Hide() -> Visibility::HIDDEN and freezes Blink BeginMainFrame (rAF=0)
+  // even when CalculateNativeWinOcclusion is disabled.
+  return ['-g', '-n', '-a', appBundlePath, '--args', ...chromiumArgs];
 }
 
-export function hideManagedBrowserOnMac(pid) {
+export function unhideManagedBrowserWithoutFocusOnMac(pid) {
   if (process.platform !== 'darwin' || !Number.isInteger(pid) || pid <= 1) return false;
   const script = `tell application "System Events"
     set matchingProcs to (every process whose unix id is ${pid})
     repeat with p in matchingProcs
-      set visible of p to false
+      if visible of p is false then
+        set visible of p to true
+      end if
     end repeat
   end tell`;
   const res = spawnSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 3_000 });
@@ -488,10 +495,20 @@ export class ManagedBrowserController {
       current.runningExecutable?.endsWith('/Google Chrome') &&
       procCmd.includes('--disable-extensions-except='),
     );
-    const needsRelaunch = Boolean(restart || current.shouldReplaceWithUnpacked || poisonedBrandedFlag);
+    const missingAntiOcclusionFlag = Boolean(
+      current.running &&
+      procCmd &&
+      (!procCmd.includes('MacWebContentsOcclusion') || !procCmd.includes('CalculateNativeWinOcclusion')),
+    );
+    const needsRelaunch = Boolean(
+      restart ||
+      current.shouldReplaceWithUnpacked ||
+      poisonedBrandedFlag ||
+      missingAntiOcclusionFlag,
+    );
 
     if (current.running && !needsRelaunch) {
-      if (hidden && current.pid) hideManagedBrowserOnMac(current.pid);
+      if (hidden && current.pid) unhideManagedBrowserWithoutFocusOnMac(current.pid);
       else if (!hidden && current.pid) this.focusManagedWindow();
       return { ...current, reused: true };
     }
@@ -546,6 +563,7 @@ export class ManagedBrowserController {
           startedAt: Date.now(),
         };
         writeFileSync(this.metaPath, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+        if (discovered.pid) unhideManagedBrowserWithoutFocusOnMac(discovered.pid);
         const latest = this.status();
         return {
           ...latest,
@@ -575,9 +593,6 @@ export class ManagedBrowserController {
     };
     writeFileSync(this.metaPath, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
 
-    if (hidden && child.pid) {
-      setTimeout(() => hideManagedBrowserOnMac(child.pid), 1_200).unref?.();
-    }
     return { ...this.status(), pid: child.pid, running: true, reused: false, replacedBrandedChrome: Boolean(current.shouldReplaceWithUnpacked) };
   }
 

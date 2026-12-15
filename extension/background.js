@@ -434,10 +434,28 @@
     await chrome.tabs.update(tab.id, wantActive ? { url, active: true } : { url });
   }
 
+  function pulseGeneratingTabTicks(entries) {
+    if (!chrome.tabs?.sendMessage) return;
+    for (const entry of entries) {
+      try {
+        const p = chrome.tabs.sendMessage(entry.tabId, {
+          type: 'GWA_TICK_TURN',
+          turnId: entry.activeTurnId || null,
+        });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch {}
+    }
+  }
+
   function ensureRotationLoop() {
     if (rotateTimer) return;
     rotateTimer = setInterval(async () => {
       const generatingEntries = Array.from(sessionTabs.values()).filter((e) => e.generating && Number.isInteger(e.tabId));
+      if (generatingEntries.length === 0) return;
+
+      // Clean ISOLATED-world background heartbeat: Service Worker IPC wakes content.js
+      // checkProgress() even when the window is occluded or Dock-minimized, with zero MAIN-world tampering.
+      pulseGeneratingTabTicks(generatingEntries);
       if (generatingEntries.length < 2) return;
 
       try {
@@ -508,11 +526,6 @@
           try {
             await chrome.scripting.executeScript({
               target: { tabId },
-              files: ['keep-awake.js'],
-              world: 'MAIN',
-            }).catch(() => {});
-            await chrome.scripting.executeScript({
-              target: { tabId },
               files: ['content.js'],
             });
             await sleep(reinjectWaitMs);
@@ -533,11 +546,6 @@
       });
       for (const tab of tabs || []) {
         if (!Number.isInteger(tab?.id)) continue;
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ['keep-awake.js'],
-          world: 'MAIN',
-        }).catch(() => {});
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ['content.js'],
@@ -866,6 +874,27 @@
           }
           throw err;
         }
+        return;
+      }
+
+      if (command === 'FOCUS_TAB') {
+        const rec = sessionTabs.get(payload.sessionId);
+        if (!rec || !Number.isInteger(rec.tabId)) {
+          replyOk({ focused: false, reason: 'no_bound_tab' });
+          return;
+        }
+        try {
+          const tab = await chrome.tabs.get(rec.tabId);
+          if (tab?.id) {
+            await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+            if (Number.isInteger(tab.windowId) && typeof chrome.windows?.update === 'function') {
+              await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+            }
+            replyOk({ focused: true, tabId: tab.id, windowId: tab.windowId ?? null });
+            return;
+          }
+        } catch {}
+        replyOk({ focused: false, reason: 'tab_unavailable' });
         return;
       }
 

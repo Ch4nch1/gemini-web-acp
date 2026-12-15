@@ -210,3 +210,55 @@ test('SessionMcpRegistry bounds startup handshake to DISCOVERY_TIMEOUT_MS, close
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SessionMcpRegistry preserves full MCP 2025-06-18 ToolAnnotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)', async () => {
+  const registry = new SessionMcpRegistry({
+    createClient: () => ({
+      async initialize() {},
+      async listTools() {
+        return [
+          {
+            name: 'delegate_task',
+            description: 'Spawn external child agent',
+            annotations: { destructiveHint: true, openWorldHint: true },
+            inputSchema: { type: 'object', properties: {} },
+          },
+          {
+            name: 'thread_list',
+            description: 'Read threads',
+            annotations: { readOnlyHint: true, destructiveHint: true, idempotentHint: true },
+            inputSchema: { type: 'object', properties: {} },
+          },
+        ];
+      },
+      async callTool() { return { isError: false, output: 'ok', images: [] }; },
+      close() {},
+    }),
+  });
+  try {
+    registry.setServers('s-ann', [{ name: 't3-code', command: process.execPath, args: ['-v'] }]);
+    const tools = await registry.listTools('s-ann');
+    assert.equal(tools.length, 2);
+
+    const delegateMeta = registry.describeTool('s-ann', 't3-code__delegate_task');
+    assert.deepEqual(delegateMeta?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+    assert.equal(tools[0].openWorldHint, true);
+    assert.equal(tools[0].destructiveHint, true);
+
+    // readOnlyHint: true forces destructiveHint: false even if upstream sent conflicting booleans
+    const listMeta = registry.describeTool('s-ann', 't3-code__thread_list');
+    assert.deepEqual(listMeta?.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+  } finally {
+    registry.closeAll();
+  }
+});

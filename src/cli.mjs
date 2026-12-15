@@ -22,8 +22,10 @@ import {
   baseUrl,
   ensureStateDir,
   ensureToken,
+  launchdLabel,
   port,
   readUpstreamsLock,
+  resolveDaemonHostingMode,
   stateDir,
   syncExtensionBootstrapFile,
   tokenPath,
@@ -265,6 +267,25 @@ async function waitFor(check, timeoutMs) {
   return Boolean(await check());
 }
 
+export function probeLoadedLaunchdAgent({
+  env = process.env,
+  platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const label = launchdLabel(env);
+  const target = Number.isInteger(uid) ? `gui/${uid}/${label}` : label;
+  if (platform !== 'darwin' || !Number.isInteger(uid)) {
+    return { loaded: false, label, target };
+  }
+  try {
+    const res = spawnSyncImpl('launchctl', ['print', target], { encoding: 'utf8' });
+    return { loaded: res?.status === 0, label, target };
+  } catch {
+    return { loaded: false, label, target };
+  }
+}
+
 async function queryDaemonEndpoint(pathname, { method = 'GET', body, timeoutMs = 2000 } = {}) {
   const tok = readFileSync(tokenPath(), 'utf8').trim();
   const response = await fetch(`${baseUrl()}${pathname}`, {
@@ -289,14 +310,16 @@ function printHelp() {
   console.log(`${PACKAGE_NAME} v${PACKAGE_VERSION} (Orca CLI compat ${ORCA_COMPAT_CLI_VERSION})
 
 Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unified ACP v1:
-  ${PACKAGE_NAME} daemon                 Start local HTTP/SSE + /ws/extension daemon on 127.0.0.1:${port()}
-  ${PACKAGE_NAME} launch-browser [--show] Launch isolated Chromium profile with MV3 extension preloaded
+  ${PACKAGE_NAME} daemon                 Start foreground local HTTP/SSE + /ws/extension daemon on 127.0.0.1:${port()}
+  ${PACKAGE_NAME} restart-daemon [--standalone] Restart daemon (delegates to launchd if LaunchAgent is loaded)
+  ${PACKAGE_NAME} stop-daemon            Gracefully stop the running local daemon
+  ${PACKAGE_NAME} launch-browser [--show] [--restart] Launch isolated Chromium profile in background
   ${PACKAGE_NAME} stop-browser           Stop the isolated managed Chromium process
-  ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (T3 Code / Zed)
+  ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (auto-spawns daemon if offline)
   ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
-  ${PACKAGE_NAME} host-mcp               8-tool stdio MCP for Claude Code / Codex / Antigravity
+  ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
   ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token & extension/bridge-config.json (optional T3 registration)
-  ${PACKAGE_NAME} status                 Query daemon, extension WS, browser profile, & WebCodex status
+  ${PACKAGE_NAME} status                 Query daemon hostingMode, extension WS, browser profile, & WebCodex status
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
   ${PACKAGE_NAME} --version [--json]     Report Orca-compatible version (${ORCA_COMPAT_CLI_VERSION})
@@ -322,13 +345,19 @@ if (isCliEntryPoint(process.argv[1])) {
     await serveAcp({ approvalMode: parsed.approvalMode });
   } else if (parsed.mode === 'host-mcp') {
     const { serveHostMcp } = await import('./host-mcp.mjs');
-    serveHostMcp();
+    const full = Array.isArray(parsed.args) && parsed.args.includes('--full');
+    serveHostMcp(full ? { mode: 'full' } : {});
   } else if (parsed.mode === 'daemon') {
+    if (!process.env.GEMINI_WEB_ACP_HOSTING_MODE && resolveDaemonHostingMode(process.env) === 'standalone') {
+      process.env.GEMINI_WEB_ACP_HOSTING_MODE = 'cli-foreground';
+    }
     const { startDaemon } = await import('./daemon.mjs');
     await startDaemon();
   } else if (parsed.mode === 'stop-daemon' || parsed.mode === 'restart-daemon') {
     const dir = ensureStateDir();
     const portNumber = port();
+    const launchdInfo = probeLoadedLaunchdAgent();
+    const forceStandalone = Array.isArray(parsed.args) && parsed.args.includes('--standalone');
     const current = await readOwnedDaemonHealth();
     const listening = await probeTcp(portNumber);
     if (!current && listening) {
@@ -342,14 +371,48 @@ if (isCliEntryPoint(process.argv[1])) {
           console.error(`Shutdown request failed: ${String(error?.message || error)}`);
         }
         const closed = await waitFor(async () => !(await probeTcp(portNumber)), 6000);
-        if (!closed) {
+        if (!closed && !(parsed.mode === 'restart-daemon' && launchdInfo.loaded && !forceStandalone)) {
           console.error(`Port ${portNumber} is still in use. This command did not kill the process.`);
           process.exitCode = 1;
         }
       }
       if (process.exitCode !== 1) {
         if (parsed.mode === 'stop-daemon') {
-          console.log(JSON.stringify({ ok: true, wasRunning: Boolean(current), stoppedPort: portNumber }, null, 2));
+          console.log(JSON.stringify({
+            ok: true,
+            wasRunning: Boolean(current),
+            stoppedPort: portNumber,
+            ...(launchdInfo.loaded
+              ? {
+                  launchdLoaded: true,
+                  launchdTarget: launchdInfo.target,
+                  note: `LaunchAgent ${launchdInfo.label} remains registered in launchd; run 'launchctl bootout ${launchdInfo.target}' to unload persistent supervision.`,
+                }
+              : {}),
+          }, null, 2));
+        } else if (launchdInfo.loaded && !forceStandalone) {
+          const token = ensureToken();
+          syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${portNumber}/ws/extension`, token });
+          const kick = spawnSync('launchctl', ['kickstart', '-k', launchdInfo.target], { encoding: 'utf8' });
+          if (kick.status !== 0) {
+            console.error(`launchctl kickstart -k ${launchdInfo.target} failed: ${(kick.stderr || kick.stdout || '').trim() || kick.status}`);
+            process.exitCode = 1;
+          } else {
+            const up = await waitFor(async () => Boolean(await readOwnedDaemonHealth()), 10_000);
+            if (!up) {
+              console.error(`The launchd-supervised daemon (${launchdInfo.target}) did not answer on port ${portNumber}. Inspect 'launchctl print ${launchdInfo.target}'.`);
+              process.exitCode = 1;
+            } else {
+              const status = await readOwnedDaemonHealth();
+              console.log(JSON.stringify({
+                ok: true,
+                hostingMode: 'launchd',
+                delegatedTo: launchdInfo.target,
+                restartedPid: status?.pid ?? null,
+                status,
+              }, null, 2));
+            }
+          }
         } else {
           const token = ensureToken();
           syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${portNumber}/ws/extension`, token });
@@ -357,6 +420,7 @@ if (isCliEntryPoint(process.argv[1])) {
           const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'daemon'], {
             detached: true,
             stdio: ['ignore', logFd, logFd],
+            env: { ...process.env, GEMINI_WEB_ACP_HOSTING_MODE: 'cli-detached' },
           });
           child.unref();
           const up = await waitFor(async () => Boolean(await readOwnedDaemonHealth()), 10_000);
@@ -365,7 +429,12 @@ if (isCliEntryPoint(process.argv[1])) {
             process.exitCode = 1;
           } else {
             const status = await readOwnedDaemonHealth();
-            console.log(JSON.stringify({ ok: true, restartedPid: child.pid, status }, null, 2));
+            console.log(JSON.stringify({
+              ok: true,
+              hostingMode: 'cli-detached',
+              restartedPid: child.pid,
+              status,
+            }, null, 2));
           }
         }
       }

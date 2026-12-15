@@ -12,6 +12,7 @@ import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
   WebAcpError,
+  autoClickNativeCard as resolveAutoClickNativeCard,
   baseUrl,
   computeMonotonicStreamDelta,
   connectWaitMs as resolveConnectWaitMs,
@@ -21,13 +22,18 @@ import {
   ensureToken,
   isAllowedLoopbackOrigin,
   isPlainObject,
+  maxReactSteps as resolveMaxReactSteps,
+  openWorldHitlRequired,
   port as resolvePort,
+  quotaCooldownMs as resolveQuotaCooldownMs,
   readDaemonPreferences,
   readUpstreamsLock,
+  resolveDaemonHostingMode,
   sha256,
   shortSid,
   sleep,
   stateDir,
+  strictPermissionGrants as resolveStrictPermissionGrants,
   syncExtensionBootstrapFile,
   tokenPath,
   writeDaemonPreferences,
@@ -50,20 +56,26 @@ import {
   DEFAULT_PROACTIVE_ROLLOVER_STEPS,
   VALID_APPROVAL_MODES,
   VALID_MODES,
+  areLocationsWithinRoots,
   buildContextRolloverPrompt,
   buildDeterministicCompactionSummary,
   buildSeededTabContextBlock,
   buildSessionCompactionPrompt,
   createLoopGuardState,
+  deduplicateFollowUpHostEnvelope,
   describeToolCall,
   evaluateLoopGuard,
   executeLoopbackToolBatch,
   extractTouchedFilesFromBatch,
+  hasNonEditMutationOp,
   isAgenticMode,
   isCannedRefusalReply,
   isCompleteLongAnswerForRescue,
   isReadOnlyWebCodexTool,
   isTransientErrorReply,
+  maxContextRollovers as resolveMaxContextRollovers,
+  proactiveRolloverChars as resolveProactiveRolloverChars,
+  proactiveRolloverSteps as resolveProactiveRolloverSteps,
   shouldProactiveRollover,
   splitTasksForCompaction,
 } from './harness.mjs';
@@ -134,6 +146,10 @@ function markerFor(taskId) {
   return `gwa:${sha256(taskId).slice(0, 12)}`;
 }
 
+function generateToolNonce() {
+  return randomUUID().replaceAll('-', '').slice(0, 8);
+}
+
 export function promptWithMarker(prompt, marker) {
   if (prompt.includes(marker)) return prompt;
   return `[${marker}]\n${prompt}`;
@@ -153,11 +169,15 @@ export class WebTaskCoordinator {
     mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
     reconnectGraceMs = DEFAULT_WS_RECONNECT_GRACE_MS,
     connectWaitMs,
+    openWorldHitl = undefined,
+    quotaCooldownMs = undefined,
+    strictPermissionGrants = undefined,
+    autoClickNativeCard = undefined,
     autoLaunchBrowser = undefined,
-    maxReactSteps = DEFAULT_MAX_REACT_STEPS,
-    proactiveRolloverSteps = DEFAULT_PROACTIVE_ROLLOVER_STEPS,
-    proactiveRolloverChars = DEFAULT_PROACTIVE_ROLLOVER_CHARS,
-    maxRollovers = DEFAULT_MAX_CONTEXT_ROLLOVERS,
+    maxReactSteps = undefined,
+    proactiveRolloverSteps = undefined,
+    proactiveRolloverChars = undefined,
+    maxRollovers = undefined,
     retryDelayMs = 250,
     toolBatchConcurrency = 4,
     toolBatchBudgetChars = 24_000,
@@ -176,12 +196,26 @@ export class WebTaskCoordinator {
     this.mcpSettleGraceMs = mcpSettleGraceMs;
     this.reconnectGraceMs = Math.max(0, Number(reconnectGraceMs ?? DEFAULT_WS_RECONNECT_GRACE_MS));
     this.connectWaitMs = Math.max(0, Number(connectWaitMs ?? resolveConnectWaitMs(env)));
+    this.openWorldHitl = typeof openWorldHitl === 'boolean' ? openWorldHitl : openWorldHitlRequired(env);
+    this.quotaCooldownMs = Math.max(0, Number(quotaCooldownMs ?? resolveQuotaCooldownMs(env)));
+    this.strictPermissionGrants = typeof strictPermissionGrants === 'boolean'
+      ? strictPermissionGrants
+      : resolveStrictPermissionGrants(env);
+    this.autoClickNativeCard = typeof autoClickNativeCard === 'boolean'
+      ? autoClickNativeCard
+      : resolveAutoClickNativeCard(env);
+    this.quotaCircuit = null;
+    this.lastQuotaNotice = null;
     this.autoLaunchBrowserOverride = typeof autoLaunchBrowser === 'boolean' ? autoLaunchBrowser : undefined;
     this.browserAutoLaunchPromise = null;
-    this.maxReactSteps = maxReactSteps;
-    this.proactiveRolloverSteps = proactiveRolloverSteps;
-    this.proactiveRolloverChars = proactiveRolloverChars;
-    this.maxRollovers = maxRollovers;
+    this.maxReactSteps = Number.isFinite(maxReactSteps) ? maxReactSteps : resolveMaxReactSteps(env);
+    this.proactiveRolloverSteps = Number.isFinite(proactiveRolloverSteps)
+      ? proactiveRolloverSteps
+      : resolveProactiveRolloverSteps(env);
+    this.proactiveRolloverChars = Number.isFinite(proactiveRolloverChars)
+      ? proactiveRolloverChars
+      : resolveProactiveRolloverChars(env);
+    this.maxRollovers = Number.isFinite(maxRollovers) ? maxRollovers : resolveMaxContextRollovers(env);
     this.retryDelayMs = retryDelayMs;
     this.toolBatchConcurrency = toolBatchConcurrency;
     this.toolBatchBudgetChars = toolBatchBudgetChars;
@@ -364,6 +398,70 @@ export class WebTaskCoordinator {
     }
   }
 
+  recordQuotaLimit({ detail = '', resetAt = '' } = {}) {
+    if (this.quotaCooldownMs <= 0) return;
+    const currentNow = this.now();
+    const cleanDetail = String(detail || 'Gemini Web usage limit reached.').trim();
+    const cleanReset = String(resetAt || this.lastQuotaNotice?.resetAt || '').trim();
+    let blockedUntil = currentNow + this.quotaCooldownMs;
+    if (cleanReset) {
+      const parsedEpoch = Date.parse(cleanReset);
+      if (Number.isFinite(parsedEpoch) && parsedEpoch > currentNow + 5_000 && parsedEpoch <= currentNow + 6 * 3600_000) {
+        blockedUntil = parsedEpoch;
+      }
+    }
+    this.quotaCircuit = {
+      blockedUntil,
+      detail: cleanDetail,
+      resetAt: cleanReset,
+      triggeredAt: currentNow,
+    };
+    this.log({
+      event: 'quota_circuit_tripped',
+      blockedUntil,
+      resetAt: cleanReset || null,
+      detail: cleanDetail.slice(0, 200),
+    });
+  }
+
+  clearQuotaCircuit() {
+    this.quotaCircuit = null;
+    this.lastQuotaNotice = null;
+  }
+
+  getQuotaCircuit() {
+    if (this.quotaCooldownMs <= 0 || !this.quotaCircuit) {
+      return {
+        active: false,
+        cooldownMs: this.quotaCooldownMs,
+        blockedUntil: null,
+        remainingMs: 0,
+        detail: '',
+        resetAt: '',
+      };
+    }
+    const currentNow = this.now();
+    if (currentNow >= this.quotaCircuit.blockedUntil) {
+      this.quotaCircuit = null;
+      return {
+        active: false,
+        cooldownMs: this.quotaCooldownMs,
+        blockedUntil: null,
+        remainingMs: 0,
+        detail: '',
+        resetAt: '',
+      };
+    }
+    return {
+      active: true,
+      cooldownMs: this.quotaCooldownMs,
+      blockedUntil: this.quotaCircuit.blockedUntil,
+      remainingMs: this.quotaCircuit.blockedUntil - currentNow,
+      detail: this.quotaCircuit.detail,
+      resetAt: this.quotaCircuit.resetAt,
+    };
+  }
+
   #onExtensionEvent(evt) {
     if (!isPlainObject(evt)) return;
 
@@ -382,6 +480,7 @@ export class WebTaskCoordinator {
         conversationUrl: evt.conversationUrl,
         windowTitle: evt.title ?? null,
       });
+      this.log({ event: 'tab_url_migrated', taskId: waiter.taskId, sessionId: evt.sessionId, turnId: evt.turnId, tabId: evt.tabId ?? null });
       return;
     }
 
@@ -402,8 +501,34 @@ export class WebTaskCoordinator {
     if (evt.type === 'APPROVAL_REQUEST') {
       const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
       if (!waiter) return;
-      const { taskId } = waiter;
+      const { taskId, sessionId: waiterSessionId } = waiter;
       const callId = `card-${evt.fingerprint || 'native'}`;
+
+      if (!this.autoClickNativeCard) {
+        const slot = this.inFlightTasks.get(taskId);
+        const sessionId = slot?.sessionId || waiterSessionId || null;
+        const cleanLabel = String(evt.label || 'Allow');
+        this.emitTaskEvent(taskId, {
+          type: 'native_card_manual_required',
+          callId,
+          turnId: evt.turnId,
+          fingerprint: evt.fingerprint || '',
+          label: cleanLabel,
+          text: String(evt.text || '').slice(0, 400),
+        });
+        this.emitTaskEvent(taskId, {
+          type: 'thought_delta',
+          delta: `\n[Gemini Web native confirmation card waiting for manual click in browser (${cleanLabel})...]\n`,
+        });
+        if (sessionId && this.wsHub.isOnline() && typeof this.wsHub.request === 'function') {
+          void this.wsHub.request('FOCUS_TAB', { sessionId, turnId: evt.turnId }, { timeoutMs: 3_000 }).catch(() => {});
+        }
+        try {
+          this.browser?.focusManagedWindow?.();
+        } catch {}
+        return;
+      }
+
       void this.requestToolPermission(taskId, {
         callId,
         name: 'gemini_native_confirmation',
@@ -466,6 +591,34 @@ export class WebTaskCoordinator {
       return;
     }
 
+    if (evt.type === 'APPROVAL_CARD_CLEARED') {
+      if (!this.autoClickNativeCard) {
+        const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
+        if (waiter) {
+          this.emitTaskEvent(waiter.taskId, {
+            type: 'native_card_cleared',
+            callId: `card-${evt.fingerprint || 'native'}`,
+            turnId: evt.turnId,
+            fingerprint: evt.fingerprint || '',
+          });
+          this.emitTaskEvent(waiter.taskId, {
+            type: 'thought_delta',
+            delta: '\n[Gemini Web native confirmation card resolved in browser.]\n',
+          });
+        }
+      }
+      return;
+    }
+
+    if (evt.type === 'QUOTA_NOTICE') {
+      this.lastQuotaNotice = {
+        message: String(evt.message || '').trim(),
+        resetAt: String(evt.resetAt || '').trim(),
+        ts: this.now(),
+      };
+      return;
+    }
+
     const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
     if (!waiter) return;
 
@@ -474,14 +627,22 @@ export class WebTaskCoordinator {
     } else if (evt.type === 'THOUGHT_DELTA') {
       waiter.onThought(evt);
     } else if (evt.type === 'TURN_DONE') {
+      this.clearQuotaCircuit();
+      this.log({ event: 'turn_done', taskId: waiter.taskId, sessionId: waiter.sessionId, turnId: evt.turnId, replyChars: String(evt.finalText || '').length });
       this.turnWaiters.delete(evt.turnId);
       waiter.resolve(evt);
     } else if (evt.type === 'TURN_ERROR') {
+      const errCode = evt.code || 'ERR_BROWSER_TURN';
+      const errDetail = evt.detail || 'Browser turn failed.';
+      this.log({ event: 'turn_error', taskId: waiter.taskId, sessionId: waiter.sessionId, turnId: evt.turnId, code: errCode });
+      if (errCode === 'ERR_QUOTA_LIMIT') {
+        this.recordQuotaLimit({ detail: errDetail, resetAt: this.lastQuotaNotice?.resetAt || '' });
+      }
       this.turnWaiters.delete(evt.turnId);
       waiter.reject(new WebAcpError(
-        evt.code || 'ERR_BROWSER_TURN',
-        evt.detail || 'Browser turn failed.',
-        502,
+        errCode,
+        errDetail,
+        errCode === 'ERR_QUOTA_LIMIT' ? 429 : 502,
       ));
     }
   }
@@ -869,6 +1030,14 @@ export class WebTaskCoordinator {
     approvalMode = null,
     clientCapabilities = null,
   }) {
+    const quota = this.getQuotaCircuit();
+    if (quota.active) {
+      throw new WebAcpError(
+        'ERR_QUOTA_LIMIT',
+        `${quota.detail}${quota.resetAt ? ` (resets ${quota.resetAt})` : ''} [quota circuit active for ${Math.max(1, Math.ceil(quota.remainingMs / 1000))}s]`,
+        429,
+      );
+    }
     const normalizedImages = normalizeTurnImages(images);
     if (sessionId && Array.isArray(mcpServers)) {
       this.sessionMcp.setServers(sessionId, mcpServers);
@@ -988,6 +1157,14 @@ export class WebTaskCoordinator {
     timeoutMs,
     onCleanDelta,
   }) {
+    const quota = this.getQuotaCircuit();
+    if (quota.active) {
+      throw new WebAcpError(
+        'ERR_QUOTA_LIMIT',
+        `${quota.detail}${quota.resetAt ? ` (resets ${quota.resetAt})` : ''} [quota circuit active for ${Math.max(1, Math.ceil(quota.remainingMs / 1000))}s]`,
+        429,
+      );
+    }
     await this.#ensureExtensionOnline({
       signal: slot.abortController.signal,
       budgetMs: timeoutMs,
@@ -1154,9 +1331,12 @@ export class WebTaskCoordinator {
         }
       }
 
-      const effectiveUserPrompt = seededTabContext
-        ? `${seededTabContext}\n\n[Current User Prompt]\n${initialTask.prompt}`
+      const normalizedTurnPrompt = (!isFreshTabTurn && isFollowUp)
+        ? deduplicateFollowUpHostEnvelope(initialTask.prompt)
         : initialTask.prompt;
+      const effectiveUserPrompt = seededTabContext
+        ? `${seededTabContext}\n\n[Current User Prompt]\n${normalizedTurnPrompt}`
+        : normalizedTurnPrompt;
       let outboundPrompt = promptWithMarker(effectiveUserPrompt, initialTask.marker);
       let loopbackToolsEnabled = false;
       let useBuiltinWorkspaceTools = false;
@@ -1284,7 +1464,7 @@ export class WebTaskCoordinator {
         loopbackTools = [...wcTools, ...interactiveTools, ...hostTools];
         if (loopbackTools.length > 0) {
           loopbackToolsEnabled = true;
-          toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+          toolNonce = generateToolNonce();
           const headerOpts = {
             cwd: taskCwd,
             sid: shortSid(sessionId || taskId),
@@ -1298,7 +1478,8 @@ export class WebTaskCoordinator {
           const headerOrReminder = isFreshTabTurn
             ? buildLoopbackToolSystemHeader(headerOpts)
             : buildLoopbackToolReminder(headerOpts);
-          outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${effectiveUserPrompt}`;
+          const bottomNonceFooter = `[Active tool-call nonce for this reply: ${toolNonce} — echo this exact nonce in "gwa_mcp_call.nonce" if calling local tools]`;
+          outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${effectiveUserPrompt}\n\n${bottomNonceFooter}`;
         }
       }
 
@@ -1316,6 +1497,7 @@ export class WebTaskCoordinator {
       let stepNewChat = isFreshTabTurn;
       let accumulatedCleanReply = '';
       let reactStep = 0;
+      let forcedFinalSynthesis = false;
       let invalidEnvelopeRetries = 0;
       let transientRetries = 0;
       let rolloverCount = 0;
@@ -1392,7 +1574,7 @@ export class WebTaskCoordinator {
               delta: '\n[Context window limit reached; rolling over to a clean tab with state handoff...]\n',
             });
             if (loopbackToolsEnabled) {
-              toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+              toolNonce = generateToolNonce();
             }
             const rolloverHeader = loopbackToolsEnabled
               ? buildLoopbackToolSystemHeader({
@@ -1431,6 +1613,7 @@ export class WebTaskCoordinator {
                 touchedFiles,
                 executedTools: executedToolsHistory,
                 accumulatedReply: accumulatedCleanReply,
+                toolNonce: loopbackToolsEnabled ? toolNonce : '',
               }),
               initialTask.marker,
             );
@@ -1487,7 +1670,7 @@ export class WebTaskCoordinator {
             if (activeConvUrl) {
               stepNewChat = false;
               if (loopbackToolsEnabled) {
-                toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+                toolNonce = generateToolNonce();
                 stepPrompt = [
                   'This is a standard local software engineering and code analysis task. Please proceed directly using the connected local tools or answer the technical request below:',
                   buildLoopbackToolReminder({
@@ -1498,10 +1681,11 @@ export class WebTaskCoordinator {
                     hostTools: hostToolNames,
                     projectTargets: wcProjectTargets,
                   }),
-                  initialTask.prompt.slice(0, 2_000),
+                  deduplicateFollowUpHostEnvelope(initialTask.prompt).slice(0, 2_400),
+                  `[Active tool-call nonce for this reply: ${toolNonce}]`,
                 ].join('\n\n');
               } else {
-                stepPrompt = `Please retry and answer the previous technical request directly:\n\n${initialTask.prompt.slice(0, 2_000)}`;
+                stepPrompt = `Please retry and answer the previous technical request directly:\n\n${deduplicateFollowUpHostEnvelope(initialTask.prompt).slice(0, 2_400)}`;
               }
             }
             continue;
@@ -1519,13 +1703,20 @@ export class WebTaskCoordinator {
           accumulatedCleanReply += `${sep}${cleanStepText}`;
           this.emitTaskEvent(taskId, { type: 'reply_delta', delta: `${sep}${cleanStepText}`, totalChars: accumulatedCleanReply.length });
         }
+        // Reconcile the step's stored clean text authoritatively from TURN_DONE so mid-stream
+        // DOM reflows (retroactive **bold**, inline code, or link wrappers) never drop trailing
+        // paragraphs or leave unmatched formatting markers in SQLite / terminal replies.
+        if (cleanStepText) {
+          const sep = replySnapshotBeforeStep && !replySnapshotBeforeStep.endsWith('\n\n') ? '\n\n' : '';
+          accumulatedCleanReply = `${replySnapshotBeforeStep}${sep}${cleanStepText}`;
+        }
 
-        if (toolCalls.length === 0 && invalidEnvelopeReason) {
+        if (toolCalls.length === 0 && invalidEnvelopeReason && !forcedFinalSynthesis) {
           if (invalidEnvelopeRetries < 1 && reactStep < this.maxReactSteps) {
             invalidEnvelopeRetries += 1;
             reactStep += 1;
             this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
-            toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+            toolNonce = generateToolNonce();
             stepNewChat = false;
             stepPrompt = [
               `[Local Tool Protocol Error] ${invalidEnvelopeReason}`,
@@ -1544,7 +1735,23 @@ export class WebTaskCoordinator {
           throw new WebAcpError('ERR_INVALID_TOOL_CALL', invalidEnvelopeReason, 502);
         }
 
-        if (toolCalls.length === 0 || reactStep >= this.maxReactSteps) {
+        if (toolCalls.length > 0 && reactStep >= this.maxReactSteps && !forcedFinalSynthesis) {
+          forcedFinalSynthesis = true;
+          toolNonce = null;
+          stepNewChat = false;
+          this.emitTaskEvent(taskId, {
+            type: 'thought_delta',
+            delta: `\n[Reached maximum tool step budget (${this.maxReactSteps}); requesting final synthesis...]
+`,
+          });
+          stepPrompt = [
+            `[Tool Step Budget Reached (${this.maxReactSteps}/${this.maxReactSteps})]`,
+            'Do NOT emit any `gwa_mcp_call` JSON block or call further tools. Synthesize a complete, well-structured final answer now based on all evidence gathered so far, and briefly note any remaining unchecked items if applicable.',
+          ].join('\n\n');
+          continue;
+        }
+
+        if (toolCalls.length === 0 || reactStep >= this.maxReactSteps || forcedFinalSynthesis) {
           const finalReply = accumulatedCleanReply.trim() || cleanStepText.trim();
           const completed = this.store.transition(taskId, 'completed', {
             reply: finalReply,
@@ -1577,6 +1784,7 @@ export class WebTaskCoordinator {
               mcpServer: mcpMeta?.server || null,
               mcpTool: mcpMeta?.tool || null,
               readOnly,
+              openWorldHint: mcpMeta?.openWorldHint === true,
             });
             this.emitTaskEvent(taskId, {
               type: 'tool_start',
@@ -1660,24 +1868,33 @@ export class WebTaskCoordinator {
             const desc = describeToolCall({
               name,
               args: callArgs,
-              cwd: taskCwd,
+              cwd: callCwd,
               mcpServer: mcpMeta?.server || null,
               mcpTool: mcpMeta?.tool || null,
               readOnly,
+              openWorldHint: mcpMeta?.openWorldHint === true,
             });
 
             if (!readOnly) {
-              if (mcpMeta && !taskApprovalMode) {
+              if (!taskApprovalMode) {
                 return {
                   isError: true,
-                  output: `[Host permission denied] Host MCP tool "${name}" requires an active ACP approval channel.`,
+                  output: `[Permission denied] Mutating tool "${name}" requires an active ACP approval channel.`,
                 };
               }
+              const forceOpenWorldHitl = Boolean(mcpMeta?.openWorldHint === true && this.openWorldHitl);
+              const canAutoApproveWorkspaceEdit = this.strictPermissionGrants
+                ? (
+                    desc.kind === 'edit' &&
+                    !hasNonEditMutationOp(callArgs) &&
+                    areLocationsWithinRoots(desc.locations, { cwd: callCwd, roots: taskRoots })
+                  )
+                : ['edit', 'delete', 'move'].includes(desc.kind);
               const needsApproval = mcpMeta
-                ? taskApprovalMode !== 'yolo'
+                ? (taskApprovalMode !== 'yolo' || forceOpenWorldHitl)
                 : (taskApprovalMode === 'default' || (
                     taskApprovalMode === 'auto-edit' &&
-                    !['edit', 'delete', 'move'].includes(desc.kind)
+                    !canAutoApproveWorkspaceEdit
                   ));
               if (needsApproval) {
                 const allowed = await this.requestToolPermission(taskId, {
@@ -1733,7 +1950,7 @@ export class WebTaskCoordinator {
           });
         }
 
-        toolNonce = randomUUID().replaceAll('-', '').slice(0, 16);
+        toolNonce = generateToolNonce();
         const proactive = (rolloverCount < this.maxRollovers && reactStep < this.maxReactSteps)
           ? shouldProactiveRollover({
               tabSteps,
@@ -1754,7 +1971,7 @@ export class WebTaskCoordinator {
           });
           this.emitTaskEvent(taskId, {
             type: 'thought_delta',
-            delta: `\n[Proactive context rollover (${proactive.reason}); opening clean tab with state handoff...]\n`,
+            delta: `\n[Proactive context rollover (${proactive.reason}); opening clean tab with 5-section compacted state...]\n`,
           });
           const rolloverHeader = buildLoopbackToolSystemHeader({
             cwd: taskCwd,
@@ -1793,11 +2010,27 @@ export class WebTaskCoordinator {
               accumulatedReply: accumulatedCleanReply,
               pendingToolBatch: batchRes.formattedBatch,
               loopDirective: guard.triggered ? guard.directive : '',
+              toolNonce,
             }),
             initialTask.marker,
           );
           activeConvUrl = null;
           stepNewChat = true;
+        } else if (reactStep >= this.maxReactSteps) {
+          forcedFinalSynthesis = true;
+          toolNonce = null;
+          stepNewChat = false;
+          this.emitTaskEvent(taskId, {
+            type: 'thought_delta',
+            delta: `\n[Reached maximum tool step budget (${this.maxReactSteps}); synthesizing final answer...]
+`,
+          });
+          stepPrompt = [
+            '[Local WebCodex Tool Results]',
+            batchRes.formattedBatch,
+            `[Tool Step Budget Reached (${this.maxReactSteps}/${this.maxReactSteps})]`,
+            'Do NOT emit any `gwa_mcp_call` JSON block or call further tools. Synthesize a complete, well-structured final answer now using the tool outputs above and all evidence gathered in this turn, briefly noting any remaining unchecked items if applicable.',
+          ].join('\n\n');
         } else {
           stepNewChat = false;
           const stepReminder = invalidEnvelopeRetries === 0
@@ -2000,12 +2233,14 @@ export function createDaemonServer({
         service: PACKAGE_NAME,
         version: PACKAGE_VERSION,
         pid: process.pid,
+        hostingMode: resolveDaemonHostingMode(env),
         node: process.version,
         now: now(),
         ws: wsHub.status(),
         browser: browser.status(),
         preferences: effectiveCoordinator.getPreferences(),
         webcodex: wcStatus,
+        quotaCircuit: effectiveCoordinator.getQuotaCircuit(),
         tasks: store.counts(),
         activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
         upstreams,
@@ -2043,7 +2278,10 @@ export function createDaemonServer({
 
     if (pathname === '/internal/browser/launch' && req.method === 'POST') {
       const input = JSON.parse((await readBody(req)) || '{}');
-      const launched = browser.launch({ hidden: input.hidden !== false });
+      const launched = browser.launch({
+        hidden: input.hidden !== false,
+        restart: input.restart === true,
+      });
       sendJson(res, 200, { ok: true, browser: launched });
       return;
     }
@@ -2547,6 +2785,7 @@ export async function startDaemon(env = process.env) {
   log({
     event: 'daemon_started',
     pid: process.pid,
+    hostingMode: resolveDaemonHostingMode(env),
     dir,
     port: boundPort,
     recovered,
