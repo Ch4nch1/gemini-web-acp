@@ -816,4 +816,21 @@ test('buildDeterministicCompactionSummary merges 5-section state across repeated
   });
   assert.equal(rolloverState.includes('README.m\n'), false);
   assert.equal(rolloverState.endsWith('README.m'), false);
+
+  const annotatedFilesPrior = [
+    '## Objective',
+    '- Refactor store and ACP layer',
+    '',
+    '## Relevant Files',
+    '- `src/store.mjs`: SQLite persistence layer',
+    '- src/acp.mjs: ACP stdio server',
+  ].join('\n');
+  const mergedFiles = buildDeterministicCompactionSummary({
+    priorSummary: annotatedFilesPrior,
+    tasks: [{ prompt: 'Review src/store.mjs', reply: 'Checked src/acp.mjs and src/daemon.mjs.' }],
+  });
+  const fileSection = mergedFiles.split('## Relevant Files')[1] || '';
+  assert.equal((fileSection.match(/src\/store\.mjs/g) || []).length, 1);
+  assert.equal((fileSection.match(/src\/acp\.mjs/g) || []).length, 1);
+  assert.equal((fileSection.match(/src\/daemon\.mjs/g) || []).length, 1);
 });

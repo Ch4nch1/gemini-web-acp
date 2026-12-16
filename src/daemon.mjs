@@ -1304,6 +1304,14 @@ export class WebTaskCoordinator {
     const isFreshTabTurn = !initialConvUrl;
 
     try {
+      const pendingSessionCancel = sessionId ? this.sessionCancels.get(sessionId) : null;
+      if (pendingSessionCancel) {
+        await pendingSessionCancel.catch(() => {});
+        if (slot.abortController.signal.aborted) {
+          return;
+        }
+      }
+
       // Piggyback manual web turns sync before submitting follow-up turn on an already-bound tab
       if (sessionId && isFollowUp && session?.conversation_url && session?.last_marker) {
         try {

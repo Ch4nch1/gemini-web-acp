@@ -1073,7 +1073,8 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
     assert.equal(doneEvt.finalText, 'All good from follow-up');
   }
 
-  // 4) Lazy history prepending above lastBeforeUserNode must not trigger ERR_FOREIGN_CONVERSATION
+  // 4) Lazy history prepending BOTH older user-query and older model-response above lastBefore* must not
+  // trigger ERR_FOREIGN_CONVERSATION or bind targetResp to the previous reply
   {
     const { dom, body, events } = loadContentEngine();
     const prevQuery = h('user-query', {}, ['[gwa:111122223333]\nPrevious turn prompt']);
@@ -1083,9 +1084,11 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
     const sendBtn = h('button', {
       class: 'send-button',
       onclick: () => {
-        const older = h('user-query', {}, ['[gwa:000011112222]\nOlder history prompt']);
-        body.children.unshift(older);
-        older.parentNode = body;
+        const olderQuery = h('user-query', {}, ['[gwa:000011112222]\nOlder history prompt']);
+        const olderResp = h('model-response', {}, [h('message-content', {}, [h('p', {}, ['Older history reply'])])]);
+        body.children.unshift(olderQuery, olderResp);
+        olderQuery.parentNode = body;
+        olderResp.parentNode = body;
         setTimeout(() => {
           body.appendChild(h('user-query', {}, ['[Local WebCodex Tool Results]\nCurrent follow-up prompt']));
           body.appendChild(h('model-response', {}, [
@@ -1114,6 +1117,46 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
     const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_lazy_history_safe');
     assert.ok(doneEvt);
     assert.equal(doneEvt.finalText, 'Fresh reply after lazy hydration');
+  }
+
+  // 5) Dropped send + lazy history prepending older user-query/model-response must fail with ERR_SEND_FAILED
+  // instead of falsely accepting submission and returning the previous turn's reply
+  {
+    const { dom, body, events } = loadContentEngine();
+    body.appendChild(h('user-query', {}, ['[gwa:111122223333]\nPrevious turn prompt']));
+    body.appendChild(h('model-response', {}, [h('message-content', {}, [h('p', {}, ['Previous reply'])])]));
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        const olderQuery = h('user-query', {}, ['[gwa:000011112222]\nOlder history prompt']);
+        const olderResp = h('model-response', {}, [h('message-content', {}, [h('p', {}, ['Older history reply'])])]);
+        body.children.unshift(olderQuery, olderResp);
+        olderQuery.parentNode = body;
+        olderResp.parentNode = body;
+      },
+    }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_lazy_history_dropped_send',
+      sessionId: 's_guard_5',
+      text: '[Local WebCodex Tool Results]\nDropped follow-up prompt',
+      pasteWaitMs: 15,
+      sendWaitMs: 40,
+      ackTimeoutMs: 180,
+      resendAfterMs: 10_000,
+      finishedChromeGraceMs: 40,
+      settleMs: 40,
+      timeoutMs: 800,
+    });
+
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_lazy_history_dropped_send');
+    assert.equal(doneEvt, undefined);
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_lazy_history_dropped_send');
+    assert.ok(errEvt);
+    assert.equal(errEvt.code, 'ERR_SEND_FAILED');
   }
 });
 

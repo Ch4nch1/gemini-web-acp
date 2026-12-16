@@ -1154,8 +1154,12 @@ function parseFiveSectionSummary(summaryText = '') {
     else if (section === 'active') parsed.active.push(normalized);
     else if (section === 'blocked') parsed.blocked.push(normalized);
     else if (section === 'files') {
-      const fileCandidate = line.replace(/^[-*•]\s+/, '').replace(/^`|`$/g, '').trim();
-      if (fileCandidate && fileCandidate !== '(none)') parsed.relevantFiles.push(fileCandidate);
+      const stripped = line.replace(/^[-*•]\s+/, '').trim();
+      const backtickMatch = stripped.match(/^`([^`]+)`/);
+      const rawPath = backtickMatch
+        ? backtickMatch[1].trim()
+        : stripped.replace(/\s+(?:—|–|-)\s+.*$/, '').replace(/:\s+.*$/, '').replace(/^`|`$/g, '').trim();
+      if (rawPath && rawPath !== '(none)') parsed.relevantFiles.push(rawPath);
     }
   }
   return parsed;

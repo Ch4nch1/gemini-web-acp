@@ -2130,6 +2130,22 @@
     return normText(String(clone.innerText || clone.textContent || '').replace(/^(?:你说|You said)\s*/i, ''));
   }
 
+  function findNewResponseContainer(beforeRespCount, lastBeforeResp = null) {
+    const resps = getResponseContainers();
+    if (resps.length === 0) return null;
+    const latest = resps[resps.length - 1];
+    if (
+      lastBeforeResp &&
+      (latest === lastBeforeResp || lastBeforeResp.contains?.(latest) || latest.contains?.(lastBeforeResp))
+    ) {
+      return null;
+    }
+    if (resps.length > beforeRespCount || latest !== lastBeforeResp) {
+      return latest;
+    }
+    return null;
+  }
+
   function inspectPromptSubmission(beforeUserCount, promptText, { lastBeforeUserNode = null } = {}) {
     const queries = getUserQueryNodes();
     if (queries.length <= beforeUserCount) {
@@ -2370,7 +2386,7 @@
           );
           return;
         }
-        if (isStopButtonVisible() || getResponseContainers().length > beforeRespCount || sub.matched) {
+        if (isStopButtonVisible() || Boolean(findNewResponseContainer(beforeRespCount, lastBeforeResp)) || sub.matched) {
           acceptedSubmission = true;
           break;
         }
@@ -2403,7 +2419,7 @@
           );
           return;
         }
-        acceptedSubmission = isStopButtonVisible() || getResponseContainers().length > beforeRespCount || sub.matched;
+        acceptedSubmission = isStopButtonVisible() || Boolean(findNewResponseContainer(beforeRespCount, lastBeforeResp)) || sub.matched;
       }
       if (!acceptedSubmission) {
         const pageErr = detectComposerOrPageError(null);
@@ -2472,17 +2488,14 @@
             return;
           }
 
-          const resps = getResponseContainers();
+          const latestNewResp = findNewResponseContainer(beforeRespCount, lastBeforeResp);
           if (!targetResp || !targetResp.isConnected) {
-            if (resps.length > beforeRespCount) {
-              targetResp = resps[resps.length - 1];
-              seenActivity = true;
-            } else if (resps.length && resps[resps.length - 1] !== lastBeforeResp) {
-              targetResp = resps[resps.length - 1];
+            if (latestNewResp) {
+              targetResp = latestNewResp;
               seenActivity = true;
             }
-          } else if (resps.length > 0 && resps[resps.length - 1] !== targetResp && resps[resps.length - 1] !== lastBeforeResp) {
-            targetResp = resps[resps.length - 1];
+          } else if (latestNewResp && latestNewResp !== targetResp) {
+            targetResp = latestNewResp;
             seenActivity = true;
           }
 

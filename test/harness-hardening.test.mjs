@@ -1200,6 +1200,66 @@ test('steering after mid-turn cancel waits for CANCEL_TURN to settle before subm
       'CANCEL_TURN:settled',
       'SEND_TURN:2',
     ]);
+
+    // Follow-up steering on a bound conversation must also wait for CANCEL_TURN to settle before SYNC_CONVERSATION
+    store.upsertSession({ sessionId: 's_steer', cwd: '/tmp', mode: 'chat' });
+    store.bindSessionConversation('s_steer', { conversationUrl: 'https://gemini.google.com/app/conv_steer' });
+    store.recordSessionSubmission('s_steer', { taskId: 't_steer_2', marker: 'gwa:steer2' });
+    order.length = 0;
+    let cancelCalls = 0;
+    wsHub.request = async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        order.push(`SEND_TURN:${payload.turnId.includes('t_steer_4') ? 4 : 3}`);
+        if (payload.turnId.includes('t_steer_4')) {
+          queueMicrotask(() => {
+            wsHub.emit('event', {
+              type: 'TURN_DONE',
+              turnId: payload.turnId,
+              finalText: 'Steered after sync ok',
+              conversationUrl: 'https://gemini.google.com/app/conv_steer',
+            });
+          });
+        }
+        return { accepted: true };
+      }
+      if (command === 'CANCEL_TURN') {
+        cancelCalls += 1;
+        order.push('CANCEL_TURN:start');
+        await new Promise((r) => setTimeout(r, 50));
+        order.push('CANCEL_TURN:settled');
+        return { ok: true, clickedStop: true, settled: true };
+      }
+      if (command === 'SYNC_CONVERSATION') {
+        order.push('SYNC_CONVERSATION');
+        return { ok: true, turns: [] };
+      }
+      return {};
+    };
+    coordinator.submit({
+      taskId: 't_steer_3',
+      sessionId: 's_steer',
+      prompt: 'Third turn',
+      mode: 'chat',
+    });
+    await until(() => order.includes('SEND_TURN:3'));
+    const [c1, c2] = [coordinator.cancel('t_steer_3'), coordinator.cancel('t_steer_3')];
+    coordinator.submit({
+      taskId: 't_steer_4',
+      sessionId: 's_steer',
+      prompt: 'Fourth turn after cancel',
+      mode: 'chat',
+    });
+    await Promise.all([c1, c2]);
+    await until(() => store.get('t_steer_4')?.status === 'completed');
+    assert.equal(cancelCalls, 1, 'concurrent cancel() calls must deduplicate CANCEL_TURN');
+    assert.deepEqual(order, [
+      'SYNC_CONVERSATION',
+      'SEND_TURN:3',
+      'CANCEL_TURN:start',
+      'CANCEL_TURN:settled',
+      'SYNC_CONVERSATION',
+      'SEND_TURN:4',
+    ]);
   } finally {
     store.close();
   }
