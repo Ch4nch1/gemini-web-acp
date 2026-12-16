@@ -994,6 +994,7 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
     const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_foreign_guard');
     assert.ok(errEvt);
     assert.equal(errEvt.code, 'ERR_FOREIGN_CONVERSATION');
+    assert.match(errEvt.detail, /reason=foreign_marker/);
   }
 
   // 2) Mid-stream navigation to another /app/<id> aborts with ERR_TAB_NAVIGATED
@@ -1035,6 +1036,84 @@ test('Foreign conversation marker and mid-stream tab navigation abort immediatel
     const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_nav_guard');
     assert.ok(errEvt);
     assert.equal(errEvt.code, 'ERR_TAB_NAVIGATED');
+  }
+
+  // 3) Follow-up tool-result prompt mentioning [gwa:...] in body (no leading marker) must not false-positive
+  {
+    const { dom, body, events } = loadContentEngine();
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        body.appendChild(h('user-query', {}, ['[Local WebCodex Tool Results]\n[Tool #1: run_shell | status=ok]\nstdout: ok']));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['All good from follow-up'])]),
+        ]));
+      },
+    }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_body_marker_safe',
+      sessionId: 's_guard_3',
+      text: '[Local WebCodex Tool Results]\n[Tool #1: run_shell | status=ok]\nstdout: [gwa:deadbeef0001] old log line',
+      pasteWaitMs: 15,
+      sendWaitMs: 40,
+      ackTimeoutMs: 300,
+      finishedChromeGraceMs: 40,
+      settleMs: 40,
+      timeoutMs: 1000,
+    });
+
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_body_marker_safe');
+    assert.equal(errEvt, undefined);
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_body_marker_safe');
+    assert.ok(doneEvt);
+    assert.equal(doneEvt.finalText, 'All good from follow-up');
+  }
+
+  // 4) Lazy history prepending above lastBeforeUserNode must not trigger ERR_FOREIGN_CONVERSATION
+  {
+    const { dom, body, events } = loadContentEngine();
+    const prevQuery = h('user-query', {}, ['[gwa:111122223333]\nPrevious turn prompt']);
+    body.appendChild(prevQuery);
+    body.appendChild(h('model-response', {}, [h('message-content', {}, [h('p', {}, ['Previous reply'])])]));
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        const older = h('user-query', {}, ['[gwa:000011112222]\nOlder history prompt']);
+        body.children.unshift(older);
+        older.parentNode = body;
+        setTimeout(() => {
+          body.appendChild(h('user-query', {}, ['[Local WebCodex Tool Results]\nCurrent follow-up prompt']));
+          body.appendChild(h('model-response', {}, [
+            h('message-content', {}, [h('p', {}, ['Fresh reply after lazy hydration'])]),
+          ]));
+        }, 40);
+      },
+    }, ['Send']);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_lazy_history_safe',
+      sessionId: 's_guard_4',
+      text: '[Local WebCodex Tool Results]\nCurrent follow-up prompt',
+      pasteWaitMs: 15,
+      sendWaitMs: 40,
+      ackTimeoutMs: 400,
+      finishedChromeGraceMs: 40,
+      settleMs: 40,
+      timeoutMs: 1200,
+    });
+
+    const errEvt = events.find((e) => e.type === 'TURN_ERROR' && e.turnId === 't_lazy_history_safe');
+    assert.equal(errEvt, undefined);
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_lazy_history_safe');
+    assert.ok(doneEvt);
+    assert.equal(doneEvt.finalText, 'Fresh reply after lazy hydration');
   }
 });
 

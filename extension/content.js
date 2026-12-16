@@ -2130,24 +2130,31 @@
     return normText(String(clone.innerText || clone.textContent || '').replace(/^(?:你说|You said)\s*/i, ''));
   }
 
-  function inspectPromptSubmission(beforeUserCount, promptText) {
+  function inspectPromptSubmission(beforeUserCount, promptText, { lastBeforeUserNode = null } = {}) {
     const queries = getUserQueryNodes();
     if (queries.length <= beforeUserCount) {
-      return { hasNewQuery: false, matched: false, foreign: false };
+      return { hasNewQuery: false, matched: false, foreign: false, userCount: queries.length };
     }
-    const latest = extractCleanUserQueryText(queries[queries.length - 1]);
+    const latestNode = queries[queries.length - 1];
+    if (
+      lastBeforeUserNode &&
+      (latestNode === lastBeforeUserNode || lastBeforeUserNode.contains?.(latestNode) || latestNode.contains?.(lastBeforeUserNode))
+    ) {
+      return { hasNewQuery: false, matched: false, foreign: false, userCount: queries.length };
+    }
+    const latest = extractCleanUserQueryText(latestNode);
     const compactLatest = latest.replace(/\s+/g, '').toLowerCase();
     if (!compactLatest) {
-      return { hasNewQuery: true, matched: true, foreign: false };
+      return { hasNewQuery: true, matched: true, foreign: false, userCount: queries.length };
     }
     const rawPrompt = String(promptText || '');
-    const marker = (rawPrompt.match(/\[(gwa:[a-f0-9]{6,32})\]/i) || [])[1]?.toLowerCase() || '';
+    const marker = (rawPrompt.trimStart().match(/^\[(gwa:[a-f0-9]{6,32})\]/i) || [])[1]?.toLowerCase() || '';
     if (marker) {
       if (compactLatest.includes(marker)) {
-        return { hasNewQuery: true, matched: true, foreign: false };
+        return { hasNewQuery: true, matched: true, foreign: false, marker, userCount: queries.length };
       }
       if (/gwa:[a-f0-9]{6,32}/i.test(compactLatest)) {
-        return { hasNewQuery: true, matched: false, foreign: true, latest };
+        return { hasNewQuery: true, matched: false, foreign: true, reason: 'foreign_marker', marker, userCount: queries.length, latest };
       }
     }
     const compactPrompt = rawPrompt.replace(/\s+/g, '').toLowerCase();
@@ -2158,12 +2165,12 @@
       (tail.length >= 4 && compactLatest.includes(tail)) ||
       (compactPrompt && compactPrompt.includes(compactLatest.slice(0, 24)))
     ) {
-      return { hasNewQuery: true, matched: true, foreign: false };
+      return { hasNewQuery: true, matched: true, foreign: false, marker, userCount: queries.length };
     }
     if (compactLatest.length >= 8) {
-      return { hasNewQuery: true, matched: false, foreign: true, latest };
+      return { hasNewQuery: true, matched: false, foreign: true, reason: 'text_mismatch', marker, userCount: queries.length, latest };
     }
-    return { hasNewQuery: true, matched: true, foreign: false };
+    return { hasNewQuery: true, matched: true, foreign: false, marker, userCount: queries.length };
   }
 
   async function runTurn(payload) {
@@ -2250,7 +2257,9 @@
       const beforeResps = getResponseContainers();
       const beforeRespCount = beforeResps.length;
       const lastBeforeResp = beforeRespCount ? beforeResps[beforeRespCount - 1] : null;
-      const beforeUserCount = getUserQueryNodes().length;
+      const beforeUserNodes = getUserQueryNodes();
+      const beforeUserCount = beforeUserNodes.length;
+      const lastBeforeUserNode = beforeUserCount ? beforeUserNodes[beforeUserCount - 1] : null;
 
       // Switch Chat/Task mode on fresh landing page only when paired pills exist and target pill is inactive
       if (beforeUserCount === 0 && (mode === 'task' || mode === 'plan' || mode === 'chat')) {
@@ -2347,12 +2356,17 @@
       let acceptedSubmission = false;
       const ackDeadline = submitStartedAt + ackTimeoutMs;
 
+      const formatForeignDiag = (sub) => {
+        const snippet = String(sub.latest || '').replace(/\s+/g, ' ').slice(0, 80);
+        return ` [diag: reason=${sub.reason || 'unknown'}, beforeUsers=${beforeUserCount}, users=${sub.userCount ?? '?'}, marker=${sub.marker || 'none'}, latest=${JSON.stringify(snippet)}]`;
+      };
+
       while (Date.now() < ackDeadline && !state.cancelled) {
-        const sub = inspectPromptSubmission(beforeUserCount, text);
+        const sub = inspectPromptSubmission(beforeUserCount, text, { lastBeforeUserNode });
         if (sub.foreign) {
           emitTurnError(
             'ERR_FOREIGN_CONVERSATION',
-            'Detected another conversation rendered in this tab; aborted to prevent session crosstalk.',
+            `Detected another conversation rendered in this tab; aborted to prevent session crosstalk.${formatForeignDiag(sub)}`,
           );
           return;
         }
@@ -2381,11 +2395,11 @@
 
       if (state.cancelled) return;
       if (!acceptedSubmission) {
-        const sub = inspectPromptSubmission(beforeUserCount, text);
+        const sub = inspectPromptSubmission(beforeUserCount, text, { lastBeforeUserNode });
         if (sub.foreign) {
           emitTurnError(
             'ERR_FOREIGN_CONVERSATION',
-            'Detected another conversation rendered in this tab; aborted to prevent session crosstalk.',
+            `Detected another conversation rendered in this tab; aborted to prevent session crosstalk.${formatForeignDiag(sub)}`,
           );
           return;
         }
