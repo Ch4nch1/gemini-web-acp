@@ -21,7 +21,7 @@ import {
   shouldProactiveRollover,
 } from '../src/harness.mjs';
 import { TaskStore } from '../src/store.mjs';
-import { inspectInvalidToolEnvelopeDetail, sanitizeToolOutputForWeb } from '../src/webcodex.mjs';
+import { inspectInvalidToolEnvelopeDetail, parseLoopbackToolCallsWithMeta, sanitizeToolOutputForWeb } from '../src/webcodex.mjs';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1284,13 +1284,13 @@ test('malformed gwa_mcp_call reports JSON parse diagnostics and uses 2-step prog
       nonce: 'abcd1234',
       calls: [{ tool: 'edit_project_files', arguments: { content: largePadding } }],
     },
-  }).slice(0, -1);
+  }).slice(0, -3);
   const diag = inspectInvalidToolEnvelopeDetail(`\`\`\`json\n${missingOuterBrace}\n\`\`\``, { nonce: 'abcd1234', tools });
   assert.ok(diag);
   assert.ok(diag.bodyChars >= 4_000);
   assert.match(diag.reason, /Malformed or truncated JSON in "gwa_mcp_call"/);
   assert.match(diag.reason, /parse error:/);
-  assert.match(diag.reason, /missing 1 closing bracket \("\}"\) at end/);
+  assert.match(diag.reason, /missing 3 closing brackets \("\]\}\}"\) at end/);
 
   const unterminated = '```json\n{"gwa_mcp_call":{"nonce":"abcd1234","calls":[{"tool":"edit_project_files","arguments":{"content":"abc\n```';
   const unterminatedDiag = inspectInvalidToolEnvelopeDetail(unterminated, { nonce: 'abcd1234', tools });
@@ -1316,10 +1316,10 @@ test('malformed gwa_mcp_call reports JSON parse diagnostics and uses 2-step prog
             nonce,
             calls: [{ tool: 'edit_project_files', arguments: { content: 'x'.repeat(4_500) } }],
           },
-        }).slice(0, -1);
+        }).slice(0, -3);
         wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: `\`\`\`json\n${bigBroken}\n\`\`\``, conversationUrl: convUrl });
       } else if (turnPayloads.length === 2) {
-        assert.match(payload.text, /missing 1 closing bracket \("\}"\) at end/);
+        assert.match(payload.text, /missing 3 closing brackets \("\]\}\}"\) at end/);
         assert.match(payload.text, /Split large edits into smaller single-file/);
         const stillBroken = '```json\n{"gwa_mcp_call":{"nonce":"' + nonce + '","calls":[{"tool":"edit_project_files"\n```';
         wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: stillBroken, conversationUrl: convUrl });
@@ -1365,6 +1365,102 @@ test('malformed gwa_mcp_call reports JSON parse diagnostics and uses 2-step prog
     assert.equal(retryLogs.length, 2);
     assert.ok(retryLogs[0].bodyChars >= 4_000);
     assert.ok(retryLogs[0].tailPreview.length > 0);
+  } finally {
+    store.close();
+  }
+});
+
+test('narrow outer-envelope JSON repair recovers missing outer braces and trailing commas while failing closed on unsafe truncations', async () => {
+  const FENCE = '`'.repeat(3);
+  const tools = [{ name: 'edit_project_files', description: 'Edit', inputSchema: { type: 'object', properties: {} } }];
+  const nonce = 'cafe1234';
+
+  const missingOne = JSON.stringify({
+    gwa_mcp_call: { nonce, calls: [{ tool: 'edit_project_files', arguments: { content: 'keep, trailing, inside string,' } }] },
+  }).slice(0, -1);
+  const repairedOne = parseLoopbackToolCallsWithMeta(`${FENCE}json\n${missingOne}\n${FENCE}`, { nonce, tools });
+  assert.equal(repairedOne.calls.length, 1);
+  assert.equal(repairedOne.calls[0].arguments.content, 'keep, trailing, inside string,');
+  assert.equal(repairedOne.repairs.length, 1);
+  assert.equal(repairedOne.repairs[0].appendedBraces, 1);
+  assert.equal(repairedOne.repairs[0].strippedTrailingCommas, 0);
+  assert.equal(inspectInvalidToolEnvelopeDetail(`${FENCE}json\n${missingOne}\n${FENCE}`, { nonce, tools }), null);
+
+  const trailingAndTwoMissing = '{"gwa_mcp_call":{"nonce":"cafe1234","calls":[{"tool":"edit_project_files","arguments":{"content":"a,}",},},],';
+  const repairedTwo = parseLoopbackToolCallsWithMeta(`${FENCE}json\n${trailingAndTwoMissing}\n${FENCE}`, { nonce, tools });
+  assert.equal(repairedTwo.calls.length, 1);
+  assert.equal(repairedTwo.calls[0].arguments.content, 'a,}');
+  assert.equal(repairedTwo.repairs[0].appendedBraces, 2);
+  assert.equal(repairedTwo.repairs[0].strippedTrailingCommas, 4);
+
+  const disabled = parseLoopbackToolCallsWithMeta(`${FENCE}json\n${missingOne}\n${FENCE}`, { nonce, tools, allowRepair: false });
+  assert.equal(disabled.calls.length, 0);
+  assert.match(inspectInvalidToolEnvelopeDetail(`${FENCE}json\n${missingOne}\n${FENCE}`, { nonce, tools, allowRepair: false })?.reason || '', /missing 1 closing bracket/);
+
+  const prevEnv = process.env.GEMINI_WEB_ACP_NARROW_JSON_REPAIR;
+  process.env.GEMINI_WEB_ACP_NARROW_JSON_REPAIR = '0';
+  try {
+    assert.equal(parseLoopbackToolCallsWithMeta(`${FENCE}json\n${missingOne}\n${FENCE}`, { nonce, tools }).calls.length, 0);
+  } finally {
+    if (prevEnv === undefined) delete process.env.GEMINI_WEB_ACP_NARROW_JSON_REPAIR;
+    else process.env.GEMINI_WEB_ACP_NARROW_JSON_REPAIR = prevEnv;
+  }
+
+  const unsafeCases = [
+    '{"gwa_mcp_call":{"nonce":"cafe1234","calls":[{"tool":"edit_project_files","arguments":{"content":"unterminated',
+    JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'edit_project_files', arguments: { content: 'ok' } }] } }).slice(0, -3),
+    '{"gwa_mcp_call":{"nonce":"cafe1234","calls":[{"tool":"edit_project_files","arguments":{"content":"ok"',
+    JSON.stringify({ gwa_mcp_call: { nonce: 'wrong999', calls: [{ tool: 'edit_project_files', arguments: { content: 'ok' } }] } }).slice(0, -1),
+    JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'unknown_tool', arguments: {} }] } }).slice(0, -1),
+  ];
+  for (const raw of unsafeCases) {
+    const res = parseLoopbackToolCallsWithMeta(`${FENCE}json\n${raw}\n${FENCE}`, { nonce, tools });
+    assert.equal(res.calls.length, 0, `Expected fail-closed for: ${raw.slice(0, 80)}`);
+    assert.equal(res.repairs.length, 0);
+  }
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const turnPayloads = [];
+  const logs = [];
+  const convUrl = 'https://gemini.google.com/app/conv_narrow_repair';
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    turnPayloads.push(payload);
+    const m = payload.text.match(/"nonce":"([a-f0-9]{8})"/i);
+    const activeNonce = m ? m[1] : 'deadbeef';
+    queueMicrotask(() => {
+      if (turnPayloads.length === 1) {
+        const missingOuter = JSON.stringify({
+          gwa_mcp_call: { nonce: activeNonce, calls: [{ tool: 'edit_project_files', arguments: { content: 'z'.repeat(4_500) } }] },
+        }).slice(0, -1);
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: `${FENCE}json\n${missingOuter}\n${FENCE}`, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Repaired in place.', conversationUrl: convUrl });
+      }
+    });
+    return { accepted: true };
+  };
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    log: (entry) => logs.push(entry),
+    webcodex: {
+      async resolveContext() { return { tools, url: '', projectRef: 'agent:local:repair' }; },
+      async callTool() { return { isError: false, output: 'edit ok' }; },
+    },
+    timeoutMs: 2000,
+  });
+  try {
+    coordinator.submit({ taskId: 't_narrow_repair', sessionId: 's_narrow_repair', prompt: 'Big edit', mode: 'task', directory: process.cwd() });
+    await until(() => store.get('t_narrow_repair')?.status === 'completed');
+    assert.equal(store.get('t_narrow_repair').reply, 'Repaired in place.');
+    assert.equal(turnPayloads.length, 2);
+    assert.equal(logs.filter((e) => e.event === 'invalid_tool_envelope_retry').length, 0);
+    const repairLogs = logs.filter((e) => e.event === 'repaired_tool_envelope');
+    assert.equal(repairLogs.length, 1);
+    assert.equal(repairLogs[0].repairs[0].appendedBraces, 1);
   } finally {
     store.close();
   }

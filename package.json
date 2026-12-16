@@ -31,7 +31,7 @@
   "scripts": {
     "test": "node --no-warnings --test test/*.test.mjs test/contracts/*.test.mjs",
     "test:contracts": "node --no-warnings --test test/contracts/*.test.mjs",
-    "test:journeys": "node --no-warnings scripts/journeys/disconnect-journey.mjs --fixture close && node --no-warnings scripts/journeys/t3-journey.mjs --fixture",
+    "test:journeys": "node --no-warnings scripts/journeys/disconnect-journey.mjs --fixture close && node --no-warnings scripts/journeys/t3-journey.mjs --fixture && node --no-warnings scripts/journeys/large-tool-call-journey.mjs --fixture",
     "check:hygiene": "node scripts/check-open-source-hygiene.mjs --check-author",
     "build:release": "node scripts/build-release.mjs"
   }

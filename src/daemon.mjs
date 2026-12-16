@@ -88,6 +88,7 @@ import {
   buildLoopbackToolSystemHeader,
   inspectInvalidToolEnvelopeDetail,
   parseLoopbackToolCalls,
+  parseLoopbackToolCallsWithMeta,
   selectWebCodexTarget,
   stripLoopbackToolBlocks,
 } from './webcodex.mjs';
@@ -1653,9 +1654,19 @@ export class WebTaskCoordinator {
         const rawFinal = String(stepResult.finalText || '');
         tabSteps += 1;
         tabApproxChars += stepPrompt.length + rawFinal.length;
-        const toolCalls = loopbackToolsEnabled
-          ? parseLoopbackToolCalls(rawFinal, { nonce: toolNonce, tools: loopbackTools })
-          : [];
+        const parsedTools = loopbackToolsEnabled
+          ? parseLoopbackToolCallsWithMeta(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+          : { calls: [], repairs: [] };
+        const toolCalls = parsedTools.calls;
+        if (parsedTools.repairs.length > 0) {
+          this.log({
+            event: 'repaired_tool_envelope',
+            taskId,
+            sessionId,
+            reactStep,
+            repairs: parsedTools.repairs,
+          });
+        }
         const invalidEnvelopeDetail = (toolCalls.length === 0 && loopbackToolsEnabled)
           ? inspectInvalidToolEnvelopeDetail(rawFinal, { nonce: toolNonce, tools: loopbackTools })
           : null;
