@@ -98,9 +98,13 @@ export function resolveCurrentGitAuthor(rootDir, env = process.env) {
     const r = spawnSync('git', ['config', '--get', key], { cwd: rootDir, encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '';
   };
+  const readHeadCommit = (fmt) => {
+    const r = spawnSync('git', ['log', '-1', `--format=${fmt}`], { cwd: rootDir, encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim() : '';
+  };
   return {
-    name: env.GIT_AUTHOR_NAME || readCfg('user.name'),
-    email: env.GIT_AUTHOR_EMAIL || readCfg('user.email'),
+    name: env.GIT_AUTHOR_NAME || readCfg('user.name') || readHeadCommit('%an'),
+    email: env.GIT_AUTHOR_EMAIL || readCfg('user.email') || readHeadCommit('%ae'),
   };
 }
 

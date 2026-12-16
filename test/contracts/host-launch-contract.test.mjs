@@ -242,20 +242,51 @@ test('ensureCliExecutable adds the execute bit that T3 requires', () => {
 });
 
 test('browser discovery prefers an unpacked-capable build over branded Chrome', () => {
-  const target = detectChromiumTarget();
-  if (target === null) return;
-  // Branded Chrome ignores --load-extension, so it is only the last resort.
-  assert.notEqual(target.appName, 'Google Chrome');
+  const fakeRoot = mkdtempSync(join(tmpdir(), 'gwa-mac-apps-'));
+  const stateDir = join(fakeRoot, 'state');
+  const appsDir = join(fakeRoot, 'Applications');
+  try {
+    const makeFakeApp = (relExec) => {
+      const full = join(appsDir, relExec);
+      mkdirSync(join(full, '..'), { recursive: true });
+      writeFileSync(full, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      return full;
+    };
+    const fakeEdge = makeFakeApp('Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
+    const fakeChrome = makeFakeApp('Google Chrome.app/Contents/MacOS/Google Chrome');
 
-  const forced = detectChromiumTarget({ ...process.env, GEMINI_WEB_ACP_BROWSER: 'chrome' });
-  assert.equal(forced?.appName, 'Google Chrome');
-  assert.equal(forced.executable.endsWith('Google Chrome'), true);
+    const env = { GEMINI_WEB_ACP_DIR: stateDir };
+    const target = detectChromiumTarget(env, { platform: 'darwin', appRoots: [appsDir] });
+    // Branded Chrome ignores --load-extension, so it is only the last resort.
+    assert.equal(target?.appName, 'Microsoft Edge');
+    assert.equal(target?.supportsUnpackedExtension, true);
+    assert.equal(target?.executable, fakeEdge);
+
+    const forced = detectChromiumTarget({ ...env, GEMINI_WEB_ACP_BROWSER: 'chrome' }, { platform: 'darwin', appRoots: [appsDir] });
+    assert.equal(forced?.appName, 'Google Chrome');
+    assert.equal(forced?.supportsUnpackedExtension, false);
+    assert.equal(forced?.executable, fakeChrome);
+    assert.equal(forced.executable.endsWith('Google Chrome'), true);
+  } finally {
+    rmSync(fakeRoot, { recursive: true, force: true });
+  }
 });
 
 test('browser discovery reports Chrome for Testing distinctly from branded Chrome', () => {
-  const target = detectChromiumTarget();
-  if (target?.appName === 'Google Chrome for Testing') {
+  const fakeRoot = mkdtempSync(join(tmpdir(), 'gwa-mac-cft-'));
+  const stateDir = join(fakeRoot, 'state');
+  const appsDir = join(fakeRoot, 'Applications');
+  try {
+    const fakeCft = join(appsDir, CFT_SUFFIX);
+    mkdirSync(join(fakeCft, '..'), { recursive: true });
+    writeFileSync(fakeCft, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const target = detectChromiumTarget({ GEMINI_WEB_ACP_DIR: stateDir }, { platform: 'darwin', appRoots: [appsDir] });
+    assert.equal(target?.appName, 'Google Chrome for Testing');
+    assert.equal(target?.supportsUnpackedExtension, true);
     assert.equal(target.executable.endsWith(CFT_SUFFIX), true);
+  } finally {
+    rmSync(fakeRoot, { recursive: true, force: true });
   }
 });
 
@@ -462,7 +493,7 @@ test('a second daemon exits before opening SQLite when this package already serv
       throw err;
     }
     const { port } = foreign.address();
-    writeFileSync(join(state, 'token'), `${'a'.repeat(64)}\n`, { mode: 0o600 });
+    writeFileSync(join(state, 'loopback-id.txt'), `${'a'.repeat(64)}\n`, { mode: 0o600 });
     const { startDaemon } = await import('../../src/daemon.mjs');
     const started = await startDaemon({
       GEMINI_WEB_ACP_DIR: state,

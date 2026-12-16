@@ -246,7 +246,7 @@ function detectLinuxChromiumTarget(env, home, preferred) {
   return findBranded();
 }
 
-export function detectChromiumTarget(env = process.env, { platform = process.platform } = {}) {
+export function detectChromiumTarget(env = process.env, { platform = process.platform, appRoots = null } = {}) {
   if (env.GEMINI_WEB_ACP_BROWSER_BIN && existsSync(env.GEMINI_WEB_ACP_BROWSER_BIN)) {
     const exe = resolve(env.GEMINI_WEB_ACP_BROWSER_BIN);
     return {
@@ -265,10 +265,12 @@ export function detectChromiumTarget(env = process.env, { platform = process.pla
     return detectLinuxChromiumTarget(env, home, preferred);
   }
 
-  const appRoots = ['/Applications', join(home, 'Applications')];
+  const resolvedAppRoots = Array.isArray(appRoots)
+    ? appRoots
+    : ['/Applications', join(home, 'Applications')];
 
   if (preferred === 'chrome') {
-    for (const root of appRoots) {
+    for (const root of resolvedAppRoots) {
       const candidate = join(root, BRANDED_CHROME_APP.relExec);
       if (isExecutableFile(candidate) || existsSync(candidate)) {
         return {
@@ -296,7 +298,7 @@ export function detectChromiumTarget(env = process.env, { platform = process.pla
 
   // 1. /Applications & ~/Applications unpacked-capable browsers (CfT, Edge, Brave, Chromium)
   for (const item of UNPACKED_CAPABLE_APPS) {
-    for (const root of appRoots) {
+    for (const root of resolvedAppRoots) {
       const candidate = join(root, item.relExec);
       if (isExecutableFile(candidate)) {
         return {
@@ -317,7 +319,7 @@ export function detectChromiumTarget(env = process.env, { platform = process.pla
   }
 
   // 3. Branded Google Chrome (last resort; requires manual Load unpacked in chrome://extensions)
-  for (const root of appRoots) {
+  for (const root of resolvedAppRoots) {
     const candidate = join(root, BRANDED_CHROME_APP.relExec);
     if (isExecutableFile(candidate)) {
       return {
