@@ -25,24 +25,18 @@
 
 > **进阶自举**：最小闭环跑通后，你也可以直接在 T3 Code 里通过 `gemini-web-acp` 自己继续补装 `webcodex`、生成并加载 macOS `launchd` plist 或调整环境变量。若后续通过 ACP 自我升级版本，请先将新版解压到独立目录再原子替换，并在本轮回复结束后再执行 `restart-daemon`（避免旧守护进程退出直接切断当前对话；若 `extension/` 有更新，仍需在 `chrome://extensions` 点一次刷新）。
 
-### 方式 B：纯手动 4 步安装
+### 方式 B：一键脚本安装 + 交互式向导（推荐手动用户）
 
 ```bash
-# 1. 校验并解压到推荐目录（无需 npm install）
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/.local/share/gemini-web-acp
-tar -xzf gemini-web-acp-v0.3.0.tar.gz -C ~/.local/share/gemini-web-acp --strip-components=1
-cd ~/.local/share/gemini-web-acp
+# 1. 从本地 Release 包（或 --repo OWNER/REPO）一键校验并安装到 ~/.local/share/gemini-web-acp
+#    同时在 ~/.local/bin/gemini-web-acp 生成锁定 Node 24 的启动脚本（免疫 macOS GUI 找不到 nvm PATH）
+sh scripts/install.sh --from-tarball ./gemini-web-acp-v0.3.0.tar.gz --checksums ./SHA256SUMS.txt
 
-# 2. 拉起独立受管浏览器登录一次 Google 账号
-#    （若使用品牌版 Google Chrome，在 chrome://extensions 开开发者模式并加载当前目录下的 extension/）
-node --no-warnings src/cli.mjs launch-browser --show
+# 2. 一键完成引导：Node 24 检查 → 可选自动下载官方 Chrome for Testing（免手动加载扩展）→ 注册 T3 Code → 弹窗登录
+gemini-web-acp init
 
-# 3. 注册到 T3 Code（自动无损备份 ~/.t3/userdata/settings.json）
-node --no-warnings src/cli.mjs setup --t3-dir ~/.t3 --apply
-
-# 4. 验收状态（无需手动起 daemon，T3 Code 首次对话会自动 acp-autospawn 拉起）
-node --no-warnings src/cli.mjs status
+# 3. 随时自检环境与连接状态
+gemini-web-acp doctor
 ```
 
 ### 首选宿主 T3 Code 手动配置参考
@@ -141,6 +135,7 @@ package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
   ci.yml                     Ubuntu + macOS 双平台 Node 24 测试、开源门禁与打包干跑
   release.yml                v* Tag 四处版本一致性锁、归档反扫与 GitHub Release 自动发布
 scripts/
+  install.sh                     通用 POSIX 一键安装器（SHA-256 校验、避开 macOS TCC 目录、生成 Node 24 锁定启动器）
   check-open-source-hygiene.mjs  零依赖全仓敏感凭证、本机路径与扩展配置审计器
   build-release.mjs              单仓开箱即用 Release 打包器（全量源码归档 + MV3 扩展 Zip + SHA-256 校验单）
   journeys/
@@ -167,8 +162,10 @@ src/
   daemon.mjs                 常驻协调核（多会话并发 Fiber + 流式重排防丢尾 + 触顶强制汇总 + openWorld HITL + 真实限额熔断）
   acp.mjs                    标准 ACP v1 服务端（Compaction + session/fork + elicitation/create + plan + EPIPE 收敛）
   host-mcp.mjs               默认 4 工具只读观测 stdio MCP（--full 或环境变量可回退 8 工具）
-  cli.mjs                    多态 CLI 入口（daemon / restart-daemon / stop-daemon / launch-browser / setup / acp / host-mcp / status）
+  onboarding.mjs             零依赖开箱引导（Node 24 预检、Node 锁定启动器、官方 Chrome for Testing 下载器、doctor 诊断）
+  cli.mjs                    多态 CLI 入口（init / doctor / install-browser / daemon / restart-daemon / launch-browser / setup / acp / status）
 test/
+  onboarding.test.mjs
   acp-standard-features.test.mjs
   acp-host-mcp.test.mjs
   cross-repo-hardening.test.mjs

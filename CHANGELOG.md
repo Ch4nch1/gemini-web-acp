@@ -1,6 +1,6 @@
 # Changelog / 版本发布说明
 
-## v0.3.0 (2026-12-15)
+## v0.3.0 (2026-12-16)
 
 ### 中文发布说明（Release Notes — zh-CN）
 
@@ -29,7 +29,12 @@
 - `/internal/health`、`gemini-web-acp status` 与 ACP `/health` 新增 `hostingMode` 自描述字段（`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`）。
 - **开箱即用零配置**：未配置 `launchd` 的 Release 用户在 T3 Code 首次连接时由 `acp` 自动按需拉起单实例后台守护进程（`acp-autospawn`）；推荐搭配 `webcodex` 使用 8 工具异步引擎，未安装时自动回退内置 Node 24 工作区工具集。
 - **`launchd` 零抢端口协同**：在已加载 macOS LaunchAgent 时执行 `gemini-web-acp restart-daemon`，会自动先优雅排空旧端口进程再委托 `launchctl kickstart -k` 重启，杜绝手工重启与 `launchd` 双轨抢占端口。
-- **普通用户双轨安装、T3 Code 首选配置与平台支持矩阵**：`README.md` 顶部新增「Release 快速上手（普通用户双轨安装）」（AI 一键代装 + 纯手动 4 步 + T3 Code 配置片段 + 推荐搭配 WebCodex）与平台支持矩阵，并在 `src/browser.mjs` 补齐 Linux `PATH` 浏览器自动探测。
+- **普通用户双轨安装、T3 Code 首选配置与平台支持矩阵**：`README.md` 顶部新增「Release 快速上手（普通用户双轨安装）」（AI 一键代装 + 一键脚本安装 + T3 Code 配置片段 + 推荐搭配 WebCodex）与平台支持矩阵，并在 `src/browser.mjs` 补齐 Linux `PATH` 浏览器自动探测。
+
+#### 5. 可配置分级 JSON 恢复引擎与零摩擦开箱引导
+- **三段式工具调用 JSON 修复与诊断提示（`src/json-recovery.mjs`）**：默认 `GEMINI_WEB_ACP_JSON_POLICY=safe-tail` 仅自动修复不改写语义的 Tier A 安全尾部（尾随逗号、外层缺 `}`、BOM/控制空白）；支持 `strict`（零自动修复全部报错提示）与 `readonly-relaxed`（纯只读调用开放 Tier B 注释/Python 字面量修复，含写工具自动降级回报错提示），以及 `GEMINI_WEB_ACP_JSON_REPAIR_CATEGORIES` 细粒度白名单和 `GEMINI_WEB_ACP_JSON_MAX_HINTS`（默认 `2`）；失败时以零依赖递归下降诊断器向 AI 回传精确 `line:col`、JSONPath 与 `^` 代码框自修（兼容旧开关 `GEMINI_WEB_ACP_NARROW_JSON_REPAIR=0`）。
+- **一键安装与开箱引导（`scripts/install.sh`、`init` / `doctor` / `install-browser`）**：提供通用 POSIX 安装脚本（SHA-256 校验、自动落到 `~/.local/share/gemini-web-acp` 避开 macOS TCC 目录）、Node 24 版本预检与防 GUI `nvm PATH` 丢失的锁定启动器、基于 Google 官方 JSON API 的 `install-browser`（自动下载独立 Chrome for Testing 并清 macOS quarantine，免手动加载扩展）、`doctor` 全链路自检与 `init` 交互式引导，并美化离线 `status` / `models` / `quota` 提示。
+- **稳定性边界修复**：修复懒加载历史响应误触发提交验收与旧回复绑定、串行化取消后的 `syncSession()` 防止与 `CANCEL_TURN` 竞态，以及五段式摘要 `Relevant Files` 路径去重。
 
 #### 构建产物（Release Assets）
 - `gemini-web-acp-v0.3.0.tar.gz`：开箱即用单仓全量运行包（含 Node 24 核心、内置回退工作区工具、MV3 扩展源码、许可证与校验脚本）
@@ -61,4 +66,9 @@
 #### 4. Explicit 3-Mode Release Daemon Hosting, `launchd` Cooperation & Dual-Track Quickstart
 - Added `hostingMode` (`acp-autospawn` | `cli-foreground` | `cli-detached` | `launchd` | `systemd`) to `/internal/health`, `gemini-web-acp status`, and ACP `/health`.
 - Out-of-the-box release installations work with **zero supervisor setup** via `acp-autospawn` on first T3 Code connection (WebCodex is recommended for its 8-tool async job engine, with automatic fallback to built-in zero-dependency Node 24 workspace tools), while `restart-daemon` automatically detects loaded macOS `launchd` LaunchAgents and delegates to `launchctl kickstart -k` instead of hijacking port `18769` with an unmanaged process.
-- Added a dual-track **Release Quickstart** (AI-assisted prompt + 4-step manual install + T3 Code configuration snippet + recommended WebCodex pairing), a platform support matrix in `README.md`, and Linux `PATH` browser auto-detection in `src/browser.mjs`.
+- Added a dual-track **Release Quickstart** (AI-assisted prompt + POSIX one-line installer + T3 Code configuration snippet + recommended WebCodex pairing), a platform support matrix in `README.md`, and Linux `PATH` browser auto-detection in `src/browser.mjs`.
+
+#### 5. Configurable Tiered JSON Recovery & Zero-Friction Onboarding
+- **3-Stage Tiered JSON Recovery & Diagnostic Hint-Back (`src/json-recovery.mjs`)**: Defaults to `GEMINI_WEB_ACP_JSON_POLICY=safe-tail` (auto-repairs semantics-preserving Tier A tail/wrapper issues only), with `strict`, `readonly-relaxed` (auto-downgrades mutating calls to hint-back), per-category allowlist (`GEMINI_WEB_ACP_JSON_REPAIR_CATEGORIES`), and bounded hint retries (`GEMINI_WEB_ACP_JSON_MAX_HINTS`, default `2`) backed by a zero-dependency recursive-descent diagnostic parser emitting exact `line:col`, JSONPath, and caret `codeFrame` prompts (retaining `GEMINI_WEB_ACP_NARROW_JSON_REPAIR=0` rollback compatibility).
+- **Standard POSIX Installer & Interactive Onboarding (`scripts/install.sh`, `init`, `doctor`, `install-browser`)**: Added SHA-256-verified installer targeting `~/.local/share/gemini-web-acp` (outside macOS TCC folders), Node >= 24 preflight, Node-24-pinned launcher wrapper preventing GUI `nvm PATH` failures, official Chrome for Testing API auto-installer (`install-browser`, clearing macOS quarantine for zero-manual-load extensions), `doctor` diagnostics, interactive `init`, and human-readable offline daemon messages.
+- **Runtime Edge-Case Fixes**: Hardened lazy response container hydration guards in `extension/content.js`, serialized `syncSession()` behind in-flight `CANCEL_TURN` in `src/daemon.mjs`, and deduplicated annotated `Relevant Files` entries in `src/harness.mjs`.

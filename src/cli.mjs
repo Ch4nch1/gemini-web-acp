@@ -27,10 +27,20 @@ import {
   readUpstreamsLock,
   resolveDaemonHostingMode,
   stateDir,
+  realUserHomeDir,
   syncExtensionBootstrapFile,
   tokenPath,
 } from './constants.mjs';
 import { ManagedBrowserController } from './browser.mjs';
+import {
+  checkNodeVersion,
+  formatDaemonOfflineMessage,
+  formatDoctorReport,
+  installChromeForTesting,
+  promptYesNo,
+  runDoctor,
+  writeNodePinnedLauncher,
+} from './onboarding.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
 const T3_PROVIDER_ID = 'gemini-web-acp';
@@ -105,6 +115,9 @@ export function classifyCliInvocation(argv) {
   if (first === 'open-extensions') return { mode: 'open-extensions', args: argv.slice(1) };
   if (first === 'stop-browser') return { mode: 'stop-browser', args: argv.slice(1) };
   if (first === 'setup') return { mode: 'setup', args: argv.slice(1) };
+  if (first === 'doctor') return { mode: 'doctor', args: argv.slice(1) };
+  if (first === 'init') return { mode: 'init', args: argv.slice(1) };
+  if (first === 'install-browser') return { mode: 'install-browser', args: argv.slice(1) };
   if (first === 'status') return { mode: 'status', args: argv.slice(1) };
   if (first === 'quota') return { mode: 'quota', args: argv.slice(1) };
   if (first === 'models') return { mode: 'models', args: argv.slice(1) };
@@ -313,12 +326,15 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} daemon                 Start foreground local HTTP/SSE + /ws/extension daemon on 127.0.0.1:${port()}
   ${PACKAGE_NAME} restart-daemon [--standalone] Restart daemon (delegates to launchd if LaunchAgent is loaded)
   ${PACKAGE_NAME} stop-daemon            Gracefully stop the running local daemon
+  ${PACKAGE_NAME} init [--yes]           Interactive first-time onboarding (Node check, CfT install, T3 setup, login)
+  ${PACKAGE_NAME} doctor [--json]        Diagnose Node 24, browser, T3 Code registration, daemon, and WS status
+  ${PACKAGE_NAME} install-browser        Download official Chrome for Testing (supports auto --load-extension)
   ${PACKAGE_NAME} launch-browser [--show] [--restart] Launch isolated Chromium profile in background
   ${PACKAGE_NAME} stop-browser           Stop the isolated managed Chromium process
   ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (auto-spawns daemon if offline)
   ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
   ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
-  ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token & extension/bridge-config.json (optional T3 registration)
+  ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token, Node-pinned launcher, & optional T3 registration
   ${PACKAGE_NAME} status                 Query daemon hostingMode, extension WS, browser profile, & WebCodex status
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
@@ -326,7 +342,21 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
 `);
 }
 
+function getFlagValue(args, flagName) {
+  if (!Array.isArray(args)) return null;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === flagName && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`${flagName}=`)) return args[i].slice(flagName.length + 1);
+  }
+  return null;
+}
+
 if (isCliEntryPoint(process.argv[1])) {
+  const nodeCheck = checkNodeVersion();
+  if (!nodeCheck.ok) {
+    console.error(nodeCheck.hint);
+    process.exit(1);
+  }
   const parsed = classifyCliInvocation(process.argv.slice(2));
   if (parsed.mode === 'version') {
     if (parsed.json) {
@@ -469,20 +499,141 @@ if (isCliEntryPoint(process.argv[1])) {
       wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
       token,
     });
-    const t3Idx = parsed.args.indexOf('--t3-dir');
-    const t3Result = t3Idx >= 0 && parsed.args[t3Idx + 1]
-      ? configureT3Settings({ t3BaseDir: parsed.args[t3Idx + 1], apply: parsed.args.includes('--apply') })
+    const noPinNode = parsed.args.includes('--no-pin-node');
+    const launcher = noPinNode ? null : writeNodePinnedLauncher({ cliPath: CLI_PATH });
+    const t3Dir = getFlagValue(parsed.args, '--t3-dir');
+    const t3Result = t3Dir
+      ? configureT3Settings({
+          t3BaseDir: t3Dir,
+          commandPath: launcher ? launcher.launcherPath : CLI_PATH,
+          apply: parsed.args.includes('--apply'),
+        })
       : null;
-    console.log(JSON.stringify({ ok: true, stateDir: dir, executable, bootstrap, t3code: t3Result }, null, 2));
+    console.log(JSON.stringify({ ok: true, stateDir: dir, executable, launcher, bootstrap, t3code: t3Result }, null, 2));
+  } else if (parsed.mode === 'install-browser') {
+    const channel = getFlagValue(parsed.args, '--channel') || 'Stable';
+    const force = parsed.args.includes('--force');
+    const jsonMode = parsed.args.includes('--json');
+    try {
+      const result = await installChromeForTesting({
+        channel,
+        force,
+        onProgress: jsonMode ? null : (msg) => console.error(msg),
+      });
+      console.log(JSON.stringify(result, null, 2));
+    } catch (error) {
+      console.error(String(error?.detail || error?.message || error));
+      process.exitCode = 1;
+    }
+  } else if (parsed.mode === 'doctor') {
+    const jsonMode = parsed.args.includes('--json');
+    const t3Dir = getFlagValue(parsed.args, '--t3-dir');
+    const controller = new ManagedBrowserController();
+    const report = await runDoctor({
+      t3BaseDir: t3Dir || undefined,
+      installDir: dirname(CLI_PATH),
+      browserStatus: controller.status(),
+      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 1500 }),
+    });
+    if (jsonMode) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    if (!report.ok) process.exitCode = 1;
+  } else if (parsed.mode === 'init') {
+    const assumeYes = parsed.args.includes('--yes') || parsed.args.includes('-y') || !process.stdin.isTTY;
+    const skipBrowserInstall = parsed.args.includes('--skip-browser-install');
+    const noLaunch = parsed.args.includes('--no-launch');
+    const noPinNode = parsed.args.includes('--no-pin-node');
+    const t3Dir = getFlagValue(parsed.args, '--t3-dir') || join(realUserHomeDir(), '.t3');
+
+    ensureStateDir();
+    ensureCliExecutable();
+    const token = ensureToken();
+    syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${port()}/ws/extension`, token });
+    const launcher = noPinNode ? null : writeNodePinnedLauncher({ cliPath: CLI_PATH });
+    console.log(`[1/4] State initialized & Node 24 launcher ready: ${launcher ? launcher.launcherPath : CLI_PATH}`);
+
+    const controller = new ManagedBrowserController();
+    let bStatus = controller.status();
+    if (!skipBrowserInstall && (!bStatus.executable || (bStatus.supportsUnpackedExtension === false && !bStatus.extensionInstalledInProfile))) {
+      const reason = !bStatus.executable
+        ? 'No Chromium browser found.'
+        : 'Only branded Google Chrome found (requires manual Load Unpacked).';
+      const shouldInstall = assumeYes || await promptYesNo(`${reason} Download official Chrome for Testing for automatic extension loading?`, { defaultYes: true });
+      if (shouldInstall) {
+        const cft = await installChromeForTesting({ onProgress: (msg) => console.log(`      ${msg}`) });
+        console.log(`[2/4] Chrome for Testing v${cft.version} ready (${cft.executable})`);
+        bStatus = controller.status();
+      } else {
+        console.log('[2/4] Skipped Chrome for Testing download.');
+      }
+    } else {
+      console.log(`[2/4] Browser ready: ${bStatus.appName || 'Chromium'} (${bStatus.executable})`);
+    }
+
+    const t3SettingsFile = join(resolve(t3Dir), 'userdata', 'settings.json');
+    if (existsSync(t3SettingsFile)) {
+      const t3Res = configureT3Settings({
+        t3BaseDir: t3Dir,
+        commandPath: launcher ? launcher.launcherPath : CLI_PATH,
+        apply: true,
+      });
+      console.log(`[3/4] T3 Code registered (${t3Res.file}${t3Res.backup ? `, backup: ${t3Res.backup}` : ''})`);
+    } else {
+      console.log(`[3/4] T3 Code settings not found at ${t3SettingsFile} (skipped; run '${PACKAGE_NAME} setup --t3-dir <path> --apply' later if needed).`);
+    }
+
+    if (!noLaunch) {
+      const health = await readOwnedDaemonHealth();
+      if (!health) {
+        const logFd = openSync(join(stateDir(), 'daemon.log'), 'a');
+        const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'daemon'], {
+          detached: true,
+          stdio: ['ignore', logFd, logFd],
+          env: { ...process.env, GEMINI_WEB_ACP_HOSTING_MODE: 'cli-detached' },
+        });
+        child.unref();
+        await waitFor(async () => Boolean(await readOwnedDaemonHealth()), 10_000);
+      }
+      controller.launch({ hidden: false });
+      console.log('[4/4] Managed browser opened. Sign in to your Google account in that window if not already signed in.');
+    } else {
+      console.log('[4/4] Skipped launching daemon/browser (--no-launch).');
+    }
+
+    const report = await runDoctor({
+      t3BaseDir: t3Dir,
+      installDir: dirname(CLI_PATH),
+      browserStatus: controller.status(),
+      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 1500 }),
+    });
+    console.log('');
+    console.log(formatDoctorReport(report));
   } else if (parsed.mode === 'status') {
-    const payload = await queryDaemonEndpoint('/internal/health');
-    console.log(JSON.stringify(payload, null, 2));
+    try {
+      const payload = await queryDaemonEndpoint('/internal/health');
+      console.log(JSON.stringify(payload, null, 2));
+    } catch (error) {
+      console.error(formatDaemonOfflineMessage('status', error));
+      process.exitCode = 1;
+    }
   } else if (parsed.mode === 'models') {
-    const modeIdx = parsed.args.indexOf('--mode');
-    const mode = modeIdx >= 0 && parsed.args[modeIdx + 1] === 'chat' ? 'chat' : 'task';
-    console.log(JSON.stringify(await queryDaemonEndpoint(`/internal/models?mode=${mode}`, { timeoutMs: 60_000 }), null, 2));
+    const mode = getFlagValue(parsed.args, '--mode') === 'chat' ? 'chat' : 'task';
+    try {
+      console.log(JSON.stringify(await queryDaemonEndpoint(`/internal/models?mode=${mode}`, { timeoutMs: 60_000 }), null, 2));
+    } catch (error) {
+      console.error(formatDaemonOfflineMessage('models', error));
+      process.exitCode = 1;
+    }
   } else if (parsed.mode === 'quota') {
-    console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota', { timeoutMs: 60_000 }), null, 2));
+    try {
+      console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota', { timeoutMs: 60_000 }), null, 2));
+    } catch (error) {
+      console.error(formatDaemonOfflineMessage('quota', error));
+      process.exitCode = 1;
+    }
   } else if (parsed.mode === 'unknown') {
     console.error(`Unknown argument: ${parsed.unknownArg}`);
     printHelp();

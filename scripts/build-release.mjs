@@ -172,7 +172,7 @@ export function buildReleaseBundle({
     chmodSync(join(bundleDir, 'src', 'cli.mjs'), 0o755);
 
     mkdirSync(join(bundleDir, 'scripts'), { recursive: true });
-    for (const scriptFile of ['check-open-source-hygiene.mjs', 'build-release.mjs']) {
+    for (const scriptFile of ['check-open-source-hygiene.mjs', 'build-release.mjs', 'install.sh']) {
       const srcScript = join(resolvedRoot, 'scripts', scriptFile);
       if (existsSync(srcScript)) {
         cpSync(srcScript, join(bundleDir, 'scripts', scriptFile));

@@ -18,6 +18,7 @@ import {
   extensionDir,
   realUserHomeDir,
 } from './constants.mjs';
+import { findInstalledManagedCft } from './onboarding.mjs';
 
 const UNPACKED_CAPABLE_APPS = [
   {
@@ -213,6 +214,17 @@ function detectLinuxChromiumTarget(env, home, preferred) {
     if (branded) return branded;
   }
 
+  const managedCft = findInstalledManagedCft({ env, platform: 'linux' });
+  if (managedCft && isExecutableFile(managedCft.executable)) {
+    return {
+      mode: 'exec',
+      executable: managedCft.executable,
+      appName: 'Google Chrome for Testing',
+      supportsUnpackedExtension: true,
+      extensionLoadWarning: null,
+    };
+  }
+
   for (const item of LINUX_UNPACKED_CAPABLE_BINS) {
     for (const bin of item.bins) {
       const exe = findExecutableInPath(bin, pathEnv);
@@ -268,6 +280,18 @@ export function detectChromiumTarget(env = process.env, { platform = process.pla
         };
       }
     }
+  }
+
+  // 0. Managed Chrome for Testing installed via `gemini-web-acp install-browser`
+  const managedCft = findInstalledManagedCft({ env, platform });
+  if (managedCft && isExecutableFile(managedCft.executable)) {
+    return {
+      mode: 'exec',
+      executable: managedCft.executable,
+      appName: 'Google Chrome for Testing',
+      supportsUnpackedExtension: true,
+      extensionLoadWarning: null,
+    };
   }
 
   // 1. /Applications & ~/Applications unpacked-capable browsers (CfT, Edge, Brave, Chromium)
