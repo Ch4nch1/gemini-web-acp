@@ -86,7 +86,7 @@ import {
   buildLoopbackStepNonceReminder,
   buildLoopbackToolReminder,
   buildLoopbackToolSystemHeader,
-  inspectInvalidToolEnvelope,
+  inspectInvalidToolEnvelopeDetail,
   parseLoopbackToolCalls,
   selectWebCodexTarget,
   stripLoopbackToolBlocks,
@@ -97,6 +97,8 @@ const BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 const SUPPORTED_TURN_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_TURN_IMAGES = 4;
 const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_INVALID_ENVELOPE_RETRIES = 2;
+const LARGE_MALFORMED_ENVELOPE_CHARS = 4_000;
 
 export function normalizeTurnImages(rawImages) {
   if (rawImages === undefined || rawImages === null) return [];
@@ -1316,10 +1318,11 @@ export class WebTaskCoordinator {
       }
 
       let activeCompactionSummary = session?.compaction_summary || '';
+      let compactedThroughTaskId = session?.compacted_through_task_id || null;
       let seededTabContext = '';
       if (sessionId && isFreshTabTurn && isFollowUp) {
         const recentUncompacted = this.store.listSessionCompletedTasks(sessionId, {
-          afterTaskId: session?.compacted_through_task_id || null,
+          afterTaskId: compactedThroughTaskId,
         });
         if (!activeCompactionSummary && recentUncompacted.length > 0) {
           const { head, recent } = splitTasksForCompaction(recentUncompacted);
@@ -1599,18 +1602,20 @@ export class WebTaskCoordinator {
               : '';
             if (sessionId) {
               const priorTasks = this.store.listSessionCompletedTasks(sessionId, {
-                afterTaskId: session?.compacted_through_task_id || null,
+                afterTaskId: compactedThroughTaskId,
               });
               if (priorTasks.length > 0) {
+                const nextCompactedThroughTaskId = priorTasks[priorTasks.length - 1].task_id;
                 activeCompactionSummary = buildDeterministicCompactionSummary({
                   priorSummary: activeCompactionSummary,
                   tasks: priorTasks,
                 });
                 this.store.recordSessionCompaction(sessionId, {
                   summary: activeCompactionSummary,
-                  compactedThroughTaskId: priorTasks[priorTasks.length - 1].task_id,
+                  compactedThroughTaskId: nextCompactedThroughTaskId,
                   unbindConversation: true,
                 });
+                compactedThroughTaskId = nextCompactedThroughTaskId;
               }
             }
             stepPrompt = promptWithMarker(
@@ -1651,9 +1656,10 @@ export class WebTaskCoordinator {
         const toolCalls = loopbackToolsEnabled
           ? parseLoopbackToolCalls(rawFinal, { nonce: toolNonce, tools: loopbackTools })
           : [];
-        const invalidEnvelopeReason = (toolCalls.length === 0 && loopbackToolsEnabled)
-          ? inspectInvalidToolEnvelope(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+        const invalidEnvelopeDetail = (toolCalls.length === 0 && loopbackToolsEnabled)
+          ? inspectInvalidToolEnvelopeDetail(rawFinal, { nonce: toolNonce, tools: loopbackTools })
           : null;
+        const invalidEnvelopeReason = invalidEnvelopeDetail?.reason || null;
 
         let cleanStepText = loopbackToolsEnabled
           ? stripLoopbackToolBlocks(rawFinal, {
@@ -1721,12 +1727,29 @@ export class WebTaskCoordinator {
         }
 
         if (toolCalls.length === 0 && invalidEnvelopeReason && !forcedFinalSynthesis) {
-          if (invalidEnvelopeRetries < 1 && reactStep < this.maxReactSteps) {
+          const malformedChars = Number(invalidEnvelopeDetail?.bodyChars || 0);
+          const tailPreview = String(invalidEnvelopeDetail?.tailPreview || '');
+          if (invalidEnvelopeRetries < MAX_INVALID_ENVELOPE_RETRIES && reactStep < this.maxReactSteps) {
             invalidEnvelopeRetries += 1;
             reactStep += 1;
+            this.log({
+              event: 'invalid_tool_envelope_retry',
+              taskId,
+              sessionId,
+              retry: invalidEnvelopeRetries,
+              maxRetries: MAX_INVALID_ENVELOPE_RETRIES,
+              bodyChars: malformedChars,
+              reason: invalidEnvelopeReason,
+              ...(tailPreview ? { tailPreview } : {}),
+            });
             this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
             toolNonce = generateToolNonce();
             stepNewChat = false;
+            const recoveryGuidance = invalidEnvelopeRetries >= MAX_INVALID_ENVELOPE_RETRIES
+              ? 'Final protocol retry: keep your tool call small and simple (edit at most one file with a small diff under 3,000 chars total JSON, or run one short command), verify all closing brackets, and re-emit one complete fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.'
+              : malformedChars >= LARGE_MALFORMED_ENVELOPE_CHARS
+                ? `The previous tool-call JSON was large (${malformedChars} chars) and failed to parse. Split large edits into smaller single-file or smaller-diff calls and re-emit a complete, valid fenced \`\`\`json tool-call envelope with the new nonce above, or answer directly without a tool envelope.`
+                : 'Fix the JSON/envelope error noted above and re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.';
             stepPrompt = [
               `[Local Tool Protocol Error] ${invalidEnvelopeReason}`,
               buildLoopbackToolReminder({
@@ -1737,10 +1760,19 @@ export class WebTaskCoordinator {
                 hostTools: hostToolNames,
                 projectTargets: wcProjectTargets,
               }),
-              'Re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.',
+              recoveryGuidance,
             ].join('\n\n');
             continue;
           }
+          this.log({
+            event: 'invalid_tool_envelope_failed',
+            taskId,
+            sessionId,
+            retries: invalidEnvelopeRetries,
+            bodyChars: malformedChars,
+            reason: invalidEnvelopeReason,
+            ...(tailPreview ? { tailPreview } : {}),
+          });
           throw new WebAcpError('ERR_INVALID_TOOL_CALL', invalidEnvelopeReason, 502);
         }
 
@@ -1994,18 +2026,20 @@ export class WebTaskCoordinator {
           });
           if (sessionId) {
             const priorTasks = this.store.listSessionCompletedTasks(sessionId, {
-              afterTaskId: session?.compacted_through_task_id || null,
+              afterTaskId: compactedThroughTaskId,
             });
             if (priorTasks.length > 0) {
+              const nextCompactedThroughTaskId = priorTasks[priorTasks.length - 1].task_id;
               activeCompactionSummary = buildDeterministicCompactionSummary({
                 priorSummary: activeCompactionSummary,
                 tasks: priorTasks,
               });
               this.store.recordSessionCompaction(sessionId, {
                 summary: activeCompactionSummary,
-                compactedThroughTaskId: priorTasks[priorTasks.length - 1].task_id,
+                compactedThroughTaskId: nextCompactedThroughTaskId,
                 unbindConversation: true,
               });
+              compactedThroughTaskId = nextCompactedThroughTaskId;
             }
           }
           stepPrompt = promptWithMarker(

@@ -21,7 +21,7 @@ import {
   shouldProactiveRollover,
 } from '../src/harness.mjs';
 import { TaskStore } from '../src/store.mjs';
-import { sanitizeToolOutputForWeb } from '../src/webcodex.mjs';
+import { inspectInvalidToolEnvelopeDetail, sanitizeToolOutputForWeb } from '../src/webcodex.mjs';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1200,6 +1200,171 @@ test('steering after mid-turn cancel waits for CANCEL_TURN to settle before subm
       'CANCEL_TURN:settled',
       'SEND_TURN:2',
     ]);
+  } finally {
+    store.close();
+  }
+});
+
+test('multiple rollovers within one task advance compactedThroughTaskId watermark without re-compacting prior turns', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+
+  store.upsertSession({ sessionId: 's_multi_roll', cwd: '/tmp', mode: 'chat' });
+  const seedCompleted = (taskId, prompt, reply) => {
+    store.createTask({ taskId, sessionId: 's_multi_roll', prompt, mode: 'chat', marker: `m_${taskId}` });
+    store.transition(taskId, 'submitting');
+    store.transition(taskId, 'running');
+    store.transition(taskId, 'completed', { reply, conversationUrl: 'https://gemini.google.com/app/conv_r1' });
+  };
+  seedCompleted('t_prev_1', 'Audit src/harness.mjs', 'Found compaction bug in src/harness.mjs');
+  seedCompleted('t_prev_2', 'Check src/daemon.mjs', 'Found stale watermark in src/daemon.mjs');
+  store.bindSessionConversation('s_multi_roll', { conversationUrl: 'https://gemini.google.com/app/conv_r1' });
+
+  let compactionPersistCount = 0;
+  const origRecord = store.recordSessionCompaction.bind(store);
+  store.recordSessionCompaction = (...args) => {
+    compactionPersistCount += 1;
+    return origRecord(...args);
+  };
+
+  const sentPayloads = [];
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    sentPayloads.push(payload);
+    const step = sentPayloads.length;
+    queueMicrotask(() => {
+      if (step <= 2) {
+        wsHub.emit('event', {
+          type: 'TURN_ERROR',
+          turnId: payload.turnId,
+          code: 'ERR_CONTEXT_LIMIT',
+          detail: 'Context limit reached',
+        });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Recovered cleanly after two rollovers.',
+          conversationUrl: 'https://gemini.google.com/app/conv_r3',
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({ store, wsHub, timeoutMs: 2000, maxRollovers: 3 });
+  try {
+    coordinator.submit({
+      taskId: 't_curr_roll',
+      sessionId: 's_multi_roll',
+      prompt: 'Apply the fix now',
+      mode: 'chat',
+    });
+    await until(() => store.get('t_curr_roll')?.status === 'completed');
+
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(compactionPersistCount, 1, 'second rollover in same task must not re-compact already-compacted prior turns');
+    const updatedSession = store.getSession('s_multi_roll');
+    assert.equal(updatedSession.compacted_through_task_id, 't_prev_2');
+    assert.equal(updatedSession.compaction_summary.includes('Prior summary context:'), false);
+    assert.equal((updatedSession.compaction_summary.match(/Audit src\/harness\.mjs/g) || []).length, 2, 'opening goal + Turn 1 must appear once each without duplication');
+    assert.ok(sentPayloads[2].text.includes('- Initial goal: Audit src/harness.mjs'));
+    assert.ok(sentPayloads[2].text.includes('- Turn 2: asked "Check src/daemon.mjs"'));
+  } finally {
+    store.close();
+  }
+});
+
+test('malformed gwa_mcp_call reports JSON parse diagnostics and uses 2-step progressive split retries', async () => {
+  const tools = [{ name: 'edit_project_files', description: 'Edit', inputSchema: { type: 'object', properties: {} } }];
+  const largePadding = 'a'.repeat(4_200);
+  const missingOuterBrace = JSON.stringify({
+    gwa_mcp_call: {
+      nonce: 'abcd1234',
+      calls: [{ tool: 'edit_project_files', arguments: { content: largePadding } }],
+    },
+  }).slice(0, -1);
+  const diag = inspectInvalidToolEnvelopeDetail(`\`\`\`json\n${missingOuterBrace}\n\`\`\``, { nonce: 'abcd1234', tools });
+  assert.ok(diag);
+  assert.ok(diag.bodyChars >= 4_000);
+  assert.match(diag.reason, /Malformed or truncated JSON in "gwa_mcp_call"/);
+  assert.match(diag.reason, /parse error:/);
+  assert.match(diag.reason, /missing 1 closing bracket \("\}"\) at end/);
+
+  const unterminated = '```json\n{"gwa_mcp_call":{"nonce":"abcd1234","calls":[{"tool":"edit_project_files","arguments":{"content":"abc\n```';
+  const unterminatedDiag = inspectInvalidToolEnvelopeDetail(unterminated, { nonce: 'abcd1234', tools });
+  assert.ok(unterminatedDiag);
+  assert.match(unterminatedDiag.reason, /unterminated string literal/);
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const turnPayloads = [];
+  const logs = [];
+  const convUrl = 'https://gemini.google.com/app/conv_prog_retry';
+
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    turnPayloads.push(payload);
+    const m = payload.text.match(/"nonce":"([a-f0-9]{8})"/i);
+    const nonce = m ? m[1] : 'deadbeef';
+    queueMicrotask(() => {
+      if (turnPayloads.length === 1) {
+        const bigBroken = JSON.stringify({
+          gwa_mcp_call: {
+            nonce,
+            calls: [{ tool: 'edit_project_files', arguments: { content: 'x'.repeat(4_500) } }],
+          },
+        }).slice(0, -1);
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: `\`\`\`json\n${bigBroken}\n\`\`\``, conversationUrl: convUrl });
+      } else if (turnPayloads.length === 2) {
+        assert.match(payload.text, /missing 1 closing bracket \("\}"\) at end/);
+        assert.match(payload.text, /Split large edits into smaller single-file/);
+        const stillBroken = '```json\n{"gwa_mcp_call":{"nonce":"' + nonce + '","calls":[{"tool":"edit_project_files"\n```';
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: stillBroken, conversationUrl: convUrl });
+      } else if (turnPayloads.length === 3) {
+        assert.match(payload.text, /Final protocol retry:/);
+        assert.match(payload.text, /under 3,000 chars/);
+        const validSmall = JSON.stringify({
+          gwa_mcp_call: { nonce, calls: [{ tool: 'edit_project_files', arguments: { content: 'small' } }] },
+        });
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: `\`\`\`json\n${validSmall}\n\`\`\``, conversationUrl: convUrl });
+      } else {
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'Recovered on retry 2.', conversationUrl: convUrl });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    log: (entry) => logs.push(entry),
+    webcodex: {
+      async resolveContext() {
+        return { tools, url: '', projectRef: 'agent:local:prog' };
+      },
+      async callTool() { return { isError: false, output: 'edit ok' }; },
+    },
+    timeoutMs: 2000,
+  });
+
+  try {
+    coordinator.submit({
+      taskId: 't_prog_retry',
+      sessionId: 's_prog_retry',
+      prompt: 'Apply large edit',
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_prog_retry')?.status === 'completed');
+    assert.equal(store.get('t_prog_retry').reply, 'Recovered on retry 2.');
+    assert.equal(turnPayloads.length, 4);
+    const retryLogs = logs.filter((e) => e.event === 'invalid_tool_envelope_retry');
+    assert.equal(retryLogs.length, 2);
+    assert.ok(retryLogs[0].bodyChars >= 4_000);
+    assert.ok(retryLogs[0].tailPreview.length > 0);
   } finally {
     store.close();
   }

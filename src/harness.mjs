@@ -905,7 +905,7 @@ export function buildFiveSectionRolloverState({
     detailLines.push(`- Host runtime rule: ${runtimeHint}`);
   }
   if (typeof compactionSummary === 'string' && compactionSummary.trim()) {
-    detailLines.push(`[Prior Session Compaction Summary]\n${compactionSummary.trim().slice(0, 3_600)}`);
+    detailLines.push(`[Prior Session Compaction Summary]\n${sliceCleanLinesHead(compactionSummary.trim(), 4_800)}`);
   }
   if (detailLines.length === 0) {
     detailLines.push('- Preserve all user constraints, exact file paths, and output language.');
@@ -1116,48 +1116,146 @@ export function buildSessionCompactionPrompt({
   return sections.join('\n');
 }
 
+const COMPACTION_EMPTY_BULLET_RE = /^(?:[-*•]|\d+[.)])\s*\(none\)\s*$/i;
+const LEGACY_PRIOR_CONTEXT_BULLET_RE = /^[-*•]\s*Prior summary context:/i;
+
+function parseFiveSectionSummary(summaryText = '') {
+  const text = String(summaryText || '').trim();
+  const parsed = {
+    hasStructure: false,
+    objective: [],
+    details: [],
+    completed: [],
+    active: [],
+    blocked: [],
+    relevantFiles: [],
+  };
+  if (!text) return parsed;
+
+  let section = '';
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^##\s+Objective\b/i.test(line)) { parsed.hasStructure = true; section = 'objective'; continue; }
+    if (/^##\s+Important Details\b/i.test(line)) { parsed.hasStructure = true; section = 'details'; continue; }
+    if (/^##\s+Work State\b/i.test(line)) { parsed.hasStructure = true; section = 'work'; continue; }
+    if (/^###\s+Completed\b/i.test(line)) { parsed.hasStructure = true; section = 'completed'; continue; }
+    if (/^###\s+Active\b/i.test(line)) { parsed.hasStructure = true; section = 'active'; continue; }
+    if (/^###\s+Blocked\b/i.test(line)) { parsed.hasStructure = true; section = 'blocked'; continue; }
+    if (/^##\s+Next Move\b/i.test(line)) { parsed.hasStructure = true; section = 'next'; continue; }
+    if (/^##\s+Relevant Files\b/i.test(line)) { parsed.hasStructure = true; section = 'files'; continue; }
+    if (!section || COMPACTION_EMPTY_BULLET_RE.test(line)) continue;
+
+    const normalized = /^[-*•]\s+/.test(line) ? `- ${line.replace(/^[-*•]\s+/, '').trim()}` : `- ${line}`;
+    if (section === 'objective') parsed.objective.push(normalized);
+    else if (section === 'details') {
+      if (!LEGACY_PRIOR_CONTEXT_BULLET_RE.test(normalized)) parsed.details.push(normalized);
+    } else if (section === 'completed') parsed.completed.push(normalized);
+    else if (section === 'active') parsed.active.push(normalized);
+    else if (section === 'blocked') parsed.blocked.push(normalized);
+    else if (section === 'files') {
+      const fileCandidate = line.replace(/^[-*•]\s+/, '').replace(/^`|`$/g, '').trim();
+      if (fileCandidate && fileCandidate !== '(none)') parsed.relevantFiles.push(fileCandidate);
+    }
+  }
+  return parsed;
+}
+
+function dedupeStrings(items = []) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const key = String(item || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
 // Zero-LLM deterministic 5-section state synthesizer for offline `/compact`, `ERR_CONTEXT_LIMIT`
 // recovery, and instant `<5ms` `session/fork` tab isolation.
+// Merges prior 5-section summaries structurally per heading so repeated rollovers never nest
+// `- Prior summary context:` recursively or overwrite the original opening goal.
 export function buildDeterministicCompactionSummary({
   priorSummary = '',
   tasks = [],
   customInstructions = '',
 } = {}) {
   const list = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t.prompt === 'string') : [];
+  const prior = parseFiveSectionSummary(priorSummary);
+
   const firstClean = list[0]?.prompt ? extractCleanUserPromptForSummary(list[0].prompt) : '';
   const firstPrompt = firstClean ? firstClean.replace(/\s+/g, ' ').trim().slice(0, 260) : '';
   const latestTask = list.length > 0 ? list[list.length - 1] : null;
   const latestClean = latestTask?.prompt ? extractCleanUserPromptForSummary(latestTask.prompt) : '';
   const latestPrompt = latestClean ? latestClean.replace(/\s+/g, ' ').trim().slice(0, 260) : '';
 
+  const priorInitialBullet = prior.objective.find((b) => /^-\s*Initial goal:/i.test(b))
+    || prior.objective.find((b) => !/^-\s*(?:Latest request:|Continuing compacted multi-turn session\.)/i.test(b))
+    || '';
+  const priorInitialValue = priorInitialBullet.replace(/^-\s*Initial goal:\s*/i, '').replace(/^-\s*/, '').trim();
+
   const objectiveBullets = [];
-  if (firstPrompt) objectiveBullets.push(`- Initial goal: ${firstPrompt}`);
-  if (latestPrompt && latestPrompt !== firstPrompt) objectiveBullets.push(`- Latest request: ${latestPrompt}`);
-  if (objectiveBullets.length === 0 && priorSummary) {
+  if (priorInitialBullet) {
+    objectiveBullets.push(priorInitialBullet);
+  } else if (firstPrompt) {
+    objectiveBullets.push(`- Initial goal: ${firstPrompt}`);
+  }
+  const effectiveInitial = priorInitialValue || firstPrompt;
+  if (latestPrompt && latestPrompt !== effectiveInitial) {
+    objectiveBullets.push(`- Latest request: ${latestPrompt}`);
+  } else if (!latestPrompt) {
+    const priorLatest = prior.objective.find((b) => /^-\s*Latest request:/i.test(b));
+    if (priorLatest && priorLatest !== priorInitialBullet) objectiveBullets.push(priorLatest);
+  }
+  if (objectiveBullets.length === 0 && priorSummary && String(priorSummary).trim()) {
     objectiveBullets.push('- Continuing compacted multi-turn session.');
   }
   if (objectiveBullets.length === 0) objectiveBullets.push('- (none)');
 
-  const detailBullets = [];
+  const rawDetailBullets = [...prior.details];
   if (customInstructions && String(customInstructions).trim()) {
-    detailBullets.push(`- Compaction focus: ${String(customInstructions).trim().slice(0, 300)}`);
+    rawDetailBullets.push(`- Compaction focus: ${String(customInstructions).trim().slice(0, 300)}`);
   }
-  if (priorSummary && String(priorSummary).trim()) {
-    const carried = String(priorSummary).trim().slice(0, 1_600).replace(/\n+/g, ' ');
-    detailBullets.push(`- Prior summary context: ${carried}`);
+  if (!prior.hasStructure && priorSummary && String(priorSummary).trim()) {
+    const carried = sliceCleanLinesHead(String(priorSummary).trim(), 800).replace(/\n+/g, ' ');
+    if (carried) rawDetailBullets.push(`- Prior context: ${carried}`);
+  }
+  const detailBullets = [];
+  let detailChars = 0;
+  for (const bullet of dedupeStrings(rawDetailBullets).slice(-12)) {
+    if (detailChars > 0 && detailChars + bullet.length > 1_600) break;
+    detailBullets.push(bullet);
+    detailChars += bullet.length;
   }
   if (detailBullets.length === 0) detailBullets.push('- (none)');
 
-  const completedBullets = list.slice(-8).map((t, idx) => {
-    const p = extractCleanUserPromptForSummary(t.prompt).replace(/\s+/g, ' ').trim().slice(0, 120);
-    const r = String(t.reply || '').replace(/\s+/g, ' ').trim().slice(0, 180);
-    return `- Turn ${Math.max(1, list.length - Math.min(8, list.length) + idx + 1)}: asked "${p}" -> ${r || '(completed)'}`;
+  let maxPriorTurnNum = prior.completed.length;
+  for (const bullet of prior.completed) {
+    const match = bullet.match(/^-\s*Turn\s+(\d+):/i);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxPriorTurnNum) maxPriorTurnNum = n;
+    }
+  }
+  const newCompletedBullets = list.map((t, idx) => {
+    const p = extractCleanUserPromptForSummary(t.prompt).replace(/\s+/g, ' ').trim().slice(0, 140);
+    const r = String(t.reply || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    return `- Turn ${maxPriorTurnNum + idx + 1}: asked "${p}" -> ${r || '(completed)'}`;
   });
+  const completedBullets = dedupeStrings([...prior.completed, ...newCompletedBullets]).slice(-16);
 
-  const files = extractRelevantFilesFromText([
-    priorSummary,
+  const activeBullets = latestPrompt
+    ? [`- Ready to continue after: ${latestPrompt}`]
+    : (prior.active.length > 0 ? prior.active.slice(-4) : ['- (none)']);
+  const blockedBullets = prior.blocked.length > 0 ? dedupeStrings(prior.blocked).slice(-6) : ['- (none)'];
+
+  const extractedFiles = extractRelevantFilesFromText([
+    ...prior.relevantFiles,
     ...list.flatMap((t) => [extractCleanUserPromptForSummary(t.prompt), t.reply]),
   ]);
+  const files = dedupeStrings([...prior.relevantFiles, ...extractedFiles]).slice(0, 24);
 
   return [
     '## Objective',
@@ -1171,10 +1269,10 @@ export function buildDeterministicCompactionSummary({
     ...(completedBullets.length > 0 ? completedBullets : ['- (none)']),
     '',
     '### Active',
-    latestPrompt ? `- Ready to continue after: ${latestPrompt}` : '- (none)',
+    ...activeBullets,
     '',
     '### Blocked',
-    '- (none)',
+    ...blockedBullets,
     '',
     '## Next Move',
     '1. Address the user\'s next prompt in this session using the preserved context above.',

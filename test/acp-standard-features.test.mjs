@@ -20,6 +20,7 @@ import {
 import { createDaemonServer, listenWithSandboxFallback } from '../src/daemon.mjs';
 import {
   buildDeterministicCompactionSummary,
+  buildFiveSectionRolloverState,
   buildSessionCompactionPrompt,
   splitTasksForCompaction,
 } from '../src/harness.mjs';
@@ -739,4 +740,80 @@ test('Phase 4: Built-in zero-dep workspace tools enforce root confinement + sha2
     rmSync(root, { recursive: true, force: true });
     rmSync(sibling, { recursive: true, force: true });
   }
+});
+
+test('buildDeterministicCompactionSummary merges 5-section state across repeated rollovers without recursive nesting and self-heals legacy summaries', () => {
+  let summary = '';
+  const batches = [
+    [{ prompt: 'Fix steering cancel dialog in extension/content.js', reply: 'Confirmed cancel dialog handler in extension/content.js.' }],
+    [{ prompt: '继续', reply: 'Serialized CANCEL_TURN before next prompt in src/daemon.mjs.' }],
+    [{ prompt: '继续', reply: 'Added regression tests in test/harness-hardening.test.mjs.' }],
+    [{ prompt: '总结一下我们前面做了什么', reply: 'Summarized steering fix and Linux browser discovery in src/browser.mjs.' }],
+    [{ prompt: '可以，修', reply: 'Located recursive compaction nesting in src/harness.mjs.' }],
+    [{ prompt: '继续', reply: 'Merged 5-section deterministic compaction cleanly.' }],
+  ];
+
+  for (const tasks of batches) {
+    summary = buildDeterministicCompactionSummary({ priorSummary: summary, tasks });
+  }
+
+  assert.equal(summary.includes('Prior summary context:'), false, 'must never recursively nest Prior summary context');
+  assert.ok(summary.includes('- Initial goal: Fix steering cancel dialog in extension/content.js'), 'must preserve original opening goal across continuation rollovers');
+  assert.ok(summary.includes('- Latest request: 继续'));
+  assert.ok(summary.includes('- Turn 1: asked "Fix steering cancel dialog in extension/content.js"'));
+  assert.ok(summary.includes('- Turn 6: asked "继续" -> Merged 5-section deterministic compaction cleanly.'));
+  assert.ok(summary.includes('`extension/content.js`'));
+  assert.ok(summary.includes('`src/daemon.mjs`'));
+  assert.ok(summary.includes('`src/harness.mjs`'));
+
+  const legacyNested = [
+    '## Objective',
+    '- Initial goal: Legacy opening objective',
+    '',
+    '## Important Details',
+    '- Keep rollback flag enabled',
+    '- Prior summary context: ## Objective - Initial goal: old ## Important Details - Prior summary context: ## Objective',
+    '',
+    '## Work State',
+    '### Completed',
+    '- Turn 1: asked "Init" -> Done',
+    '',
+    '### Active',
+    '- Ready',
+    '',
+    '### Blocked',
+    '- Waiting on CI',
+    '',
+    '## Next Move',
+    '1. Continue',
+    '',
+    '## Relevant Files',
+    '- `src/store.mjs`',
+  ].join('\n');
+  const healed = buildDeterministicCompactionSummary({
+    priorSummary: legacyNested,
+    tasks: [{ prompt: 'Next step', reply: 'Updated src/acp.mjs' }],
+  });
+  assert.equal(healed.includes('Prior summary context:'), false);
+  assert.ok(healed.includes('- Keep rollback flag enabled'));
+  assert.ok(healed.includes('- Waiting on CI'));
+  assert.ok(healed.includes('- Turn 2: asked "Next step" -> Updated src/acp.mjs'));
+  assert.ok(healed.includes('`src/store.mjs`'));
+  assert.ok(healed.includes('`src/acp.mjs`'));
+
+  const oversizedSummary = [
+    '## Objective',
+    '- Long session',
+    '## Work State',
+    '### Completed',
+    ...Array.from({ length: 90 }, (_, i) => `- Turn ${i + 1}: completed milestone ${'x'.repeat(50)}`),
+    '## Relevant Files',
+    '- `Users/example/project/README.md`',
+  ].join('\n');
+  const rolloverState = buildFiveSectionRolloverState({
+    originalPrompt: '继续',
+    compactionSummary: oversizedSummary,
+  });
+  assert.equal(rolloverState.includes('README.m\n'), false);
+  assert.equal(rolloverState.endsWith('README.m'), false);
 });

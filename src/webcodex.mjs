@@ -354,6 +354,54 @@ function looksLikeMalformedToolEnvelope(text) {
   return /^\{\s*"gwa_mcp_call"\s*:/.test(trimmed);
 }
 
+function diagnoseMalformedJsonEnvelope(text) {
+  const trimmed = String(text || '').trim();
+  let parseError = 'invalid JSON';
+  try {
+    JSON.parse(trimmed);
+    parseError = 'non-object JSON value';
+  } catch (err) {
+    parseError = String(err?.message || err || 'invalid JSON').replace(/\s+/g, ' ').trim().slice(0, 180);
+  }
+
+  let inString = false;
+  let escaped = false;
+  const stack = [];
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      stack.push(ch === '{' ? '}' : ']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+    }
+  }
+
+  const details = [`payload=${trimmed.length} chars`, `parse error: ${parseError}`];
+  if (inString) details.push('unterminated string literal');
+  if (stack.length > 0) {
+    const missingClosers = [...stack].reverse().join('');
+    details.push(`missing ${stack.length} closing bracket${stack.length === 1 ? '' : 's'} ("${missingClosers}") at end`);
+  }
+
+  const tailPreview = trimmed.slice(-160).replace(/\r?\n/g, '\\n');
+  return {
+    bodyChars: trimmed.length,
+    parseError,
+    unterminatedString: inString,
+    missingClosers: [...stack].reverse().join(''),
+    tailPreview,
+    reason: `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block (${details.join('; ')}); emit one complete valid JSON object echoing the active prompt nonce.`,
+  };
+}
+
 function isEnvelopeCandidateBody(text) {
   return Boolean(parseToolCallEnvelope(text)) || hasToolEnvelopeRootKey(text) || looksLikeMalformedToolEnvelope(text);
 }
@@ -542,16 +590,19 @@ function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], require
     return { status: 'none', calls: [], reason: null };
   }
 
-  let state = { status: 'none', calls: [], reason: null };
+  let state = { status: 'none', calls: [], reason: null, bodyChars: 0, tailPreview: '' };
 
   for (const { body } of scanCandidateSpans(markdownText)) {
     const rawObj = parseRawJsonObject(body);
     if (!rawObj) {
       if (looksLikeMalformedToolEnvelope(body)) {
+        const diag = diagnoseMalformedJsonEnvelope(body);
         state = {
           status: 'invalid',
           calls: [],
-          reason: `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block; emit one complete valid JSON object echoing the active prompt nonce.`,
+          reason: diag.reason,
+          bodyChars: diag.bodyChars,
+          tailPreview: diag.tailPreview,
         };
       }
       continue;
@@ -626,9 +677,18 @@ export function parseLoopbackToolCalls(markdownText, { nonce, tools = [] } = {})
 
 // Returns a diagnostic reason ONLY when an actual `gwa_mcp_call` block remained invalid at the end
 // of causal evaluation (never triggers on normal prose or after a valid-nonce self-correction).
-export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } = {}) {
+export function inspectInvalidToolEnvelopeDetail(markdownText, { nonce, tools = [] } = {}) {
   const evaluated = evaluateLoopbackToolEnvelope(markdownText, { nonce, tools, requireTools: false });
-  return evaluated.status === 'invalid' ? evaluated.reason : null;
+  if (evaluated.status !== 'invalid') return null;
+  return {
+    reason: evaluated.reason,
+    bodyChars: Number(evaluated.bodyChars || 0),
+    tailPreview: String(evaluated.tailPreview || ''),
+  };
+}
+
+export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [] } = {}) {
+  return inspectInvalidToolEnvelopeDetail(markdownText, { nonce, tools })?.reason || null;
 }
 
 // Strips tool-call envelopes (including aborted `{"gwa_mcp_call":...` drafts and unclosed trailing
