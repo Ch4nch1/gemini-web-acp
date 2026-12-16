@@ -89,6 +89,7 @@ import {
   inspectInvalidToolEnvelopeDetail,
   parseLoopbackToolCalls,
   parseLoopbackToolCallsWithMeta,
+  resolveJsonRecoveryPolicy,
   selectWebCodexTarget,
   stripLoopbackToolBlocks,
 } from './webcodex.mjs';
@@ -98,7 +99,6 @@ const BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 const SUPPORTED_TURN_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_TURN_IMAGES = 4;
 const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_INVALID_ENVELOPE_RETRIES = 2;
 const LARGE_MALFORMED_ENVELOPE_CHARS = 4_000;
 
 export function normalizeTurnImages(rawImages) {
@@ -1662,8 +1662,14 @@ export class WebTaskCoordinator {
         const rawFinal = String(stepResult.finalText || '');
         tabSteps += 1;
         tabApproxChars += stepPrompt.length + rawFinal.length;
+        const jsonPolicy = resolveJsonRecoveryPolicy(this.env);
         const parsedTools = loopbackToolsEnabled
-          ? parseLoopbackToolCallsWithMeta(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+          ? parseLoopbackToolCallsWithMeta(rawFinal, {
+              nonce: toolNonce,
+              tools: loopbackTools,
+              jsonPolicy,
+              isReadOnlyTool: isToolReadOnly,
+            })
           : { calls: [], repairs: [] };
         const toolCalls = parsedTools.calls;
         if (parsedTools.repairs.length > 0) {
@@ -1676,7 +1682,12 @@ export class WebTaskCoordinator {
           });
         }
         const invalidEnvelopeDetail = (toolCalls.length === 0 && loopbackToolsEnabled)
-          ? inspectInvalidToolEnvelopeDetail(rawFinal, { nonce: toolNonce, tools: loopbackTools })
+          ? inspectInvalidToolEnvelopeDetail(rawFinal, {
+              nonce: toolNonce,
+              tools: loopbackTools,
+              jsonPolicy,
+              isReadOnlyTool: isToolReadOnly,
+            })
           : null;
         const invalidEnvelopeReason = invalidEnvelopeDetail?.reason || null;
 
@@ -1748,7 +1759,11 @@ export class WebTaskCoordinator {
         if (toolCalls.length === 0 && invalidEnvelopeReason && !forcedFinalSynthesis) {
           const malformedChars = Number(invalidEnvelopeDetail?.bodyChars || 0);
           const tailPreview = String(invalidEnvelopeDetail?.tailPreview || '');
-          if (invalidEnvelopeRetries < MAX_INVALID_ENVELOPE_RETRIES && reactStep < this.maxReactSteps) {
+          const diagCode = String(invalidEnvelopeDetail?.code || '');
+          const diagCodeFrame = String(invalidEnvelopeDetail?.codeFrame || '');
+          const diagFixHint = String(invalidEnvelopeDetail?.fixHint || '');
+          const maxInvalidRetries = jsonPolicy.maxDiagnosticPromptBacks;
+          if (invalidEnvelopeRetries < maxInvalidRetries && reactStep < this.maxReactSteps) {
             invalidEnvelopeRetries += 1;
             reactStep += 1;
             this.log({
@@ -1756,21 +1771,26 @@ export class WebTaskCoordinator {
               taskId,
               sessionId,
               retry: invalidEnvelopeRetries,
-              maxRetries: MAX_INVALID_ENVELOPE_RETRIES,
+              maxRetries: maxInvalidRetries,
               bodyChars: malformedChars,
+              ...(diagCode ? { code: diagCode } : {}),
+              ...(invalidEnvelopeDetail?.line ? { line: invalidEnvelopeDetail.line, col: invalidEnvelopeDetail.col } : {}),
+              ...(invalidEnvelopeDetail?.path ? { path: invalidEnvelopeDetail.path } : {}),
               reason: invalidEnvelopeReason,
               ...(tailPreview ? { tailPreview } : {}),
             });
             this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
             toolNonce = generateToolNonce();
             stepNewChat = false;
-            const recoveryGuidance = invalidEnvelopeRetries >= MAX_INVALID_ENVELOPE_RETRIES
+            const recoveryGuidance = invalidEnvelopeRetries >= maxInvalidRetries
               ? 'Final protocol retry: keep your tool call small and simple (edit at most one file with a small diff under 3,000 chars total JSON, or run one short command), verify all closing brackets, and re-emit one complete fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.'
               : malformedChars >= LARGE_MALFORMED_ENVELOPE_CHARS
                 ? `The previous tool-call JSON was large (${malformedChars} chars) and failed to parse. Split large edits into smaller single-file or smaller-diff calls and re-emit a complete, valid fenced \`\`\`json tool-call envelope with the new nonce above, or answer directly without a tool envelope.`
-                : 'Fix the JSON/envelope error noted above and re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.';
+                : (diagFixHint || 'Fix the JSON/envelope error noted above and re-emit the corrected fenced ```json tool-call envelope with the new nonce above, or answer directly without a tool envelope.');
             stepPrompt = [
               `[Local Tool Protocol Error] ${invalidEnvelopeReason}`,
+              ...(diagCodeFrame ? [`[JSON Syntax Location]
+${diagCodeFrame}`] : []),
               buildLoopbackToolReminder({
                 tools: loopbackTools,
                 projectRef: loopbackProjectRef,
@@ -1789,6 +1809,9 @@ export class WebTaskCoordinator {
             sessionId,
             retries: invalidEnvelopeRetries,
             bodyChars: malformedChars,
+            ...(diagCode ? { code: diagCode } : {}),
+            ...(invalidEnvelopeDetail?.line ? { line: invalidEnvelopeDetail.line, col: invalidEnvelopeDetail.col } : {}),
+            ...(invalidEnvelopeDetail?.path ? { path: invalidEnvelopeDetail.path } : {}),
             reason: invalidEnvelopeReason,
             ...(tailPreview ? { tailPreview } : {}),
           });

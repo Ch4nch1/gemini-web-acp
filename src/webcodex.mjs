@@ -18,6 +18,12 @@ import {
   webcodexStateBaseDir,
   webcodexUrl,
 } from './constants.mjs';
+import {
+  diagnoseJsonSyntax,
+  isAnyJsonRepairEnabled,
+  resolveJsonRecoveryPolicy,
+  tryRepairToolEnvelope,
+} from './json-recovery.mjs';
 
 const MAX_TOOL_OUTPUT_CHARS = 24_000;
 
@@ -350,129 +356,14 @@ function hasToolEnvelopeRootKey(text) {
 }
 
 function looksLikeMalformedToolEnvelope(text) {
-  const trimmed = String(text || '').trim();
-  return /^\{\s*"gwa_mcp_call"\s*:/.test(trimmed);
+  const trimmed = String(text || '').replace(/^\uFEFF/, '').trim();
+  return /^\{\s*(?:(?:\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)\s*)*"gwa_mcp_call"\s*:/.test(trimmed);
 }
+
+export { resolveJsonRecoveryPolicy };
 
 export function isNarrowJsonRepairEnabled(env = process.env) {
-  return env?.GEMINI_WEB_ACP_NARROW_JSON_REPAIR !== '0';
-}
-
-// Narrow fail-closed structural repair for outer gwa_mcp_call envelopes:
-// ONLY strips trailing commas outside strings and closes 1-2 missing outer `}`
-// when every string and the `calls` array (`]`) are already closed. Never guesses
-// truncated strings, inner argument objects, or unclosed arrays.
-function tryRepairOuterToolEnvelope(text, { allowRepair = isNarrowJsonRepairEnabled() } = {}) {
-  if (!allowRepair || !looksLikeMalformedToolEnvelope(text)) return null;
-  const trimmed = String(text || '').trim();
-  let inString = false;
-  let escaped = false;
-  let unmatchedCloser = false;
-  let strippedTrailingCommas = 0;
-  const stack = [];
-  const cleaned = [];
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) {
-      cleaned.push(ch);
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned.push(ch);
-      continue;
-    }
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < trimmed.length && /\s/.test(trimmed[j])) j += 1;
-      if (j >= trimmed.length || trimmed[j] === '}' || trimmed[j] === ']') {
-        strippedTrailingCommas += 1;
-        continue;
-      }
-      cleaned.push(ch);
-      continue;
-    }
-    if (ch === '{' || ch === '[') {
-      stack.push(ch === '{' ? '}' : ']');
-    } else if (ch === '}' || ch === ']') {
-      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-      else unmatchedCloser = true;
-    }
-    cleaned.push(ch);
-  }
-
-  if (inString || unmatchedCloser) return null;
-  if (stack.length > 2 || stack.some((closer) => closer !== '}')) return null;
-  if (stack.length === 0 && strippedTrailingCommas === 0) return null;
-
-  const candidate = cleaned.join('') + '}'.repeat(stack.length);
-  try {
-    const parsed = JSON.parse(candidate);
-    if (!isPlainObject(parsed) || !Object.hasOwn(parsed, TOOL_CALL_ENVELOPE_KEY)) return null;
-    if (!readToolCallEnvelope(parsed)) return null;
-    return {
-      rawObj: parsed,
-      repair: {
-        appendedBraces: stack.length,
-        strippedTrailingCommas,
-        bodyChars: trimmed.length,
-      },
-    };
-  } catch {
-    return null;
-  }
-}
-
-function diagnoseMalformedJsonEnvelope(text) {
-  const trimmed = String(text || '').trim();
-  let parseError = 'invalid JSON';
-  try {
-    JSON.parse(trimmed);
-    parseError = 'non-object JSON value';
-  } catch (err) {
-    parseError = String(err?.message || err || 'invalid JSON').replace(/\s+/g, ' ').trim().slice(0, 180);
-  }
-
-  let inString = false;
-  let escaped = false;
-  const stack = [];
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === '{' || ch === '[') {
-      stack.push(ch === '{' ? '}' : ']');
-    } else if (ch === '}' || ch === ']') {
-      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-    }
-  }
-
-  const details = [`payload=${trimmed.length} chars`, `parse error: ${parseError}`];
-  if (inString) details.push('unterminated string literal');
-  if (stack.length > 0) {
-    const missingClosers = [...stack].reverse().join('');
-    details.push(`missing ${stack.length} closing bracket${stack.length === 1 ? '' : 's'} ("${missingClosers}") at end`);
-  }
-
-  const tailPreview = trimmed.slice(-160).replace(/\r?\n/g, '\\n');
-  return {
-    bodyChars: trimmed.length,
-    parseError,
-    unterminatedString: inString,
-    missingClosers: [...stack].reverse().join(''),
-    tailPreview,
-    reason: `Malformed or truncated JSON in "${TOOL_CALL_ENVELOPE_KEY}" tool-call block (${details.join('; ')}); emit one complete valid JSON object echoing the active prompt nonce.`,
-  };
+  return isAnyJsonRepairEnabled(resolveJsonRecoveryPolicy(env));
 }
 
 function isEnvelopeCandidateBody(text) {
@@ -648,7 +539,19 @@ function scanCandidateSpans(markdownText) {
   return all;
 }
 
-function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], requireTools = false, allowRepair = isNarrowJsonRepairEnabled() } = {}) {
+function evaluateLoopbackToolEnvelope(markdownText, {
+  nonce,
+  tools = [],
+  requireTools = false,
+  allowRepair,
+  jsonPolicy,
+  isReadOnlyTool = null,
+  env = process.env,
+} = {}) {
+  const effectivePolicy = jsonPolicy || resolveJsonRecoveryPolicy(
+    env,
+    allowRepair === undefined ? {} : { allowRepair },
+  );
   const allowedNonces = new Set(
     (Array.isArray(nonce) ? nonce : [nonce])
       .filter((item) => typeof item === 'string' && item.trim())
@@ -663,13 +566,31 @@ function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], require
     return { status: 'none', calls: [], reason: null, repairs: [] };
   }
 
-  let state = { status: 'none', calls: [], reason: null, bodyChars: 0, tailPreview: '', repairs: [] };
+  let state = {
+    status: 'none',
+    calls: [],
+    reason: null,
+    bodyChars: 0,
+    tailPreview: '',
+    code: '',
+    line: 0,
+    col: 0,
+    path: '',
+    codeFrame: '',
+    fixHint: '',
+    repairs: [],
+  };
 
   for (const { body } of scanCandidateSpans(markdownText)) {
     let rawObj = parseRawJsonObject(body);
     let repairMeta = null;
     if (!rawObj) {
-      const repaired = tryRepairOuterToolEnvelope(body, { allowRepair });
+      const repaired = tryRepairToolEnvelope(body, {
+        policy: effectivePolicy,
+        looksLikeEnvelope: looksLikeMalformedToolEnvelope,
+        readEnvelope: readToolCallEnvelope,
+        isReadOnlyTool,
+      });
       if (repaired) {
         rawObj = repaired.rawObj;
         repairMeta = repaired.repair;
@@ -677,13 +598,22 @@ function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], require
     }
     if (!rawObj) {
       if (looksLikeMalformedToolEnvelope(body)) {
-        const diag = diagnoseMalformedJsonEnvelope(body);
+        const diag = diagnoseJsonSyntax(body, {
+          envelopeKey: TOOL_CALL_ENVELOPE_KEY,
+          windowChars: effectivePolicy.codeFrameWindowChars,
+        });
         state = {
           status: 'invalid',
           calls: [],
           reason: diag.reason,
           bodyChars: diag.bodyChars,
           tailPreview: diag.tailPreview,
+          code: diag.code,
+          line: diag.line,
+          col: diag.col,
+          path: diag.path,
+          codeFrame: diag.codeFrame,
+          fixHint: diag.fixHint,
           repairs: [],
         };
       }
@@ -763,30 +693,65 @@ function evaluateLoopbackToolEnvelope(markdownText, { nonce, tools = [], require
 // Accepts only the strict `gwa_mcp_call` envelope with a matching prompt nonce and admitted tool name.
 // Argument field semantics remain owned by WebCodex's canonical Rust ToolCall parser on 127.0.0.1
 // (WebCodex cli.rs tools/list schemas are reduced presentation subsets, not argument validators).
-export function parseLoopbackToolCallsWithMeta(markdownText, { nonce, tools = [], allowRepair = isNarrowJsonRepairEnabled() } = {}) {
-  const evaluated = evaluateLoopbackToolEnvelope(markdownText, { nonce, tools, requireTools: true, allowRepair });
+export function parseLoopbackToolCallsWithMeta(markdownText, {
+  nonce,
+  tools = [],
+  allowRepair,
+  jsonPolicy,
+  isReadOnlyTool = null,
+  env = process.env,
+} = {}) {
+  const evaluated = evaluateLoopbackToolEnvelope(markdownText, {
+    nonce,
+    tools,
+    requireTools: true,
+    allowRepair,
+    jsonPolicy,
+    isReadOnlyTool,
+    env,
+  });
   if (evaluated.status !== 'valid') return { calls: [], repairs: [] };
   return { calls: evaluated.calls, repairs: evaluated.repairs || [] };
 }
 
-export function parseLoopbackToolCalls(markdownText, { nonce, tools = [], allowRepair = isNarrowJsonRepairEnabled() } = {}) {
-  return parseLoopbackToolCallsWithMeta(markdownText, { nonce, tools, allowRepair }).calls;
+export function parseLoopbackToolCalls(markdownText, opts = {}) {
+  return parseLoopbackToolCallsWithMeta(markdownText, opts).calls;
 }
 
 // Returns a diagnostic reason ONLY when an actual `gwa_mcp_call` block remained invalid at the end
 // of causal evaluation (never triggers on normal prose or after a valid-nonce self-correction).
-export function inspectInvalidToolEnvelopeDetail(markdownText, { nonce, tools = [], allowRepair = isNarrowJsonRepairEnabled() } = {}) {
-  const evaluated = evaluateLoopbackToolEnvelope(markdownText, { nonce, tools, requireTools: false, allowRepair });
+export function inspectInvalidToolEnvelopeDetail(markdownText, {
+  nonce,
+  tools = [],
+  allowRepair,
+  jsonPolicy,
+  isReadOnlyTool = null,
+  env = process.env,
+} = {}) {
+  const evaluated = evaluateLoopbackToolEnvelope(markdownText, {
+    nonce,
+    tools,
+    requireTools: false,
+    allowRepair,
+    jsonPolicy,
+    isReadOnlyTool,
+    env,
+  });
   if (evaluated.status !== 'invalid') return null;
   return {
     reason: evaluated.reason,
     bodyChars: Number(evaluated.bodyChars || 0),
     tailPreview: String(evaluated.tailPreview || ''),
+    ...(evaluated.code ? { code: evaluated.code } : {}),
+    ...(evaluated.line ? { line: evaluated.line, col: evaluated.col } : {}),
+    ...(evaluated.path ? { path: evaluated.path } : {}),
+    ...(evaluated.codeFrame ? { codeFrame: evaluated.codeFrame } : {}),
+    ...(evaluated.fixHint ? { fixHint: evaluated.fixHint } : {}),
   };
 }
 
-export function inspectInvalidToolEnvelope(markdownText, { nonce, tools = [], allowRepair = isNarrowJsonRepairEnabled() } = {}) {
-  return inspectInvalidToolEnvelopeDetail(markdownText, { nonce, tools, allowRepair })?.reason || null;
+export function inspectInvalidToolEnvelope(markdownText, opts = {}) {
+  return inspectInvalidToolEnvelopeDetail(markdownText, opts)?.reason || null;
 }
 
 // Strips tool-call envelopes (including aborted `{"gwa_mcp_call":...` drafts and unclosed trailing

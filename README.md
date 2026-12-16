@@ -159,6 +159,7 @@ src/
   ws-hub.mjs                 零依赖 Node 24 RFC 6455 WebSocket 服务端 (/ws/extension)
   store.mjs                  node:sqlite 多会话并发状态库（含 compaction 摘要与单事务 session/fork）
   builtin-tools.mjs          内置零依赖 Node 24 工作区回退工具、ask_user 表单校验与 update_plan 规范化
+  json-recovery.mjs          零依赖三段式工具 JSON 恢复引擎（Tier A/B/C 分级策略 + 精确 line:col/JSONPath/代码框诊断器）
   webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离 + CommonMark 行首围栏与中途 nonce 纠错恢复
   mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
   harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、10步/90K 五段式换页、宿主 XML 去重与权限映射
@@ -174,6 +175,7 @@ test/
   counterexamples-regression.test.mjs
   extension-dom-engine.test.mjs
   harness-hardening.test.mjs
+  json-recovery.test.mjs
   mcp-stdio.test.mjs
   ws-multitab.test.mjs
   contracts/
@@ -288,6 +290,9 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS` | `90000` | 单个网页标签页累计往返字符触发五段式主动换页的阈值 |
 | `GEMINI_WEB_ACP_MAX_CONTEXT_ROLLOVERS` | `3` | 单轮任务内允许的最大自动换页接力次数 |
 | `GEMINI_WEB_ACP_LAUNCHD_LABEL` | `com.local.gemini-web-acp.daemon` | `status` 与 `restart-daemon` 识别的 macOS LaunchAgent 标签名 |
+| `GEMINI_WEB_ACP_JSON_POLICY` | `safe-tail` | 工具调用 JSON 信封恢复策略：`safe-tail`（仅修 Tier A 安全尾部）、`strict`（零自动修复，全部附带代码框报错提示 AI 重发）、`readonly-relaxed`（纯只读调用开放 Tier B 注释/Python 字面量修复，含写工具自动降级回报错提示） |
+| `GEMINI_WEB_ACP_JSON_REPAIR_CATEGORIES` | 随策略派生 | 细粒度自动修复白名单（逗号分隔 `trailingComma,missingOuterBrace,bomAndControlWs,commentsOutsideStrings,pythonLiterals` 或 `none`；Tier C 永久锁定报错提示） |
+| `GEMINI_WEB_ACP_JSON_MAX_HINTS` | `2` | 单步 ReAct 附带 `[JSON Syntax Location]` 精确报错提示要求 AI 自修的最大次数（`0..5`） |
 
 ## 安全护栏与保留回退开关
 
@@ -298,4 +303,5 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | 真实 `ERR_QUOTA_LIMIT` 事件熔断 | 正常请求 0ms 额外延迟；仅当浏览器收到真实 `ERR_QUOTA_LIMIT` / `QUOTA_NOTICE` 时熔断 `60000ms`（或解析 `resetAt`），后续请求秒级返回 `429` 不再盲敲网页，收到 `TURN_DONE` 或到期自动恢复 | `GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS=0` 关闭熔断器 |
 | `allow-always` 与 `auto-edit` 细粒度范围及软链边界 | `allow-always` 仅按无元字符安全子命令（如 `cmd:git:status`、`cmd:npm:test`）或 `realpathSync.native` 工作区根目录内纯 `edit` 缓存，永不缓存 `delete`、`openWorldHint: true` 或解释器/破坏性命令；`--approval-mode auto-edit` 强制校验根目录包含并拦截 `delete` / `move` | `GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0` 恢复按 `${source}:${name}` 工具名缓存与旧版 `auto-edit` 范围 |
 | Google 原生确认卡片（`remy-confirmation-card-v2`）人工聚焦确认 | 默认不向网页发送合成点击（防止宿主 `full-access` 模式 1ms 静默代点原生安全卡），收到 `APPROVAL_REQUEST` 时推送 `in_progress` 提示并通过 `FOCUS_TAB` + `focusManagedWindow` 切出目标页签由人工真实点击，卡片消失后自动标记 `completed` | `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1` 恢复 `session/request_permission -> APPROVE_CARD / REJECT_CARD` 宿主代点 |
+| 工具调用 JSON 信封分级修复与诊断提示 | 默认 `safe-tail` 仅自动修复不改写语义的 Tier A 尾部/外围噪声（尾随逗号、外层缺 `}`、BOM/控制空白），字符串内部破坏（Tier C）与含写工具的 Tier B 一律 Fail-Closed 并向 AI 返回 `line:col` + JSONPath + `^` 代码框提示重试 | `GEMINI_WEB_ACP_JSON_POLICY=strict`（或旧开关 `GEMINI_WEB_ACP_NARROW_JSON_REPAIR=0`）关闭全部自动修复，全部交由 AI 按报错提示重发 |
 
