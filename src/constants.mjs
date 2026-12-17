@@ -10,7 +10,9 @@ export const ORCA_COMPAT_CLI_VERSION = '0.68.0';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export const DEFAULT_PORT = 18769;
+export const DEFAULT_NATIVE_MCP_PORT = 18770;
 export const DEFAULT_WEBCODEX_PORT = 3006;
+export const VALID_TOOL_TRANSPORTS = Object.freeze(['auto', 'loopback', 'native', 'none']);
 
 // Ordered timeout hierarchy invariant: toolCall < wsRpc < turnTotal
 export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 120_000;
@@ -384,9 +386,38 @@ export function webcodexAuthHeader(env = process.env) {
   return /^bearer\s+/i.test(raw) ? raw : `Bearer ${raw}`;
 }
 
+export function nativeMcpPort(env = process.env) {
+  const raw = Number(env.GEMINI_WEB_ACP_NATIVE_MCP_PORT || DEFAULT_NATIVE_MCP_PORT);
+  return Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : DEFAULT_NATIVE_MCP_PORT;
+}
+
+export function nativeMcpEnabled(env = process.env) {
+  const parsed = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_NATIVE_MCP);
+  return parsed !== null ? parsed : true;
+}
+
+export function nativeMcpSecretPath(env = process.env) {
+  return join(stateDir(env), 'native-mcp-secret.txt');
+}
+
+export function ensureNativeMcpSecret(file = nativeMcpSecretPath()) {
+  ensureStateDir(dirname(file));
+  if (existsSync(file)) {
+    const current = readFileSync(file, 'utf8').trim();
+    if (current.length >= 32) {
+      try { chmodSync(file, 0o600); } catch {}
+      return current;
+    }
+  }
+  const secret = `nmcp_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  writeFileSync(file, `${secret}\n`, { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch {}
+  return secret;
+}
+
 export function defaultToolTransport(env = process.env) {
   const raw = (env.GEMINI_WEB_ACP_TOOL_TRANSPORT || 'loopback').trim().toLowerCase();
-  if (raw === 'native' || raw === 'none') return raw;
+  if (raw === 'auto' || raw === 'native' || raw === 'none') return raw;
   return 'loopback';
 }
 

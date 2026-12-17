@@ -1,0 +1,274 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { isPlainObject } from './constants.mjs';
+
+const MAC_APP_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+
+export function locateTailscaleCli(env = process.env, {
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const explicit = typeof env?.GEMINI_WEB_ACP_TAILSCALE_BIN === 'string'
+    ? env.GEMINI_WEB_ACP_TAILSCALE_BIN.trim()
+    : '';
+  if (explicit && existsSyncImpl(explicit)) {
+    return resolve(explicit);
+  }
+
+  const whichRes = spawnSyncImpl('which', ['tailscale'], { encoding: 'utf8', env });
+  if (whichRes?.status === 0 && typeof whichRes.stdout === 'string' && whichRes.stdout.trim()) {
+    const first = whichRes.stdout.trim().split(/\r?\n/)[0].trim();
+    if (first) return first;
+  }
+
+  const candidates = [
+    ...(platform === 'darwin' ? [MAC_APP_TAILSCALE_BIN] : []),
+    '/opt/homebrew/bin/tailscale',
+    '/usr/local/bin/tailscale',
+    '/usr/bin/tailscale',
+  ];
+  for (const candidate of candidates) {
+    if (existsSyncImpl(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function parseTailscaleDnsName(statusPayload) {
+  if (!isPlainObject(statusPayload)) return null;
+  const rawDns = typeof statusPayload?.Self?.DNSName === 'string'
+    ? statusPayload.Self.DNSName.trim().replace(/\.+$/, '')
+    : '';
+  return rawDns || null;
+}
+
+export function isFunnelForwardingToPort(funnelPayload, gatewayPort) {
+  if (!isPlainObject(funnelPayload)) return false;
+  const portStr = String(gatewayPort);
+  const allowFunnel = isPlainObject(funnelPayload.AllowFunnel) ? funnelPayload.AllowFunnel : {};
+  const hasEnabledHost = Object.values(allowFunnel).some((enabled) => enabled === true);
+  if (!hasEnabledHost) return false;
+
+  const web = isPlainObject(funnelPayload.Web) ? funnelPayload.Web : {};
+  for (const hostCfg of Object.values(web)) {
+    const handlers = isPlainObject(hostCfg?.Handlers) ? hostCfg.Handlers : {};
+    for (const handler of Object.values(handlers)) {
+      const proxy = String(handler?.Proxy || '').trim();
+      if (
+        proxy.endsWith(`:${portStr}`) ||
+        proxy.includes(`:${portStr}/`)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function safeParseJson(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeExplicitPublicMcpUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+      return null;
+    }
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/mcp';
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function getTunnelStatus({
+  gatewayPort,
+  env = process.env,
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const explicitPublicUrl = normalizeExplicitPublicMcpUrl(env?.GEMINI_WEB_ACP_PUBLIC_MCP_URL);
+  const cliPath = locateTailscaleCli(env, { platform, existsSyncImpl, spawnSyncImpl });
+
+  if (!cliPath) {
+    return {
+      installed: false,
+      cliPath: null,
+      backendState: explicitPublicUrl ? 'custom_url' : 'not_installed',
+      dnsName: null,
+      funnelActive: Boolean(explicitPublicUrl),
+      provider: explicitPublicUrl ? 'custom' : 'none',
+      publicBaseUrl: explicitPublicUrl ? explicitPublicUrl.replace(/\/mcp\/?$/, '') : null,
+      publicMcpUrl: explicitPublicUrl,
+      gatewayPort,
+    };
+  }
+
+  const stRes = spawnSyncImpl(cliPath, ['status', '--json'], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    env,
+  });
+  const stJson = safeParseJson(stRes?.stdout);
+  const backendState = typeof stJson?.BackendState === 'string'
+    ? stJson.BackendState
+    : (stRes?.status === 0 ? 'Running' : 'Offline');
+  const dnsName = parseTailscaleDnsName(stJson);
+
+  let funnelActive = false;
+  if (backendState === 'Running') {
+    const fnRes = spawnSyncImpl(cliPath, ['funnel', 'status', '--json'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      env,
+    });
+    const fnJson = safeParseJson(fnRes?.stdout);
+    funnelActive = isFunnelForwardingToPort(fnJson, gatewayPort);
+  }
+
+  const tsBaseUrl = dnsName ? ['https:', '', dnsName].join('/') : null;
+  const tsMcpUrl = tsBaseUrl ? `${tsBaseUrl}/mcp` : null;
+  const effectiveMcpUrl = explicitPublicUrl || (funnelActive ? tsMcpUrl : tsMcpUrl);
+
+  return {
+    installed: true,
+    cliPath,
+    backendState,
+    dnsName,
+    funnelActive: Boolean(funnelActive || explicitPublicUrl),
+    tailscaleFunnelActive: funnelActive,
+    provider: explicitPublicUrl ? 'custom' : 'tailscale',
+    publicBaseUrl: explicitPublicUrl
+      ? explicitPublicUrl.replace(/\/mcp\/?$/, '')
+      : tsBaseUrl,
+    publicMcpUrl: effectiveMcpUrl,
+    gatewayPort,
+  };
+}
+
+export function enableTailscaleFunnel({
+  gatewayPort,
+  env = process.env,
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const cliPath = locateTailscaleCli(env, { platform, existsSyncImpl, spawnSyncImpl });
+  if (!cliPath) {
+    return {
+      ok: false,
+      code: 'ERR_TAILSCALE_NOT_FOUND',
+      detail: 'Tailscale CLI was not found. Install Tailscale (macOS App / Homebrew / Linux package) or set GEMINI_WEB_ACP_PUBLIC_MCP_URL for a custom HTTPS tunnel.',
+    };
+  }
+
+  let runRes = spawnSyncImpl(cliPath, ['funnel', '--bg', '--yes', String(gatewayPort)], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    env,
+  });
+  if (runRes?.status !== 0 && /unknown flag|flag provided but not defined/i.test(String(runRes?.stderr || ''))) {
+    runRes = spawnSyncImpl(cliPath, ['funnel', '--bg', String(gatewayPort)], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env,
+    });
+  }
+
+  const combinedOut = [runRes?.stdout, runRes?.stderr].filter(Boolean).join('\n').trim();
+  if (runRes?.status !== 0) {
+    return {
+      ok: false,
+      code: 'ERR_TAILSCALE_FUNNEL_FAILED',
+      detail: combinedOut || `tailscale funnel exited with status ${runRes?.status ?? 'unknown'}`,
+    };
+  }
+
+  const status = getTunnelStatus({ gatewayPort, env, platform, existsSyncImpl, spawnSyncImpl });
+  return {
+    ok: true,
+    cliPath,
+    output: combinedOut,
+    status,
+  };
+}
+
+export function disableTailscaleFunnel({
+  gatewayPort,
+  env = process.env,
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const cliPath = locateTailscaleCli(env, { platform, existsSyncImpl, spawnSyncImpl });
+  if (!cliPath) {
+    return {
+      ok: false,
+      code: 'ERR_TAILSCALE_NOT_FOUND',
+      detail: 'Tailscale CLI was not found.',
+    };
+  }
+
+  let runRes = spawnSyncImpl(cliPath, ['funnel', '--https=443', 'off'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    env,
+  });
+  if (runRes?.status !== 0) {
+    runRes = spawnSyncImpl(cliPath, ['funnel', 'reset'], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      env,
+    });
+  }
+  const combinedOut = [runRes?.stdout, runRes?.stderr].filter(Boolean).join('\n').trim();
+  if (runRes?.status !== 0) {
+    return {
+      ok: false,
+      code: 'ERR_TAILSCALE_FUNNEL_OFF_FAILED',
+      detail: combinedOut || `tailscale funnel off exited with status ${runRes?.status ?? 'unknown'}`,
+    };
+  }
+  const status = getTunnelStatus({ gatewayPort, env, platform, existsSyncImpl, spawnSyncImpl });
+  return {
+    ok: true,
+    cliPath,
+    output: combinedOut,
+    status,
+  };
+}
+
+export function formatTunnelSetupGuide({
+  status,
+  gatewayPort,
+  chipAppName = 'WebCodex',
+  secretFile = '',
+} = {}) {
+  const mcpUrl = status?.publicMcpUrl || `<your-https-tunnel>/mcp`;
+  const lines = [
+    `Isolated Native MCP Gateway: 127.0.0.1:${gatewayPort} (zero /internal/* routes exposed)`,
+    `Tunnel Status: ${status?.funnelActive ? 'ACTIVE' : 'INACTIVE'} (${status?.provider || 'none'}${status?.backendState ? `, state=${status.backendState}` : ''})`,
+    `Public Streamable HTTP MCP URL: ${mcpUrl}`,
+    ...(secretFile ? [`OAuth / Bearer Passcode File: ${secretFile} (mode 0600)`] : []),
+    '',
+    'Bind once in Gemini Web Custom Apps:',
+    `  1. Open Gemini Web Apps settings -> Add Custom MCP App ("${chipAppName}")`,
+    `  2. Enter Server URL: ${mcpUrl}`,
+    '  3. Complete the OAuth 2.1 PKCE consent prompt using the passcode in the file above',
+    '  4. Use `/transport auto` (auto-switches to native MCP in Task mode when tunnel is online, falls back to loopback WebCodex when offline).',
+  ];
+  return lines.join('\n');
+}

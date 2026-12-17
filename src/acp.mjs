@@ -70,8 +70,8 @@ export const AVAILABLE_SLASH_COMMANDS = Object.freeze([
   },
   {
     name: 'transport',
-    description: 'Switch session tool transport between loopback (127.0.0.1 WebCodex), native (@CustomApp), or none',
-    input: { hint: 'loopback | native | none' },
+    description: 'Switch session tool transport between auto (Tailscale/HTTPS native -> loopback fallback), loopback (127.0.0.1 WebCodex), native (@CustomApp), or none',
+    input: { hint: 'auto | loopback | native | none' },
   },
 ]);
 
@@ -428,6 +428,7 @@ function formatHealthReport(health) {
   const ws = health?.ws || {};
   const br = health?.browser || {};
   const wc = health?.webcodex || {};
+  const nm = health?.nativeMcp || null;
   const qc = health?.quotaCircuit || {};
   return [
     `### ${PACKAGE_NAME} v${health?.version || PACKAGE_VERSION}`,
@@ -435,6 +436,9 @@ function formatHealthReport(health) {
     `- **Extension WebSocket**: ${ws.online ? `connected (${ws.extension?.managedTabs?.length ?? 0} managed tab(s))` : 'offline (run `gemini-web-acp launch-browser`)'}`,
     `- **Managed Browser**: ${br.running ? `running (PID ${br.pid}, profile \`${br.profileDir}\`)` : 'not running'}`,
     `- **Loopback WebCodex MCP**: ${wc.connected ? `connected at \`${wc.url}\` (${wc.toolCount} tools)` : `not connected (\`${wc.url || '127.0.0.1:3006'}\`)`}`,
+    ...(nm
+      ? [`- **Isolated Native MCP Gateway**: ${nm.listening ? `listening on \`127.0.0.1:${nm.port}\`` : `configured on \`127.0.0.1:${nm.port}\``}${nm.tunnel?.funnelActive ? ` · HTTPS tunnel active (\`${nm.tunnel.publicMcpUrl}\`)` : ' · HTTPS tunnel offline (run `gemini-web-acp tunnel up`)'}`]
+      : []),
     `- **Concurrent Active Sessions**: ${health?.activeSessionsCount ?? 0}`,
     ...(qc.active ? [`- **Quota Circuit Breaker**: active${qc.resetAt ? ` (resets ${qc.resetAt})` : ''} — ${qc.detail || 'usage limit active'}`] : []),
   ].join('\n');
@@ -922,10 +926,10 @@ export function createAcpHandler({
 
     if (cmd === 'transport') {
       if (!argText) {
-        return `Current session tool transport: \`${session.toolTransport}\` (options: \`loopback\`, \`native\`, \`none\`).`;
+        return `Current session tool transport: \`${session.toolTransport}\` (options: \`auto\`, \`loopback\`, \`native\`, \`none\`).`;
       }
-      if (!['loopback', 'native', 'none'].includes(argText)) {
-        throw new AcpRpcError(-32602, '/transport accepts loopback, native, or none.');
+      if (!['auto', 'loopback', 'native', 'none'].includes(argText)) {
+        throw new AcpRpcError(-32602, '/transport accepts auto, loopback, native, or none.');
       }
       session.toolTransport = argText;
       if (session.persisted) {

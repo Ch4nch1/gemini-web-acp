@@ -18,11 +18,15 @@ import {
   connectWaitMs as resolveConnectWaitMs,
   dbPath,
   defaultToolTransport,
+  ensureNativeMcpSecret,
   ensureStateDir,
   ensureToken,
   isAllowedLoopbackOrigin,
   isPlainObject,
   maxReactSteps as resolveMaxReactSteps,
+  nativeMcpEnabled,
+  nativeMcpPort as resolveNativeMcpPort,
+  nativeMcpSecretPath,
   normalizeConversationTitle,
   normalizeConversationUrl,
   openWorldHitlRequired,
@@ -43,6 +47,8 @@ import {
   writeDaemonPreferences,
   wsExtensionUrl,
 } from './constants.mjs';
+import { createNativeMcpGateway } from './native-mcp-gateway.mjs';
+import { getTunnelStatus } from './tailscale-funnel.mjs';
 import {
   AutoBootstrapTracker,
   isAutoBootstrapEnabled,
@@ -176,6 +182,8 @@ export class WebTaskCoordinator {
     browser = null,
     env = process.env,
     sessionMcp,
+    nativeMcpGateway = null,
+    tunnelStatusProvider = null,
     defaultTransport = defaultToolTransport(env),
     nativeChipAppName = env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
@@ -204,6 +212,10 @@ export class WebTaskCoordinator {
     this.browser = browser;
     this.env = env;
     this.sessionMcp = sessionMcp || new SessionMcpRegistry({ log });
+    this.nativeMcpGateway = nativeMcpGateway;
+    this.tunnelStatusProvider = tunnelStatusProvider;
+    this.cachedTunnelStatus = null;
+    this.cachedTunnelStatusAt = 0;
     this.autoBootstrap = new AutoBootstrapTracker();
     this.autoBootstrapEnabled = isAutoBootstrapEnabled(env);
     this.defaultTransport = defaultTransport;
@@ -1385,12 +1397,59 @@ export class WebTaskCoordinator {
     }
   }
 
+  getTunnelStatus({ force = false } = {}) {
+    const ts = this.now();
+    if (!force && this.cachedTunnelStatus && ts - this.cachedTunnelStatusAt < 10_000) {
+      return this.cachedTunnelStatus;
+    }
+    const gwPort = this.nativeMcpGateway?.status?.()?.port || resolveNativeMcpPort(this.env);
+    const computed = typeof this.tunnelStatusProvider === 'function'
+      ? this.tunnelStatusProvider({ gatewayPort: gwPort, env: this.env })
+      : getTunnelStatus({ gatewayPort: gwPort, env: this.env });
+    this.cachedTunnelStatus = computed;
+    this.cachedTunnelStatusAt = ts;
+    return computed;
+  }
+
+  getNativeMcpHealth() {
+    if (!this.nativeMcpGateway) {
+      return {
+        enabled: false,
+        listening: false,
+        port: resolveNativeMcpPort(this.env),
+        tunnel: null,
+      };
+    }
+    const gw = this.nativeMcpGateway.status();
+    const tunnel = this.getTunnelStatus();
+    return {
+      enabled: true,
+      ...gw,
+      readyForAuto: Boolean(
+        (gw.listening || typeof this.nativeMcpGateway.fetch === 'function')
+        && (this.nativeMcpGateway.hasAuthorizedClients() || tunnel?.funnelActive),
+      ),
+      tunnel,
+    };
+  }
+
+  resolveEffectiveTransport(configuredTransport, mode) {
+    if (!isAgenticMode(mode)) return 'none';
+    const raw = configuredTransport || this.defaultTransport || 'loopback';
+    if (raw !== 'auto') return raw;
+    if (!this.nativeMcpGateway) return 'loopback';
+    const gw = this.nativeMcpGateway.status?.() || {};
+    const tunnel = this.getTunnelStatus();
+    const gatewayReachable = Boolean(gw.listening || this.nativeMcpGateway.allowInProcessAuto === true);
+    const tunnelOrClientOnline = Boolean(this.nativeMcpGateway.hasAuthorizedClients?.() || tunnel?.funnelActive);
+    return (gatewayReachable && tunnelOrClientOnline) ? 'native' : 'loopback';
+  }
+
   async #executeTask(initialTask, slot) {
     const { task_id: taskId, session_id: sessionId } = initialTask;
     const session = sessionId ? this.store.getSession(sessionId) : null;
-    const transport = !isAgenticMode(initialTask.mode)
-      ? 'none'
-      : (session?.tool_transport || this.defaultTransport);
+    const configuredTransport = session?.tool_transport || this.defaultTransport;
+    const transport = this.resolveEffectiveTransport(configuredTransport, initialTask.mode);
     const taskBudgetMs = initialTask.timeout_ms || this.timeoutMs;
     const isFollowUp = Boolean(
       initialTask.continue_from_task_id ||
@@ -1600,6 +1659,18 @@ export class WebTaskCoordinator {
           const bottomNonceFooter = `[Active tool-call nonce for this reply: ${toolNonce} — echo this exact nonce in "gwa_mcp_call.nonce" if calling local tools]`;
           outboundPrompt = `${promptWithMarker(headerOrReminder, initialTask.marker)}\n\n${effectiveUserPrompt}\n\n${bottomNonceFooter}`;
         }
+      } else if (transport === 'native' && isAgenticMode(initialTask.mode) && this.nativeMcpGateway) {
+        this.nativeMcpGateway.registerActiveTurn({
+          taskId,
+          sessionId: sessionId || taskId,
+          cwd: taskCwd,
+          roots: taskRoots,
+          mode: initialTask.mode,
+          approvalMode: taskApprovalMode,
+          clientCapabilities: taskClientCaps,
+          generation: `${compactedThroughTaskId || session?.compacted_at || 0}:r0`,
+          signal: slot.abortController.signal,
+        });
       }
 
       this.store.transition(taskId, 'running');
@@ -2308,6 +2379,7 @@ ${diagCodeFrame}`] : []),
       const failed = this.store.transition(taskId, 'failed', { errorCode: code, errorDetail: detail });
       this.emitTaskEvent(taskId, { type: 'terminal', status: 'failed', task: failed });
     } finally {
+      this.nativeMcpGateway?.unregisterActiveTurn?.(taskId);
       this.#clearPendingPermissionsForTask(taskId);
       this.#clearPendingElicitationsForTask(taskId);
       this.taskRuntimeOptions.delete(taskId);
@@ -2498,6 +2570,7 @@ export function createDaemonServer({
         browser: browser.status(),
         preferences: effectiveCoordinator.getPreferences(),
         webcodex: wcStatus,
+        nativeMcp: effectiveCoordinator.getNativeMcpHealth(),
         quotaCircuit: effectiveCoordinator.getQuotaCircuit(),
         tasks: store.counts(),
         activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
@@ -3033,6 +3106,29 @@ export async function startDaemon(env = process.env) {
     log,
   });
 
+  let nativeGateway = null;
+  if (nativeMcpEnabled(env)) {
+    const gatewaySecret = ensureNativeMcpSecret(nativeMcpSecretPath(env));
+    nativeGateway = createNativeMcpGateway({
+      host: '127.0.0.1',
+      port: resolveNativeMcpPort(env),
+      gatewaySecret,
+      publicBaseUrl: (env.GEMINI_WEB_ACP_PUBLIC_MCP_URL || '').replace(/\/mcp\/?$/, ''),
+      webcodex,
+      sessionMcp: coordinator.sessionMcp,
+      autoBootstrap: coordinator.autoBootstrap,
+      autoBootstrapEnabled: coordinator.autoBootstrapEnabled,
+      openWorldHitl: coordinator.openWorldHitl,
+      strictPermissionGrants: coordinator.strictPermissionGrants,
+      builtinToolsEnabled: env.GEMINI_WEB_ACP_BUILTIN_TOOLS !== '0',
+      onToolEvent: (taskId, evt) => coordinator.emitTaskEvent(taskId, evt),
+      requestToolPermission: (taskId, opts) => coordinator.requestToolPermission(taskId, opts),
+      requestUserElicitation: (taskId, opts) => coordinator.requestUserElicitation(taskId, opts),
+      log,
+    });
+    coordinator.nativeMcpGateway = nativeGateway;
+  }
+
   const pidFile = join(dir, 'daemon.pid');
   let stopping = false;
   let daemon;
@@ -3042,6 +3138,7 @@ export async function startDaemon(env = process.env) {
     log({ event: 'daemon_stopping', signal, pid: process.pid });
     rmSync(pidFile, { force: true });
     coordinator.sessionMcp.closeAll();
+    await nativeGateway?.close();
     await daemon?.close();
     store.close();
     process.exit(0);
@@ -3062,6 +3159,19 @@ export async function startDaemon(env = process.env) {
   });
 
   const { port: boundPort } = await daemon.listen();
+  let boundNativeMcpPort = null;
+  if (nativeGateway) {
+    try {
+      const listened = await nativeGateway.listen();
+      boundNativeMcpPort = listened.port;
+    } catch (err) {
+      log({
+        event: 'native_mcp_gateway_bind_failed',
+        port: resolveNativeMcpPort(env),
+        detail: String(err?.message || err),
+      });
+    }
+  }
   writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
   log({
     event: 'daemon_started',
@@ -3069,6 +3179,7 @@ export async function startDaemon(env = process.env) {
     hostingMode: resolveDaemonHostingMode(env),
     dir,
     port: boundPort,
+    nativeMcpPort: boundNativeMcpPort,
     recovered,
     node: process.version,
   });
@@ -3076,5 +3187,5 @@ export async function startDaemon(env = process.env) {
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 
-  return { daemon, store, coordinator, wsHub, port: boundPort };
+  return { daemon, nativeGateway, store, coordinator, wsHub, port: boundPort, nativeMcpPort: boundNativeMcpPort };
 }

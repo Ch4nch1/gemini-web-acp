@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   roots_json TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('task', 'plan', 'chat')),
   model TEXT NOT NULL DEFAULT 'default',
-  tool_transport TEXT NOT NULL DEFAULT 'loopback' CHECK (tool_transport IN ('loopback', 'native', 'none')),
+  tool_transport TEXT NOT NULL DEFAULT 'loopback' CHECK (tool_transport IN ('auto', 'loopback', 'native', 'none')),
   attach_directory TEXT,
   conversation_url TEXT,
   conversation_id TEXT,
@@ -99,7 +99,9 @@ export class TaskStore {
   #migrateModeConstraintIfNeeded() {
     const sessMeta = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
     const taskMeta = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").get();
-    const needsSessions = Boolean(sessMeta?.sql && !sessMeta.sql.includes("'plan'"));
+    const needsSessions = Boolean(
+      sessMeta?.sql && (!sessMeta.sql.includes("'plan'") || !sessMeta.sql.includes("'auto'")),
+    );
     const needsTasks = Boolean(taskMeta?.sql && !taskMeta.sql.includes("'plan'"));
     if (!needsSessions && !needsTasks) return;
 
@@ -193,8 +195,8 @@ export class TaskStore {
     if (!VALID_MODES.has(mode)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
-    if (!['loopback', 'native', 'none'].includes(toolTransport)) {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    if (!['auto', 'loopback', 'native', 'none'].includes(toolTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be auto, loopback, native, or none.');
     }
     const resolvedAttach = attachDirectory === null
       ? null
@@ -274,8 +276,8 @@ export class TaskStore {
     if (!VALID_MODES.has(nextMode)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
-    if (!['loopback', 'native', 'none'].includes(nextTransport)) {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    if (!['auto', 'loopback', 'native', 'none'].includes(nextTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be auto, loopback, native, or none.');
     }
     if (session.turns > 0 && isAgenticMode(nextMode) !== isAgenticMode(session.mode)) {
       throw new WebAcpError('ERR_MODE_LOCKED', 'Start a new session to switch between Task/Plan and Chat mode.', 409);
@@ -358,7 +360,12 @@ export class TaskStore {
 
       if (delta.length > 0) {
         const beforeTask = beforeTaskId ? this.get(beforeTaskId) : null;
-        const baseTs = beforeTask ? beforeTask.created_at : this.now();
+        const maxRow = !beforeTask
+          ? this.db.prepare('SELECT MAX(created_at) AS max_ts FROM tasks WHERE session_id = ?').get(sessionId)
+          : null;
+        const baseTs = beforeTask
+          ? beforeTask.created_at
+          : Math.max(this.now(), Number(maxRow?.max_ts || 0));
         const insertStmt = this.db.prepare(`
           INSERT OR IGNORE INTO tasks (
             task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
@@ -449,7 +456,8 @@ export class TaskStore {
       // Replace prior session tasks when re-pulling a conversation onto this session
       this.db.prepare('DELETE FROM tasks WHERE session_id = ?').run(sessionId);
 
-      const baseTs = this.now();
+      const nowTs = this.now();
+      const baseTs = nowTs - Math.max(0, normalizedTurns.length - 1);
       const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
       const numericTabId = Number.isInteger(tabId) && tabId > 0 ? tabId : null;
       const insertStmt = this.db.prepare(`
@@ -510,7 +518,7 @@ export class TaskStore {
         meaningfulTitle,
         normalizedTurns.length,
         normalizedTurns.length,
-        baseTs + normalizedTurns.length,
+        nowTs,
         sessionId,
       );
 
@@ -680,8 +688,8 @@ export class TaskStore {
     }
     const effectiveModel = model || source?.model || 'default';
     const effectiveTransport = toolTransport || source?.tool_transport || 'loopback';
-    if (!['loopback', 'native', 'none'].includes(effectiveTransport)) {
-      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be loopback, native, or none.');
+    if (!['auto', 'loopback', 'native', 'none'].includes(effectiveTransport)) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be auto, loopback, native, or none.');
     }
     const resolvedAttach = attachDirectory === null
       ? null
@@ -887,7 +895,10 @@ export class TaskStore {
       ? normalizeRoots(effectiveRoots)
       : (effectiveDir ? normalizeRoots([effectiveDir]) : null);
     const resolvedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : null;
-    const at = this.now();
+    const sessionMaxRow = sessionId
+      ? this.db.prepare('SELECT MAX(created_at) AS max_ts FROM tasks WHERE session_id = ?').get(sessionId)
+      : null;
+    const at = Math.max(this.now(), Number(sessionMaxRow?.max_ts || 0));
 
     this.db.prepare(`
       INSERT INTO tasks (

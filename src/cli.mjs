@@ -20,9 +20,12 @@ import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
   baseUrl,
+  ensureNativeMcpSecret,
   ensureStateDir,
   ensureToken,
   launchdLabel,
+  nativeMcpPort,
+  nativeMcpSecretPath,
   port,
   readUpstreamsLock,
   resolveDaemonHostingMode,
@@ -122,6 +125,7 @@ export function classifyCliInvocation(argv) {
   if (first === 'quota') return { mode: 'quota', args: argv.slice(1) };
   if (first === 'usage') return { mode: 'usage', args: argv.slice(1) };
   if (first === 'models') return { mode: 'models', args: argv.slice(1) };
+  if (first === 'tunnel') return { mode: 'tunnel', args: argv.slice(1) };
   if (first === 'acp') {
     const passthrough = argv.slice(1);
     return { mode: 'acp', hostHint: 't3code', passthrough, approvalMode: resolveAcpApprovalMode(passthrough) };
@@ -337,6 +341,7 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
   ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token, Node-pinned launcher, & optional T3 registration
   ${PACKAGE_NAME} status                 Query daemon hostingMode, extension WS, browser profile, & WebCodex status
+  ${PACKAGE_NAME} tunnel [status|up|down] Manage Tailscale Funnel HTTPS tunnel to isolated Native MCP port (${nativeMcpPort()})
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
   ${PACKAGE_NAME} usage                  Read local task-derived usage ledger (turns, chars, steps)
@@ -642,6 +647,48 @@ if (isCliEntryPoint(process.argv[1])) {
     } catch (error) {
       console.error(formatDaemonOfflineMessage('usage', error));
       process.exitCode = 1;
+    }
+  } else if (parsed.mode === 'tunnel') {
+    const { disableTailscaleFunnel, enableTailscaleFunnel, formatTunnelSetupGuide, getTunnelStatus } = await import('./tailscale-funnel.mjs');
+    const jsonMode = Array.isArray(parsed.args) && parsed.args.includes('--json');
+    const action = (Array.isArray(parsed.args) ? parsed.args.find((a) => !a.startsWith('-')) : '') || 'status';
+    ensureStateDir();
+    const secretFile = nativeMcpSecretPath();
+    ensureNativeMcpSecret(secretFile);
+    const gwPort = nativeMcpPort();
+    const chipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex';
+    if (action === 'up' || action === 'enable') {
+      const res = enableTailscaleFunnel({ gatewayPort: gwPort });
+      if (!res.ok) {
+        if (jsonMode) console.log(JSON.stringify(res, null, 2));
+        else console.error(`[${res.code}] ${res.detail}`);
+        process.exitCode = 1;
+      } else if (jsonMode) {
+        console.log(JSON.stringify({ ...res, secretFile }, null, 2));
+      } else {
+        console.log(formatTunnelSetupGuide({ status: res.status, gatewayPort: gwPort, chipAppName, secretFile }));
+      }
+    } else if (action === 'down' || action === 'off' || action === 'disable') {
+      const res = disableTailscaleFunnel({ gatewayPort: gwPort });
+      if (!res.ok) {
+        if (jsonMode) console.log(JSON.stringify(res, null, 2));
+        else console.error(`[${res.code}] ${res.detail}`);
+        process.exitCode = 1;
+      } else if (jsonMode) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`Tailscale Funnel disabled for 127.0.0.1:${gwPort}.`);
+      }
+    } else if (action === 'status') {
+      const st = getTunnelStatus({ gatewayPort: gwPort });
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: true, status: st, secretFile }, null, 2));
+      } else {
+        console.log(formatTunnelSetupGuide({ status: st, gatewayPort: gwPort, chipAppName, secretFile }));
+      }
+    } else {
+      console.error(`Unknown tunnel subcommand: ${action} (expected status, up, or down)`);
+      process.exitCode = 2;
     }
   } else if (parsed.mode === 'unknown') {
     console.error(`Unknown argument: ${parsed.unknownArg}`);
