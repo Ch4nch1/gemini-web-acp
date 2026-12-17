@@ -1,5 +1,11 @@
 # Changelog / 版本发布说明
 
+## Unreleased
+
+- **Non-Interactive `run_shell` Environment Defaults (`src/builtin-tools.mjs`)**: bounded shell commands now inherit `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `SYSTEMD_COLOR=0`, and `TERM=dumb` defaults (unless already set in the daemon environment) so unattended ReAct steps never hang on interactive pagers or Git credential prompts.
+- **Turn Phase Watchdog — "Reply Finished, Turn Still Working" Visibility (`src/daemon.mjs`, `src/acp.mjs`, `src/constants.mjs`)**: when reply streaming goes silent mid-turn (tool batch, tab switch, rollover bookkeeping) for `GEMINI_WEB_ACP_TURN_PHASE_IDLE_MS` (default `15000`, `0` disables), the daemon emits a `turn_phase: awaiting_tools` task event with `idleMs`/`silentSinceTs`, restored to `turn_phase: streaming` on the next reply delta; the ACP layer surfaces it as an `agent_thought_chunk` status note so hosts no longer mistake a busy turn for a hang.
+- **Local Zero-Quota Usage Ledger (`src/store.mjs`, `src/daemon.mjs`, `src/host-mcp.mjs`, `src/cli.mjs`)**: derives per-window usage (`last_5h` / `today` / `last_7d` / `last_30d` / `all`) purely from persisted completed/failed tasks — turn counts, prompt/reply characters, ReAct steps, and per-model split — with no schema changes and no token estimation; exposed via `GET /internal/usage`, the new read-only `gemini_get_usage_ledger` host-MCP tool (read-only surface now 5 tools, full surface 9), and `gemini-web-acp usage` CLI.
+
 ## v0.3.0 (2026-12-16)
 
 ### 中文发布说明（Release Notes — zh-CN）

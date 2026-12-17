@@ -152,16 +152,16 @@ extension/                   Chrome MV3 扩展（100% ISOLATED world，零 MAIN 
 src/
   constants.mjs              常量、18769 端口、/mcp URL 规范化、超时层级与路径解析
   ws-hub.mjs                 零依赖 Node 24 RFC 6455 WebSocket 服务端 (/ws/extension)
-  store.mjs                  node:sqlite 多会话并发状态库（含 compaction 摘要与单事务 session/fork）
+  store.mjs                  node:sqlite 多会话并发状态库（含 compaction 摘要、单事务 session/fork 与本地用量账本聚合）
   builtin-tools.mjs          内置零依赖 Node 24 工作区回退工具、ask_user 表单校验与 update_plan 规范化
   json-recovery.mjs          零依赖三段式工具 JSON 恢复引擎（Tier A/B/C 分级策略 + 精确 line:col/JSONPath/代码框诊断器）
   webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离 + CommonMark 行首围栏与中途 nonce 纠错恢复
   mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
   harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、10步/90K 五段式换页、宿主 XML 去重与权限映射
   browser.mjs                受管独立 Chromium 启动、C++ 防遮挡冻结参数、纯谓词 PGID 归属校验与 open -g -n 后台拉起
-  daemon.mjs                 常驻协调核（多会话并发 Fiber + 流式重排防丢尾 + 触顶强制汇总 + openWorld HITL + 真实限额熔断）
+  daemon.mjs                 常驻协调核（多会话并发 Fiber + 流式重排防丢尾 + 触顶强制汇总 + openWorld HITL + 真实限额熔断 + turn_phase 步间静默看门狗）
   acp.mjs                    标准 ACP v1 服务端（Compaction + session/fork + elicitation/create + plan + EPIPE 收敛）
-  host-mcp.mjs               默认 4 工具只读观测 stdio MCP（--full 或环境变量可回退 8 工具）
+  host-mcp.mjs               默认 5 工具只读观测 stdio MCP（--full 或环境变量可回退 9 工具）
   onboarding.mjs             零依赖开箱引导（Node 24 预检、Node 锁定启动器、官方 Chrome for Testing 下载器、doctor 诊断）
   cli.mjs                    多态 CLI 入口（init / doctor / install-browser / daemon / restart-daemon / launch-browser / setup / acp / status）
 test/
@@ -290,12 +290,13 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `GEMINI_WEB_ACP_JSON_POLICY` | `safe-tail` | 工具调用 JSON 信封恢复策略：`safe-tail`（仅修 Tier A 安全尾部）、`strict`（零自动修复，全部附带代码框报错提示 AI 重发）、`readonly-relaxed`（纯只读调用开放 Tier B 注释/Python 字面量修复，含写工具自动降级回报错提示） |
 | `GEMINI_WEB_ACP_JSON_REPAIR_CATEGORIES` | 随策略派生 | 细粒度自动修复白名单（逗号分隔 `trailingComma,missingOuterBrace,bomAndControlWs,commentsOutsideStrings,pythonLiterals` 或 `none`；Tier C 永久锁定报错提示） |
 | `GEMINI_WEB_ACP_JSON_MAX_HINTS` | `2` | 单步 ReAct 附带 `[JSON Syntax Location]` 精确报错提示要求 AI 自修的最大次数（`0..5`） |
+| `GEMINI_WEB_ACP_TURN_PHASE_IDLE_MS` | `15000` | 回复输出停止流式后判定「输出已完、回合仍在等本地工具/换页」的静默阈值；超时推送 `turn_phase: awaiting_tools` 事件并在下一段输出恢复时回发 `streaming`（`0` 关闭看门狗） |
 
 ## 安全护栏与保留回退开关
 
 | 护栏边界 | 默认行为 | 保留回退开关 |
 |---|---|---|
-| `host-mcp` 无人值守边界 | 默认只读观测模式（仅暴露 `gemini_health`、`gemini_list_models`、`gemini_get_weekly_quota`、`gemini_get_result`；未挂载 ACP 审批通道的任务在 `daemon` 内对写工具一律 Fail-Closed） | `GEMINI_WEB_ACP_HOST_MCP_MODE=full` 或 `node src/cli.mjs host-mcp --full` 恢复旧版 8 工具 |
+| `host-mcp` 无人值守边界 | 默认只读观测模式（仅暴露 `gemini_health`、`gemini_list_models`、`gemini_get_weekly_quota`、`gemini_get_result`、`gemini_get_usage_ledger`；未挂载 ACP 审批通道的任务在 `daemon` 内对写工具一律 Fail-Closed） | `GEMINI_WEB_ACP_HOST_MCP_MODE=full` 或 `node src/cli.mjs host-mcp --full` 恢复旧版 9 工具 |
 | 跨 Agent 编排 `openWorldHint` 人工确认 | 保留 MCP `2025-06-18` `ToolAnnotations`；即使在 `--yolo` 下，带 `openWorldHint: true` 的非只读宿主工具（如 `delegate_task`、`schedule_task`、`create_threads`、`t3_thread_send`）仍强制弹出 ACP `session/request_permission` | `GEMINI_WEB_ACP_OPEN_WORLD_HITL=0` 恢复 `--yolo` 全量放行 |
 | 真实 `ERR_QUOTA_LIMIT` 事件熔断 | 正常请求 0ms 额外延迟；仅当浏览器收到真实 `ERR_QUOTA_LIMIT` / `QUOTA_NOTICE` 时熔断 `60000ms`（或解析 `resetAt`），后续请求秒级返回 `429` 不再盲敲网页，收到 `TURN_DONE` 或到期自动恢复 | `GEMINI_WEB_ACP_QUOTA_COOLDOWN_MS=0` 关闭熔断器 |
 | `allow-always` 与 `auto-edit` 细粒度范围及软链边界 | `allow-always` 仅按无元字符安全子命令（如 `cmd:git:status`、`cmd:npm:test`）或 `realpathSync.native` 工作区根目录内纯 `edit` 缓存，永不缓存 `delete`、`openWorldHint: true` 或解释器/破坏性命令；`--approval-mode auto-edit` 强制校验根目录包含并拦截 `delete` / `move` | `GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0` 恢复按 `${source}:${name}` 工具名缓存与旧版 `auto-edit` 范围 |

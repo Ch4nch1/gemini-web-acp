@@ -1177,11 +1177,11 @@ test('multi-worktree aggregator short-circuits WebCodex tool schema probe on fir
 
 test('host-mcp defaults to read-only observability surface and supports GEMINI_WEB_ACP_HOST_MCP_MODE=full rollback', async () => {
   const { HOST_TOOLS, READONLY_HOST_TOOLS, serveHostMcp } = await import('../src/host-mcp.mjs');
-  assert.equal(READONLY_HOST_TOOLS.length, 4);
-  assert.equal(HOST_TOOLS.length, 8);
+  assert.equal(READONLY_HOST_TOOLS.length, 5);
+  assert.equal(HOST_TOOLS.length, 9);
   assert.deepEqual(
     READONLY_HOST_TOOLS.map((t) => t.name).sort(),
-    ['gemini_get_result', 'gemini_get_weekly_quota', 'gemini_health', 'gemini_list_models'],
+    ['gemini_get_result', 'gemini_get_usage_ledger', 'gemini_get_weekly_quota', 'gemini_health', 'gemini_list_models'],
   );
 
   const mockDaemonUrl = ['http:', '', 'localhost:18769'].join('/');
@@ -1217,23 +1217,26 @@ test('host-mcp defaults to read-only observability surface and supports GEMINI_W
     }
   };
 
-  // 1) Default (readonly): lists 4 read-only tools and blocks gemini_submit_task with ERR_HOST_MCP_READONLY
+  // 1) Default (readonly): lists 5 read-only tools and blocks gemini_submit_task with ERR_HOST_MCP_READONLY
   const readonlyRes = await runMcpRpc({}, [
     { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_submit_task', arguments: { prompt: 'run unattended' } } },
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gemini_health', arguments: {} } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'gemini_get_usage_ledger', arguments: {} } },
   ]);
-  assert.equal(readonlyRes[0].result.tools.length, 4);
+  assert.equal(readonlyRes[0].result.tools.length, 5);
   assert.equal(readonlyRes[1].result.isError, true);
   assert.match(readonlyRes[1].result.content[0].text, /ERR_HOST_MCP_READONLY/);
   assert.equal(readonlyRes[2].result.isError, undefined);
+  assert.equal(readonlyRes[3].result.isError, undefined);
+  assert.match(readonlyRes[3].result.content[0].text, /gemini_get_usage_ledger|internal\/usage/);
 
-  // 2) Rollback switch GEMINI_WEB_ACP_HOST_MCP_MODE=full restores legacy 8-tool surface
+  // 2) Rollback switch GEMINI_WEB_ACP_HOST_MCP_MODE=full restores legacy 9-tool surface
   const fullRes = await runMcpRpc({ GEMINI_WEB_ACP_HOST_MCP_MODE: 'full' }, [
     { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_submit_chat', arguments: { prompt: 'hello' } } },
   ]);
-  assert.equal(fullRes[0].result.tools.length, 8);
+  assert.equal(fullRes[0].result.tools.length, 9);
   assert.equal(fullRes[1].result.isError, undefined);
 });
 

@@ -120,6 +120,7 @@ export function classifyCliInvocation(argv) {
   if (first === 'install-browser') return { mode: 'install-browser', args: argv.slice(1) };
   if (first === 'status') return { mode: 'status', args: argv.slice(1) };
   if (first === 'quota') return { mode: 'quota', args: argv.slice(1) };
+  if (first === 'usage') return { mode: 'usage', args: argv.slice(1) };
   if (first === 'models') return { mode: 'models', args: argv.slice(1) };
   if (first === 'acp') {
     const passthrough = argv.slice(1);
@@ -338,6 +339,7 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} status                 Query daemon hostingMode, extension WS, browser profile, & WebCodex status
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
+  ${PACKAGE_NAME} usage                  Read local task-derived usage ledger (turns, chars, steps)
   ${PACKAGE_NAME} --version [--json]     Report Orca-compatible version (${ORCA_COMPAT_CLI_VERSION})
 `);
 }
@@ -632,6 +634,13 @@ if (isCliEntryPoint(process.argv[1])) {
       console.log(JSON.stringify(await queryDaemonEndpoint('/internal/quota', { timeoutMs: 60_000 }), null, 2));
     } catch (error) {
       console.error(formatDaemonOfflineMessage('quota', error));
+      process.exitCode = 1;
+    }
+  } else if (parsed.mode === 'usage') {
+    try {
+      console.log(JSON.stringify(await queryDaemonEndpoint('/internal/usage', { timeoutMs: 60_000 }), null, 2));
+    } catch (error) {
+      console.error(formatDaemonOfflineMessage('usage', error));
       process.exitCode = 1;
     }
   } else if (parsed.mode === 'unknown') {

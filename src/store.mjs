@@ -13,6 +13,12 @@ import {
 
 export const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
 
+function isSameLocalCalendarDay(tsA, tsB) {
+  const a = new Date(tsA);
+  const b = new Date(tsB);
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
 const TRANSITIONS = {
   queued: new Set(['submitting', 'cancelled', 'failed']),
   submitting: new Set(['running', 'cancelled', 'failed', 'attention_required']),
@@ -421,6 +427,68 @@ export class TaskStore {
     if (!afterTaskId) return allCompleted;
     const pivotIdx = allCompleted.findIndex((t) => t.task_id === afterTaskId);
     return pivotIdx >= 0 ? allCompleted.slice(pivotIdx + 1) : allCompleted;
+  }
+
+  // Local usage ledger (zero-quota, derived purely from persisted tasks): Gemini Web exposes
+  // no token API, so turns/prompt+reply characters and ReAct steps stand in for usage volume.
+  // Windows are computed against task creation time so results stay stable under `now` overrides.
+  getUsageLedger({ nowMs = null } = {}) {
+    const at = Number.isFinite(nowMs) ? nowMs : this.now();
+    const rows = this.db.prepare(`
+      SELECT
+        task_id,
+        session_id,
+        mode,
+        model,
+        status,
+        react_steps,
+        prompt,
+        reply,
+        created_at,
+        updated_at
+      FROM tasks
+      WHERE status IN ('completed', 'failed')
+      ORDER BY created_at ASC
+    `).all();
+    const windows = [
+      ['last_5h', 5 * 3600_000],
+      ['today', 24 * 3600_000],
+      ['last_7d', 7 * 24 * 3600_000],
+      ['last_30d', 30 * 24 * 3600_000],
+      ['all', null],
+    ];
+    const emptyWindow = () => ({
+      tasks: 0,
+      completed: 0,
+      failed: 0,
+      reactSteps: 0,
+      promptChars: 0,
+      replyChars: 0,
+      byModel: {},
+    });
+    const result = { generatedAt: at, windows: {} };
+    for (const [name] of windows) result.windows[name] = emptyWindow();
+    for (const row of rows) {
+      const promptChars = typeof row.prompt === 'string' ? row.prompt.length : 0;
+      const replyChars = typeof row.reply === 'string' ? row.reply.length : 0;
+      const model = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : 'default';
+      for (const [name, spanMs] of windows) {
+        if (spanMs !== null && row.created_at < at - spanMs) continue;
+        if (name === 'today' && !isSameLocalCalendarDay(row.created_at, at)) continue;
+        const bucket = result.windows[name];
+        bucket.tasks += 1;
+        if (row.status === 'completed') bucket.completed += 1;
+        else bucket.failed += 1;
+        bucket.reactSteps += Number(row.react_steps) || 0;
+        bucket.promptChars += promptChars;
+        bucket.replyChars += replyChars;
+        const modelBucket = bucket.byModel[model] ??= { tasks: 0, promptChars: 0, replyChars: 0 };
+        modelBucket.tasks += 1;
+        modelBucket.promptChars += promptChars;
+        modelBucket.replyChars += replyChars;
+      }
+    }
+    return result;
   }
 
   recordSessionCompaction(sessionId, {

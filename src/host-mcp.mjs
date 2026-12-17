@@ -104,6 +104,12 @@ export const HOST_TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'gemini_get_usage_ledger',
+    description: 'Read the local zero-quota usage ledger derived from persisted tasks (per-window turn counts, prompt/reply characters, ReAct steps, per-model split) for this daemon.',
+    annotations: READONLY_ANNOTATIONS,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'gemini_release',
     description: 'Release an uncertain or timed-out task tracking record (legacy full mode only).',
     annotations: {
@@ -199,6 +205,7 @@ export function serveHostMcp({
     if (name === 'gemini_health') return callDaemon('GET', '/internal/health');
     if (name === 'gemini_list_models') return callDaemon('GET', `/internal/models?mode=${encodeURIComponent(args.mode || 'task')}`);
     if (name === 'gemini_get_weekly_quota') return callDaemon('GET', '/internal/quota');
+    if (name === 'gemini_get_usage_ledger') return callDaemon('GET', '/internal/usage');
     if (name === 'gemini_get_result') return callDaemon('GET', `/internal/task/${encodeURIComponent(resolveId(args))}`);
     if (name === 'gemini_submit_task' || name === 'gemini_submit_chat') {
       const prompt = args.message ?? args.prompt;
