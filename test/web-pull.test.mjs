@@ -139,7 +139,7 @@ test('DOM engine scrapeManualTurns(cleanPulledHistory) and scrapeSidebarRecentCo
   vm.runInNewContext(readFileSync(join(extensionDir(), 'content.js'), 'utf8'), domSandbox, { filename: 'content.js' });
   const dom = domSandbox.GeminiWebAcpDOM;
 
-  const cleaned = dom.scrapeManualTurns(null, { cleanPulledHistory: true });
+  const cleaned = JSON.parse(JSON.stringify(dom.scrapeManualTurns(null, { cleanPulledHistory: true })));
   assert.deepEqual(cleaned, [
     {
       prompt: 'How should we slice ADR 51 modules?',
@@ -151,14 +151,14 @@ test('DOM engine scrapeManualTurns(cleanPulledHistory) and scrapeSidebarRecentCo
     },
   ]);
 
-  const recent = dom.scrapeSidebarRecentConversations({ limit: 10 });
-  assert.deepEqual(
-    recent.map((c) => ({ id: c.conversationId, title: c.title })),
-    [
-      { id: 'conv_sidebar_one', title: 'ADR 51 Architecture Discussion' },
-      { id: 'conv_sidebar_two', title: 'Tailscale Native MCP Setup' },
-    ],
+  const recent = Array.from(
+    dom.scrapeSidebarRecentConversations({ limit: 10 }),
+    (c) => ({ id: c.conversationId, title: c.title }),
   );
+  assert.deepEqual(recent, [
+    { id: 'conv_sidebar_one', title: 'ADR 51 Architecture Discussion' },
+    { id: 'conv_sidebar_two', title: 'Tailscale Native MCP Setup' },
+  ]);
 });
 
 test('Background PULL_CONVERSATION rebinds without false TAB_CONVERSATION_DRIFT and blocks pulling a busy generating tab', async () => {
