@@ -23,7 +23,10 @@ import {
   isAllowedLoopbackOrigin,
   isPlainObject,
   maxReactSteps as resolveMaxReactSteps,
+  normalizeConversationTitle,
+  normalizeConversationUrl,
   openWorldHitlRequired,
+  parseConversationId,
   port as resolvePort,
   quotaCooldownMs as resolveQuotaCooldownMs,
   readDaemonPreferences,
@@ -851,7 +854,8 @@ export class WebTaskCoordinator {
   async syncSession(sessionId) {
     const session = this.store.getSession(sessionId);
     if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
-    if (!session.conversation_url || !session.last_marker) {
+    const hasPulledBaseline = !session.last_marker && Number(session.synced_external_count || 0) > 0;
+    if (!session.conversation_url || (!session.last_marker && !hasPulledBaseline)) {
       return {
         ok: true,
         syncedCount: 0,
@@ -863,7 +867,8 @@ export class WebTaskCoordinator {
     const res = await this.wsHub.request('SYNC_CONVERSATION', {
       sessionId,
       conversationUrl: session.conversation_url,
-      afterMarker: session.last_marker,
+      afterMarker: session.last_marker || null,
+      cleanPulledHistory: hasPulledBaseline,
     });
     const rawTurns = Array.isArray(res?.turns) ? res.turns : [];
     const { delta, session: updated } = this.store.recordExternalTurns(sessionId, rawTurns, {
@@ -874,6 +879,87 @@ export class WebTaskCoordinator {
       syncedCount: delta.length,
       turns: delta,
       windowTitle: updated?.window_title || res?.windowTitle || null,
+    };
+  }
+
+  async listRecentConversations({ limit = 20 } = {}) {
+    await this.#ensureExtensionOnline();
+    const res = await this.wsHub.request('LIST_RECENT_CONVERSATIONS', { limit });
+    const conversations = (Array.isArray(res?.conversations) ? res.conversations : []).map((item) => ({
+      ...item,
+      title: normalizeConversationTitle(item?.title) || item?.title || item?.conversationId || 'Untitled',
+    }));
+    return { ok: true, conversations };
+  }
+
+  async pullSession(sessionId, { target = '' } = {}) {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+    if (this.store.activeTaskForSession(sessionId)) {
+      throw new WebAcpError('ERR_SESSION_BUSY', 'Cannot pull a conversation while a turn is active.', 409);
+    }
+    const rawTarget = String(target || '').trim();
+    if (!rawTarget) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'Provide `current`, a Gemini Web conversation URL/ID, or a conversation title.');
+    }
+
+    await this.#ensureExtensionOnline();
+    let useActiveTab = false;
+    let conversationUrl = null;
+
+    if (/^(?:current|active)$/i.test(rawTarget)) {
+      useActiveTab = true;
+    } else {
+      conversationUrl = normalizeConversationUrl(rawTarget);
+      if (!conversationUrl && /^[a-zA-Z0-9_-]{8,64}$/.test(rawTarget) && !/^(?:list|help)$/i.test(rawTarget)) {
+        conversationUrl = normalizeConversationUrl(`/app/${rawTarget}`);
+      }
+      if (!conversationUrl) {
+        const recent = await this.listRecentConversations({ limit: 30 });
+        const needle = rawTarget.toLowerCase();
+        const exact = recent.conversations.filter((c) => String(c.title || '').toLowerCase() === needle);
+        const matches = exact.length > 0
+          ? exact
+          : recent.conversations.filter((c) => String(c.title || '').toLowerCase().includes(needle));
+        if (matches.length === 0) {
+          throw new WebAcpError(
+            'ERR_PULL_NOT_FOUND',
+            `No open tab or sidebar conversation matched "${rawTarget}". Run "/pull list" to see available conversations.`,
+            404,
+          );
+        }
+        if (matches.length > 1) {
+          const choices = matches.slice(0, 5).map((c) => `${c.title} (${c.conversationId})`).join('; ');
+          throw new WebAcpError(
+            'ERR_PULL_AMBIGUOUS',
+            `Multiple conversations matched "${rawTarget}": ${choices}. Pass an exact ID or URL.`,
+            409,
+          );
+        }
+        conversationUrl = matches[0].conversationUrl;
+      }
+    }
+
+    const pulled = await this.wsHub.request('PULL_CONVERSATION', {
+      sessionId,
+      ...(useActiveTab ? { useActiveTab: true } : { conversationUrl }),
+    });
+    const resolvedUrl = normalizeConversationUrl(pulled?.conversationUrl || conversationUrl);
+    const imported = this.store.importPulledConversation(sessionId, {
+      conversationUrl: resolvedUrl,
+      tabId: pulled?.tabId ?? null,
+      windowTitle: pulled?.windowTitle || null,
+      turns: Array.isArray(pulled?.turns) ? pulled.turns : [],
+    });
+    this.autoBootstrap.releaseSession(sessionId);
+    return {
+      ok: true,
+      importedCount: imported.turns.length,
+      turns: imported.turns,
+      conversationUrl: resolvedUrl,
+      conversationId: parseConversationId(resolvedUrl),
+      windowTitle: imported.session?.window_title || normalizeConversationTitle(pulled?.windowTitle) || null,
+      session: imported.session,
     };
   }
 
@@ -1324,7 +1410,7 @@ export class WebTaskCoordinator {
       }
 
       // Piggyback manual web turns sync before submitting follow-up turn on an already-bound tab
-      if (sessionId && isFollowUp && session?.conversation_url && session?.last_marker) {
+      if (sessionId && isFollowUp && session?.conversation_url && (session?.last_marker || Number(session?.synced_external_count || 0) > 0)) {
         try {
           const synced = await this.syncSession(sessionId);
           if (synced.turns.length > 0) {
@@ -1507,7 +1593,8 @@ export class WebTaskCoordinator {
             hostTools: hostToolNames,
             projectTargets: wcProjectTargets,
           };
-          const headerOrReminder = isFreshTabTurn
+          const needsFullToolHeader = isFreshTabTurn || !session?.first_marker;
+          const headerOrReminder = needsFullToolHeader
             ? buildLoopbackToolSystemHeader(headerOpts)
             : buildLoopbackToolReminder(headerOpts);
           const bottomNonceFooter = `[Active tool-call nonce for this reply: ${toolNonce} — echo this exact nonce in "gwa_mcp_call.nonce" if calling local tools]`;
@@ -2501,9 +2588,27 @@ export function createDaemonServer({
       return;
     }
 
+    if (pathname === '/internal/conversations/recent' && req.method === 'GET') {
+      const limit = Number(searchParams.get('limit') || 20);
+      const result = await effectiveCoordinator.listRecentConversations({ limit });
+      sendJson(res, 200, result);
+      return;
+    }
+
     const sessionSyncMatch = pathname.match(/^\/internal\/session\/([^/]+)\/sync$/);
     if (sessionSyncMatch && req.method === 'POST') {
       const result = await effectiveCoordinator.syncSession(decodeURIComponent(sessionSyncMatch[1]));
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const sessionPullMatch = pathname.match(/^\/internal\/session\/([^/]+)\/pull$/);
+    if (sessionPullMatch && req.method === 'POST') {
+      const input = JSON.parse((await readBody(req)) || '{}');
+      if (!isPlainObject(input)) throw new WebAcpError('ERR_INVALID_ARGUMENT', 'JSON object required.');
+      const result = await effectiveCoordinator.pullSession(decodeURIComponent(sessionPullMatch[1]), {
+        target: typeof input.target === 'string' ? input.target : '',
+      });
       sendJson(res, 200, result);
       return;
     }

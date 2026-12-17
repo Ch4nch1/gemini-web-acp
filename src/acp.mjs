@@ -48,6 +48,11 @@ export const AVAILABLE_SLASH_COMMANDS = Object.freeze([
     input: { hint: '[optional focus instructions]' },
   },
   {
+    name: 'pull',
+    description: 'List or import an existing Gemini Web conversation into this session to inspect and continue',
+    input: { hint: '[list | current | <conversation-url-or-id> | <title>]' },
+  },
+  {
     name: 'sync',
     description: 'Read back manual turns typed directly in the Gemini Web tab since the last ACP turn',
   },
@@ -274,6 +279,9 @@ export function createDaemonBackend({
       return request('GET', `/internal/sessions${qs}`, undefined, signal);
     },
     getSession: (sessionId, signal) => request('GET', `/internal/session/${encodeURIComponent(sessionId)}`, undefined, signal),
+    listRecentConversations: (signal) => request('GET', '/internal/conversations/recent', undefined, signal),
+    pullSession: (sessionId, payload = {}, signal) =>
+      request('POST', `/internal/session/${encodeURIComponent(sessionId)}/pull`, payload, signal),
     syncSession: (sessionId, signal) => request('POST', `/internal/session/${encodeURIComponent(sessionId)}/sync`, {}, signal),
     compactSession: (sessionId, payload = {}, signal) =>
       request('POST', `/internal/session/${encodeURIComponent(sessionId)}/compact`, payload, signal),
@@ -625,14 +633,14 @@ export function createAcpHandler({
     });
   }
 
-  function emitExternalSyncCard(sessionId, turns, { callId, windowTitle = null } = {}) {
+  function emitExternalSyncCard(sessionId, turns, { callId, windowTitle = null, verb = '已同步 Gemini Web 手动对话' } = {}) {
     if (!Array.isArray(turns) || turns.length === 0) return;
     const markdown = formatExternalTurnsMarkdown(turns);
     const cleanTitle = normalizeConversationTitle(windowTitle);
     sendNotification(sessionId, {
       sessionUpdate: 'tool_call',
       toolCallId: callId || `gemini-web-sync-${randomUUID().slice(0, 8)}`,
-      title: `已同步 Gemini Web 手动对话 (${turns.length} 轮)${cleanTitle ? ` · ${cleanTitle}` : ''}`,
+      title: `${verb} (${turns.length} 轮)${cleanTitle ? ` · ${cleanTitle}` : ''}`,
       kind: 'other',
       status: 'completed',
       content: [{ type: 'content', content: { type: 'text', text: markdown } }],
@@ -775,6 +783,62 @@ export function createAcpHandler({
         }
         throw error;
       }
+    }
+
+    if (cmd === 'pull') {
+      if (typeof backend.pullSession !== 'function') {
+        return '当前后端未启用 `/pull` 对话拉取能力。';
+      }
+      if (!argText || /^list$/i.test(argText)) {
+        const listed = await backend.listRecentConversations?.(signal);
+        const convs = Array.isArray(listed?.conversations) ? listed.conversations : [];
+        if (convs.length === 0) {
+          return '未在托管浏览器页签或侧边栏发现已打开的 Gemini Web 对话。也可直接执行 `/pull <对话URL或ID>` 导入。';
+        }
+        const lines = convs.slice(0, 15).map((c, idx) => {
+          const badges = [];
+          if (c.source === 'open_tab') badges.push(c.active ? '当前活动页签' : '已打开页签');
+          else badges.push('侧边栏最近');
+          if (c.generating) badges.push('生成中');
+          return `${idx + 1}. **${c.title}** (\`${c.conversationId}\`) — *${badges.join(' · ')}*`;
+        });
+        return [
+          '### 可拉取的 Gemini Web 对话',
+          ...lines,
+          '',
+          '用法：`/pull current`（拉取当前活动页签）、`/pull <对话ID或URL>` 或 `/pull <标题关键词>`。',
+        ].join('\n');
+      }
+
+      if (!session.persisted) {
+        const firstTurnDir = isAgenticMode(session.mode) && isRealDirectory(session.attachDirectory)
+          ? session.attachDirectory
+          : null;
+        await backend.createSession({
+          sessionId: session.sessionId,
+          cwd: session.cwd,
+          additionalDirectories: session.additionalDirectories,
+          mode: session.mode,
+          model: session.model,
+          toolTransport: session.toolTransport,
+          attachDirectory: firstTurnDir,
+          mcpServers: session.mcpServers,
+        });
+        session.persisted = true;
+      }
+
+      const pulled = await backend.pullSession(session.sessionId, { target: argText }, signal);
+      const importedTurns = Array.isArray(pulled?.turns) ? pulled.turns : [];
+      session.turns = typeof pulled?.session?.turns === 'number' ? pulled.session.turns : importedTurns.length;
+      if (importedTurns.length > 0) {
+        emitExternalSyncCard(session.sessionId, importedTurns, {
+          callId: `slash-pull-${randomUUID().slice(0, 8)}`,
+          windowTitle: pulled?.windowTitle || null,
+          verb: '已拉取 Gemini Web 对话',
+        });
+      }
+      const label = normalizeConversationTitle(pulled?.windowTitle) || pulled?.windowTitle || pulled?.conversationId || '目标对话';
+      return `已将 Gemini Web 对话 **${label}** (\`${pulled?.conversationId || ''}\`) 绑定到当前会话，共导入 **${importedTurns.length}** 轮历史记录。接下来可直接在此继续提问或调用本地工具。`;
     }
 
     if (cmd === 'sync') {
@@ -1453,6 +1517,8 @@ export function serveAcp({
     getQuota: (...args) => lazyBackend.client.getQuota?.(...args),
     listSessions: (...args) => lazyBackend.client.listSessions?.(...args),
     getSession: (...args) => lazyBackend.client.getSession?.(...args),
+    listRecentConversations: (...args) => lazyBackend.client.listRecentConversations?.(...args),
+    pullSession: (...args) => lazyBackend.client.pullSession?.(...args),
     syncSession: (...args) => lazyBackend.client.syncSession?.(...args),
     compactSession: (...args) => lazyBackend.client.compactSession?.(...args),
     forkSession: (...args) => lazyBackend.client.forkSession?.(...args),

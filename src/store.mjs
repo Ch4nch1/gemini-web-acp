@@ -417,6 +417,114 @@ export class TaskStore {
     }
   }
 
+  importPulledConversation(sessionId, {
+    conversationUrl,
+    tabId = null,
+    windowTitle = null,
+    turns = [],
+  } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'sessionId is required.');
+    }
+    const normalizedUrl = normalizeConversationUrl(conversationUrl);
+    const conversationId = normalizedUrl ? parseConversationId(normalizedUrl) : null;
+    if (!normalizedUrl || !conversationId) {
+      throw new WebAcpError('ERR_INVALID_ARGUMENT', 'A valid Gemini Web conversation URL is required.');
+    }
+    const normalizedTurns = (Array.isArray(turns) ? turns : [])
+      .filter((item) => item && typeof item === 'object' && typeof item.prompt === 'string' && item.prompt.trim())
+      .map((item) => ({
+        prompt: item.prompt.trim(),
+        reply: typeof item.reply === 'string' ? item.reply.trim() : '',
+      }));
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const session = this.getSession(sessionId);
+      if (!session) {
+        this.db.exec('ROLLBACK');
+        throw new WebAcpError('ERR_SESSION_NOT_FOUND', `Unknown session: ${sessionId}`, 404);
+      }
+
+      // Replace prior session tasks when re-pulling a conversation onto this session
+      this.db.prepare('DELETE FROM tasks WHERE session_id = ?').run(sessionId);
+
+      const baseTs = this.now();
+      const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
+      const numericTabId = Number.isInteger(tabId) && tabId > 0 ? tabId : null;
+      const insertStmt = this.db.prepare(`
+        INSERT INTO tasks (
+          task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
+          timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
+          reply, thought, error_code, error_detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, 0, 'web:pulled', ?, ?, ?, 'completed', ?, NULL, NULL, NULL, ?, ?)
+      `);
+
+      let lastTaskId = null;
+      for (let i = 0; i < normalizedTurns.length; i += 1) {
+        const item = normalizedTurns[i];
+        const hashKey = `${conversationId}:${i}:${item.prompt}`;
+        const pulledTaskId = `pull-${sessionId.slice(0, 8)}-${i + 1}-${sha256(hashKey).slice(0, 10)}`;
+        const promptHash = sha256(JSON.stringify(['web:pulled', conversationId, i, item.prompt]));
+        const ts = baseTs + i;
+        insertStmt.run(
+          pulledTaskId,
+          sessionId,
+          session.mode,
+          session.model && session.model !== 'default' ? session.model : null,
+          session.attach_directory || null,
+          normalizedUrl,
+          meaningfulTitle,
+          item.prompt,
+          promptHash,
+          session.roots_json,
+          item.reply,
+          ts,
+          ts,
+        );
+        lastTaskId = pulledTaskId;
+      }
+
+      this.db.prepare(`
+        UPDATE sessions
+        SET
+          conversation_url = ?,
+          conversation_id = ?,
+          tab_id = COALESCE(?, tab_id),
+          last_task_id = ?,
+          first_marker = NULL,
+          last_marker = NULL,
+          window_title = COALESCE(?, window_title),
+          synced_external_count = ?,
+          turns = ?,
+          compaction_summary = NULL,
+          compacted_through_task_id = NULL,
+          compacted_at = NULL,
+          updated_at = ?
+        WHERE session_id = ?
+      `).run(
+        normalizedUrl,
+        conversationId,
+        numericTabId,
+        lastTaskId,
+        meaningfulTitle,
+        normalizedTurns.length,
+        normalizedTurns.length,
+        baseTs + normalizedTurns.length,
+        sessionId,
+      );
+
+      this.db.exec('COMMIT');
+      return {
+        turns: normalizedTurns,
+        session: this.getSession(sessionId),
+      };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   deleteSession(sessionId) {
     this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
   }

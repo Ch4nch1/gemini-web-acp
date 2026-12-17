@@ -660,7 +660,7 @@
     return { clean: false, dom: lastDom };
   }
 
-  async function ensureSessionTab({ sessionId, conversationUrl, newChat = false, blankTimeoutMs = 4500 }) {
+  async function ensureSessionTab({ sessionId, conversationUrl, newChat = false, rebind = false, blankTimeoutMs = 4500 }) {
     if (!sessionId) throw new Error('sessionId is required.');
     const appHomeUrl = 'https://gemini.google.com/app';
     const desiredUrl = (!newChat && conversationUrl) ? conversationUrl : appHomeUrl;
@@ -700,7 +700,7 @@
 
           const expectedId = boundConversationId(existing);
           const liveId = parseConversationId(liveTab.url);
-          if (expectedId && liveId && liveId !== expectedId && !existing.allowUrlMigration) {
+          if (!rebind && expectedId && liveId && liveId !== expectedId && !existing.allowUrlMigration) {
             const drift = noteTabConversationDrift(liveTab.id, existing, liveTab.url, liveTab.title);
             const err = new Error(
               `Managed tab ${liveTab.id} left conversation ${expectedId} for ${liveId}; refusing to reuse it.`,
@@ -711,8 +711,11 @@
           }
 
           if (conversationUrl && parseConversationId(liveTab.url) !== parseConversationId(conversationUrl)) {
+            // Pre-commit explicit rebind before navigation so tabs.onUpdated does not emit false drift
+            existing.conversationUrl = conversationUrl;
             await navigateTabQuietly(liveTab, conversationUrl);
             await waitForTabComplete(liveTab.id);
+          } else if (rebind && conversationUrl) {
             existing.conversationUrl = conversationUrl;
           } else if (!newChat && !conversationUrl && parseConversationId(liveTab.url)) {
             await navigateTabQuietly(liveTab, appHomeUrl);
@@ -982,8 +985,128 @@
         const res = await sendTabMessageWithRetry(rec.tabId, {
           type: 'GWA_SYNC_TURNS',
           afterMarker: payload.afterMarker || null,
+          cleanPulledHistory: Boolean(payload.cleanPulledHistory),
         });
         replyOk(res);
+        return;
+      }
+
+      if (command === 'LIST_RECENT_CONVERSATIONS') {
+        const limit = Math.max(1, Math.min(Number(payload.limit) || 20, 50));
+        const merged = [];
+        const seen = new Set();
+        let probeTabId = null;
+
+        const allTabs = (await chrome.tabs.query({})) || [];
+        const sortedTabs = [...allTabs].sort((a, b) => Number(Boolean(b?.active)) - Number(Boolean(a?.active)));
+        for (const tab of sortedTabs) {
+          const url = tab?.url || '';
+          if (!url.includes('gemini.google.com/')) continue;
+          if (!probeTabId && Number.isInteger(tab?.id)) {
+            const ownerSid = tabSessions.get(tab.id);
+            const ownerRec = ownerSid ? sessionTabs.get(ownerSid) : null;
+            if (!ownerRec?.generating) probeTabId = tab.id;
+          }
+          const convId = parseConversationId(url);
+          if (!convId || seen.has(convId)) continue;
+          seen.add(convId);
+          const ownerSid = tabSessions.get(tab.id) || null;
+          const ownerRec = ownerSid ? sessionTabs.get(ownerSid) : null;
+          merged.push({
+            conversationId: convId,
+            conversationUrl: ['https:', '', 'gemini.google.com', 'app', convId].join('/'),
+            title: tab.title || convId,
+            source: 'open_tab',
+            tabId: tab.id,
+            active: Boolean(tab.active),
+            boundSessionId: ownerSid,
+            generating: Boolean(ownerRec?.generating),
+          });
+        }
+
+        if (!probeTabId) {
+          const probeRec = await ensureSessionTab({
+            sessionId: '__probe__',
+            conversationUrl: null,
+            newChat: false,
+          });
+          probeTabId = probeRec.tabId;
+        }
+
+        if (Number.isInteger(probeTabId)) {
+          const sidebar = await sendTabMessageWithRetry(probeTabId, {
+            type: 'GWA_LIST_RECENT_CONVERSATIONS',
+            limit,
+          }, { maxWaitMs: 4000 }).catch(() => null);
+          for (const item of sidebar?.conversations || []) {
+            if (!item?.conversationId || seen.has(item.conversationId)) continue;
+            seen.add(item.conversationId);
+            merged.push({
+              conversationId: item.conversationId,
+              conversationUrl: item.conversationUrl,
+              title: item.title || item.conversationId,
+              source: 'sidebar',
+              tabId: null,
+              active: false,
+              boundSessionId: null,
+              generating: false,
+            });
+            if (merged.length >= limit) break;
+          }
+        }
+
+        replyOk({ ok: true, conversations: merged.slice(0, limit) });
+        return;
+      }
+
+      if (command === 'PULL_CONVERSATION') {
+        const { sessionId } = payload;
+        if (!sessionId) {
+          replyErr('ERR_INVALID_PAYLOAD', 'PULL_CONVERSATION requires sessionId.');
+          return;
+        }
+        let targetUrl = payload.conversationUrl || null;
+        if (!targetUrl && payload.useActiveTab) {
+          const allTabs = (await chrome.tabs.query({})) || [];
+          const candidates = allTabs.filter((t) => parseConversationId(t?.url || ''));
+          const picked = candidates.find((t) => t.active) || candidates[0] || null;
+          if (!picked) {
+            replyErr('ERR_PULL_NO_ACTIVE_CONVERSATION', 'No open Gemini Web conversation tab found.');
+            return;
+          }
+          const cid = parseConversationId(picked.url);
+          targetUrl = ['https:', '', 'gemini.google.com', 'app', cid].join('/');
+        }
+        const targetId = parseConversationId(targetUrl || '');
+        if (!targetId) {
+          replyErr('ERR_INVALID_CONVERSATION_URL', 'PULL_CONVERSATION requires a valid Gemini Web conversation URL.');
+          return;
+        }
+        const canonicalUrl = ['https:', '', 'gemini.google.com', 'app', targetId].join('/');
+        for (const [otherSid, otherRec] of sessionTabs.entries()) {
+          if (otherSid !== sessionId && boundConversationId(otherRec) === targetId && otherRec.generating) {
+            replyErr('ERR_CONVERSATION_BUSY', `Conversation ${targetId} is currently generating in another active session.`);
+            return;
+          }
+        }
+        const rec = await ensureSessionTab({
+          sessionId,
+          conversationUrl: canonicalUrl,
+          newChat: false,
+          rebind: true,
+        });
+        const res = await sendTabMessageWithRetry(rec.tabId, {
+          type: 'GWA_SYNC_TURNS',
+          afterMarker: null,
+          cleanPulledHistory: true,
+        });
+        replyOk({
+          ok: true,
+          tabId: rec.tabId,
+          conversationUrl: canonicalUrl,
+          windowTitle: res?.windowTitle || null,
+          turns: Array.isArray(res?.turns) ? res.turns : [],
+        });
         return;
       }
 

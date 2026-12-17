@@ -2635,7 +2635,37 @@
     }
   }
 
-  function scrapeManualTurns(afterMarker) {
+  function cleanImportedPromptText(rawPrompt) {
+    let text = String(rawPrompt || '').trim();
+    text = text.replace(/^\[gwa:[a-f0-9]{6,32}\]\s*/i, '').trim();
+    const userReqMatch = text.match(/<user_request>([\s\S]*?)<\/user_request>/i);
+    if (userReqMatch && userReqMatch[1].trim()) {
+      return userReqMatch[1].trim();
+    }
+    return text;
+  }
+
+  function cleanImportedReplyText(rawReply) {
+    const text = String(rawReply || '');
+    if (!text.includes('gwa_mcp_call')) return text.trim();
+    return text
+      .replace(/```(?:json)?\s*\{[\s\S]*?"gwa_mcp_call"[\s\S]*?```/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function isIntermediateHarnessPrompt(promptText) {
+    const p = String(promptText || '').trim();
+    return (
+      p.startsWith('[Local WebCodex Tool Results]') ||
+      p.startsWith('[Local Tool Protocol Error]') ||
+      p.startsWith('[Tool Step Budget Reached') ||
+      p.includes('[Context Window Rollover Handoff')
+    );
+  }
+
+  function scrapeManualTurns(afterMarker, options = {}) {
+    const cleanPulledHistory = Boolean(options && options.cleanPulledHistory);
     const queries = getUserQueryNodes();
     const resps = getResponseContainers();
     const pairs = [];
@@ -2645,7 +2675,16 @@
       const r = resps[i] ? extractResponseMarkdown(resps[i]) : '';
       if (p) pairs.push({ prompt: p, reply: r });
     }
-    if (!afterMarker) return pairs;
+    if (!afterMarker) {
+      if (!cleanPulledHistory) return pairs;
+      return pairs
+        .filter((item) => !isIntermediateHarnessPrompt(item.prompt))
+        .map((item) => ({
+          prompt: cleanImportedPromptText(item.prompt),
+          reply: cleanImportedReplyText(item.reply),
+        }))
+        .filter((item) => Boolean(item.prompt));
+    }
     let anchorIdx = -1;
     for (let i = pairs.length - 1; i >= 0; i -= 1) {
       if (pairs[i].prompt.includes(afterMarker)) {
@@ -2655,11 +2694,33 @@
     }
     if (anchorIdx < 0) return [];
     return pairs.slice(anchorIdx + 1).filter(
-      (item) =>
-        !item.prompt.startsWith('[Local WebCodex Tool Results]') &&
-        !item.prompt.startsWith('[Local Tool Protocol Error]') &&
-        !item.prompt.includes('[gwa:'),
+      (item) => !isIntermediateHarnessPrompt(item.prompt) && !item.prompt.includes('[gwa:'),
     );
+  }
+
+  function scrapeSidebarRecentConversations({ limit = 20 } = {}) {
+    const maxItems = Math.max(1, Math.min(Number(limit) || 20, 50));
+    const anchors = document.querySelectorAll(
+      'conversations-list a[href*="/app/"], bard-sidenav a[href*="/app/"], mat-sidenav a[href*="/app/"], nav a[href*="/app/"], aside a[href*="/app/"], a[data-test-id*="conversation"][href*="/app/"]',
+    );
+    const seen = new Set();
+    const items = [];
+    for (const el of anchors) {
+      const href = el.getAttribute?.('href') || el.href || '';
+      const convId = parseConvIdFromHref(href);
+      if (!convId || seen.has(convId)) continue;
+      seen.add(convId);
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll?.('mat-icon, svg, button, .visually-hidden, .cdk-visually-hidden').forEach((n) => n.remove());
+      const title = normText(clone.textContent || el.getAttribute?.('aria-label') || el.getAttribute?.('title') || '') || convId;
+      items.push({
+        conversationId: convId,
+        conversationUrl: ['https:', '', 'gemini.google.com', 'app', convId].join('/'),
+        title,
+      });
+      if (items.length >= maxItems) break;
+    }
+    return items;
   }
 
   function getDomStatus() {
@@ -2773,7 +2834,18 @@
         sendResponse({
           ok: true,
           windowTitle: document.title || null,
-          turns: scrapeManualTurns(msg.afterMarker || null),
+          conversationUrl: location.href || null,
+          turns: scrapeManualTurns(msg.afterMarker || null, {
+            cleanPulledHistory: Boolean(msg.cleanPulledHistory),
+          }),
+        });
+        return false;
+      }
+
+      if (msg.type === 'GWA_LIST_RECENT_CONVERSATIONS') {
+        sendResponse({
+          ok: true,
+          conversations: scrapeSidebarRecentConversations({ limit: msg.limit }),
         });
         return false;
       }
@@ -2825,6 +2897,7 @@
     scrapeUsageFromText,
     openSettingsAndScrapeUsage,
     scrapeManualTurns,
+    scrapeSidebarRecentConversations,
     runTurn,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
