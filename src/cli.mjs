@@ -36,6 +36,17 @@ import {
 } from './constants.mjs';
 import { ManagedBrowserController } from './browser.mjs';
 import {
+  MAC_SERVICE_NAME,
+  macBaseUrl,
+  macPort,
+  macStateDir,
+  macTokenPath,
+} from './mac-app/config.mjs';
+import {
+  T3_MAC_PROVIDER_ID,
+  buildMacT3ProviderEntry,
+} from './mac-app/install.mjs';
+import {
   checkNodeVersion,
   formatDaemonOfflineMessage,
   formatDoctorReport,
@@ -126,6 +137,15 @@ export function classifyCliInvocation(argv) {
   if (first === 'usage') return { mode: 'usage', args: argv.slice(1) };
   if (first === 'models') return { mode: 'models', args: argv.slice(1) };
   if (first === 'tunnel') return { mode: 'tunnel', args: argv.slice(1) };
+  if (first === 'mac-acp') return { mode: 'mac-acp', args: argv.slice(1) };
+  if (first === 'mac-daemon') return { mode: 'mac-daemon', args: argv.slice(1) };
+  if (first === 'stop-mac-daemon') return { mode: 'stop-mac-daemon', args: argv.slice(1) };
+  if (first === 'restart-mac-daemon') return { mode: 'restart-mac-daemon', args: argv.slice(1) };
+  if (first === 'mcp-shim') return { mode: 'mcp-shim', args: argv.slice(1) };
+  if (first === 'build-ax') return { mode: 'build-ax', args: argv.slice(1) };
+  if (first === 'authorize-ax') return { mode: 'authorize-ax', args: argv.slice(1) };
+  if (first === 'install-cua') return { mode: 'install-cua', args: argv.slice(1) };
+  if (first === 'mac-status') return { mode: 'mac-status', args: argv.slice(1) };
   if (first === 'acp') {
     const passthrough = argv.slice(1);
     return { mode: 'acp', hostHint: 't3code', passthrough, approvalMode: resolveAcpApprovalMode(passthrough) };
@@ -181,6 +201,7 @@ export function configureT3Settings({
   commandPath = CLI_PATH,
   apply = false,
   remove = false,
+  includeMacApp = false,
   backupRoot = join(stateDir(), 'backups'),
 } = {}) {
   const settingsFile = join(resolve(t3BaseDir), 'userdata', 'settings.json');
@@ -197,11 +218,16 @@ export function configureT3Settings({
   }
   parsed.providerInstances ??= {};
   const current = parsed.providerInstances[T3_PROVIDER_ID];
+  const currentMac = parsed.providerInstances[T3_MAC_PROVIDER_ID];
   let changed = false;
 
   if (remove) {
     if (current) {
       delete parsed.providerInstances[T3_PROVIDER_ID];
+      changed = true;
+    }
+    if (includeMacApp && currentMac) {
+      delete parsed.providerInstances[T3_MAC_PROVIDER_ID];
       changed = true;
     }
   } else {
@@ -210,10 +236,18 @@ export function configureT3Settings({
       parsed.providerInstances[T3_PROVIDER_ID] = desired;
       changed = true;
     }
+    if (includeMacApp) {
+      const desiredMac = buildMacT3ProviderEntry({ commandPath });
+      if (!currentMac || JSON.stringify(currentMac) !== JSON.stringify(desiredMac)) {
+        parsed.providerInstances[T3_MAC_PROVIDER_ID] = desiredMac;
+        changed = true;
+      }
+    }
   }
 
+  const extraMeta = includeMacApp ? { macProviderId: T3_MAC_PROVIDER_ID } : {};
   if (!changed) {
-    return { ok: true, changed: false, applied: true, providerId: T3_PROVIDER_ID, file: settingsFile };
+    return { ok: true, changed: false, applied: true, providerId: T3_PROVIDER_ID, ...extraMeta, file: settingsFile };
   }
   if (!apply) {
     return {
@@ -221,8 +255,10 @@ export function configureT3Settings({
       changed: true,
       applied: false,
       providerId: T3_PROVIDER_ID,
+      ...extraMeta,
       file: settingsFile,
       entry: parsed.providerInstances[T3_PROVIDER_ID] ?? null,
+      ...(includeMacApp ? { macEntry: parsed.providerInstances[T3_MAC_PROVIDER_ID] ?? null } : {}),
     };
   }
 
@@ -242,6 +278,7 @@ export function configureT3Settings({
     applied: true,
     removed: Boolean(remove),
     providerId: T3_PROVIDER_ID,
+    ...extraMeta,
     file: settingsFile,
     backup: backupFile,
   };
@@ -339,13 +376,25 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (auto-spawns daemon if offline)
   ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
   ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
-  ${PACKAGE_NAME} setup [--t3-dir PATH]  Generate token, Node-pinned launcher, & optional T3 registration
-  ${PACKAGE_NAME} status                 Query daemon hostingMode, extension WS, browser profile, & WebCodex status
+  ${PACKAGE_NAME} setup [--t3-dir PATH] [--with-mac-app] [--apply]
+                                         Generate tokens, Node-pinned launcher, & T3 Code provider entries
+  ${PACKAGE_NAME} status                 Query Web daemon hostingMode, extension WS, browser, & Native MCP status
   ${PACKAGE_NAME} tunnel [status|up|down] Manage Tailscale Funnel HTTPS tunnel to isolated Native MCP port (${nativeMcpPort()})
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
   ${PACKAGE_NAME} usage                  Read local task-derived usage ledger (turns, chars, steps)
   ${PACKAGE_NAME} --version [--json]     Report Orca-compatible version (${ORCA_COMPAT_CLI_VERSION})
+
+macOS Official Gemini.app Native GUI + Connected Folders + Computer Use (127.0.0.1:${macPort()}):
+  ${PACKAGE_NAME} mac-acp                Standard ACP v1 stdio server for macOS Gemini.app (auto-spawns mac-daemon)
+  ${PACKAGE_NAME} mac-daemon             Start foreground macOS Gemini.app HTTP/SSE + /mcp daemon on 127.0.0.1:${macPort()}
+  ${PACKAGE_NAME} restart-mac-daemon     Gracefully restart background macOS Gemini.app daemon
+  ${PACKAGE_NAME} stop-mac-daemon        Stop running macOS Gemini.app daemon
+  ${PACKAGE_NAME} mcp-shim               Local stdio MCP shim for Gemini.app (aggregates cua_repl + T3 session MCPs)
+  ${PACKAGE_NAME} build-ax [--force]     Compile & sign ~/Applications/GeminiMacAppAX.app helper bundle
+  ${PACKAGE_NAME} authorize-ax           Trigger macOS Accessibility permission prompt for GeminiMacAppAX.app
+  ${PACKAGE_NAME} install-cua [--force]  Install optional codex-computer-use-mcp into unsandboxed runtime
+  ${PACKAGE_NAME} mac-status             Query mac-daemon, AX permissions, Gemini.app window, & CUA status
 `);
 }
 
@@ -506,6 +555,11 @@ if (isCliEntryPoint(process.argv[1])) {
       wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
       token,
     });
+    const withMacApp = parsed.args.includes('--with-mac-app');
+    if (withMacApp) {
+      ensureStateDir(macStateDir());
+      ensureToken(macTokenPath());
+    }
     const noPinNode = parsed.args.includes('--no-pin-node');
     const launcher = noPinNode ? null : writeNodePinnedLauncher({ cliPath: CLI_PATH });
     const t3Dir = getFlagValue(parsed.args, '--t3-dir');
@@ -514,6 +568,7 @@ if (isCliEntryPoint(process.argv[1])) {
           t3BaseDir: t3Dir,
           commandPath: launcher ? launcher.launcherPath : CLI_PATH,
           apply: parsed.args.includes('--apply'),
+          includeMacApp: withMacApp,
         })
       : null;
     console.log(JSON.stringify({ ok: true, stateDir: dir, executable, launcher, bootstrap, t3code: t3Result }, null, 2));
@@ -689,6 +744,94 @@ if (isCliEntryPoint(process.argv[1])) {
     } else {
       console.error(`Unknown tunnel subcommand: ${action} (expected status, up, or down)`);
       process.exitCode = 2;
+    }
+  } else if (parsed.mode === 'mac-acp') {
+    const { serveMacAcp } = await import('./mac-app/acp.mjs');
+    await serveMacAcp();
+  } else if (parsed.mode === 'mac-daemon') {
+    const { startMacDaemon } = await import('./mac-app/daemon.mjs');
+    await startMacDaemon();
+  } else if (parsed.mode === 'mcp-shim') {
+    ensureStateDir(macStateDir());
+    const tok = ensureToken(macTokenPath());
+    const { startMcpShim } = await import('./mac-app/mcp-shim.mjs');
+    startMcpShim({ token: tok });
+  } else if (parsed.mode === 'build-ax') {
+    const { buildMacAxHelper } = await import('./mac-app/install.mjs');
+    const res = buildMacAxHelper({ force: parsed.args.includes('--force') });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
+  } else if (parsed.mode === 'authorize-ax') {
+    const { createAxClient } = await import('./mac-app/ax.mjs');
+    const payload = await createAxClient().promptAccessibility();
+    console.log(JSON.stringify(payload, null, 2));
+  } else if (parsed.mode === 'install-cua') {
+    const { installCuaRuntime } = await import('./mac-app/install.mjs');
+    const res = installCuaRuntime({ force: parsed.args.includes('--force') });
+    console.log(JSON.stringify(res, null, 2));
+  } else if (parsed.mode === 'mac-status') {
+    try {
+      const tok = readFileSync(macTokenPath(), 'utf8').trim();
+      const res = await fetch(`${macBaseUrl()}/internal/health`, {
+        headers: { Authorization: `Bearer ${tok}` },
+        signal: AbortSignal.timeout(2_000),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(payload?.detail || `HTTP ${res.status}`);
+      console.log(JSON.stringify(payload, null, 2));
+    } catch (error) {
+      console.error(formatDaemonOfflineMessage('mac-status', error));
+      process.exitCode = 1;
+    }
+  } else if (parsed.mode === 'stop-mac-daemon' || parsed.mode === 'restart-mac-daemon') {
+    const dir = ensureStateDir(macStateDir());
+    const tok = ensureToken(macTokenPath());
+    const pNum = macPort();
+    const readMacHealth = async () => {
+      try {
+        const r = await fetch(`${macBaseUrl()}/internal/health`, {
+          headers: { Authorization: `Bearer ${tok}` },
+          signal: AbortSignal.timeout(1_500),
+        });
+        if (!r.ok) return null;
+        const body = await r.json();
+        return body?.service === MAC_SERVICE_NAME ? body : null;
+      } catch {
+        return null;
+      }
+    };
+    const current = await readMacHealth();
+    const listening = await probeTcp(pNum);
+    if (!current && listening) {
+      console.error(`Port ${pNum} is in use by a process that is not ${MAC_SERVICE_NAME}.`);
+      process.exitCode = 1;
+    } else {
+      if (current) {
+        await fetch(`${macBaseUrl()}/internal/shutdown`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}` },
+          signal: AbortSignal.timeout(2_000),
+        }).catch(() => {});
+        await waitFor(async () => !(await probeTcp(pNum)), 6_000);
+      }
+      if (parsed.mode === 'stop-mac-daemon') {
+        console.log(JSON.stringify({ ok: true, wasRunning: Boolean(current), stoppedPort: pNum }, null, 2));
+      } else {
+        const logFd = openSync(join(dir, 'daemon.log'), 'a');
+        const child = spawn(process.execPath, ['--no-warnings', CLI_PATH, 'mac-daemon'], {
+          detached: true,
+          stdio: ['ignore', logFd, logFd],
+          env: { ...process.env },
+        });
+        child.unref();
+        const up = await waitFor(async () => Boolean(await readMacHealth()), 8_000);
+        if (!up) {
+          console.error(`mac-daemon did not answer on port ${pNum}. Read ${join(dir, 'daemon.log')}.`);
+          process.exitCode = 1;
+        } else {
+          console.log(JSON.stringify({ ok: true, restartedPid: child.pid, status: await readMacHealth() }, null, 2));
+        }
+      }
     }
   } else if (parsed.mode === 'unknown') {
     console.error(`Unknown argument: ${parsed.unknownArg}`);

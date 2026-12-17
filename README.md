@@ -61,6 +61,9 @@ gemini-web-acp doctor
 
 **推荐搭配与进阶升级（详见下方章节）**：
 - **推荐安装 `webcodex`**：本机安装 `webcodex` 后会自动从内置 4 工具升级为 8 工具引擎（支持 `observe_jobs` / `stop_job` 异步长任务托管、多仓库隔离与 `read_tool_manifest` 动态工具发现）。
+- **Web 双模原生 MCP（`/transport auto` + Tailscale Funnel）**：保持 `127.0.0.1` WebCodex 为零配置默认通道的同时，提供物理隔离在 `127.0.0.1:18770`（零 `/internal/*` 与 `/ws/extension` 路由暴露）的 OAuth 2.1 PKCE `S256` Streamable HTTP `/mcp` 网关；执行 `gemini-web-acp tunnel up` 一键开启 Tailscale Funnel 并在 Gemini Web Custom Apps 绑定一次后，`/transport auto` 会在隧道在线时自动切流原生 MCP、离线时无缝回退本地回环。
+- **首调 `Auto-Bootstrap` 与 `/pull` 既有对话接力**：首轮自动剥离宿主 ~7.5 KB 静态模板并在首次调用本地工具时单次注入 `<= 1,200` 字符工作区摘要与规则索引；在 T3 Code 输入 `/pull list`、`/pull current` 或 `/pull <标题或ID>` 即可将网页已打开页签、侧边栏历史或 `Gemini.app` 已有对话导入当前会话继续协作。
+- **单仓统一支持 macOS 官方 `Gemini.app`（`--with-mac-app`）**：在 macOS 上执行 `gemini-web-acp build-ax && gemini-web-acp authorize-ax` 编译并授权 `GeminiMacAppAX.app`，再运行 `gemini-web-acp setup --t3-dir ~/.t3 --with-mac-app --apply` 即可在 T3 Code 同时注册 `Gemini Web`（`acp`）与 `Gemini App`（`mac-acp`，自动挂载原生 Connected Folders，并通过 `gemini-web-acp mcp-shim` 动态聚合 `cua_repl` 与 T3 当前会话 `mcpServers`）。
 - **升级开机常驻**：参考下方「可选系统级常驻与崩溃自愈（macOS `launchd`）」加载 LaunchAgent。
 - **自定义运行参数**：在 `launchd` plist 的 `EnvironmentVariables` 或启动环境中配置下方「运行时与五段式换页调优配置」与「安全护栏与保留回退开关」。
 
@@ -68,8 +71,8 @@ gemini-web-acp doctor
 
 | 平台 | 支持状态 | 说明 |
 |---|---|---|
-| **macOS** | **完整支持（实机验证）** | 自动探测 `/Applications` 浏览器、`open -g -n` 无抢焦后台启动、`MacWebContentsOcclusion` 防遮挡、`launchd` 协同均已实机跑通。 |
-| **Linux** | **实验性支持（CI 通过）** | `ubuntu-latest` 全量测试与打包通过；自动探测 `PATH` 中的 `chromium` / `chromium-browser` / `brave-browser` / `microsoft-edge` / Playwright CfT / `google-chrome`，也可用 `GEMINI_WEB_ACP_BROWSER_BIN` 指定浏览器路径；支持 `systemd` `INVOCATION_ID` 自动识别。 |
+| **macOS** | **完整支持（Web + 官方 `Gemini.app` 双后端）** | Web 端受管浏览器无抢焦后台并发 + macOS 官方 `Gemini.app`（`GeminiMacAppAX.app` + Connected Folders + `mcp-shim` CUA/T3 MCP 动态聚合）均单仓内置。 |
+| **Linux** | **实验性支持（Web 后端 CI 通过）** | `ubuntu-latest` 全量测试与打包通过；自动探测 `PATH` 中的 `chromium` / `chromium-browser` / `brave-browser` / `microsoft-edge` / Playwright CfT / `google-chrome`，也可用 `GEMINI_WEB_ACP_BROWSER_BIN` 指定浏览器路径；支持 `systemd` `INVOCATION_ID` 自动识别。 |
 | **Windows** | **暂未原生适配** | 核心 Node 24 协议与内置 `run_shell` 已含 `cmd.exe` 分支，但 `src/browser.mjs` 的进程归属校验仍依赖 Unix `ps` 命令且未覆盖 Windows 浏览器路径与 CI 矩阵。 |
 
 ## 五层正交融合架构（100% 宽松 MIT / Apache-2.0 协议）

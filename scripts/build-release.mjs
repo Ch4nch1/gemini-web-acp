@@ -171,6 +171,19 @@ export function buildReleaseBundle({
     cpSync(join(resolvedRoot, 'src'), join(bundleDir, 'src'), { recursive: true });
     chmodSync(join(bundleDir, 'src', 'cli.mjs'), 0o755);
 
+    if (existsSync(join(resolvedRoot, 'swift'))) {
+      mkdirSync(join(bundleDir, 'swift'), { recursive: true });
+      for (const swiftFile of ['GeminiMacAppAX.swift', 'Info.plist', 'build.sh']) {
+        const srcSwift = join(resolvedRoot, 'swift', swiftFile);
+        if (existsSync(srcSwift)) {
+          cpSync(srcSwift, join(bundleDir, 'swift', swiftFile));
+          if (swiftFile.endsWith('.sh')) {
+            chmodSync(join(bundleDir, 'swift', swiftFile), 0o755);
+          }
+        }
+      }
+    }
+
     mkdirSync(join(bundleDir, 'scripts'), { recursive: true });
     for (const scriptFile of ['check-open-source-hygiene.mjs', 'build-release.mjs', 'install.sh']) {
       const srcScript = join(resolvedRoot, 'scripts', scriptFile);
