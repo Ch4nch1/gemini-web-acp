@@ -132,7 +132,7 @@ upstreams.lock.json          锁定官方 ACP / OpenCode / Gemini CLI / Krittof 
 package.json                 Node >=24.0.0，内置 node:sqlite 与 node:test
 .githooks/pre-commit         提交前作者规范与开源隐私/凭证自动门禁
 .github/workflows/
-  ci.yml                     Ubuntu + macOS 双平台 Node 24 测试、开源门禁与打包干跑
+  ci.yml                     Ubuntu Node 24 测试、开源门禁与打包干跑（macOS 发版前本地 npm test 补验）
   release.yml                v* Tag 四处版本一致性锁、归档反扫与 GitHub Release 自动发布
 scripts/
   install.sh                     通用 POSIX 一键安装器（SHA-256 校验、避开 macOS TCC 目录、生成 Node 24 锁定启动器）

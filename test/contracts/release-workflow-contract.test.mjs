@@ -98,7 +98,6 @@ test('GitHub Actions CI and Release workflows enforce hygiene gate, Node 24, zer
   }
 
   assert.match(ciYml, /ubuntu-latest/);
-  assert.match(ciYml, /macos-latest/);
   assert.match(releaseYml, /tags:\s*\n\s*-\s*'v\*'/);
   assert.match(releaseYml, /--tag "\$\{GITHUB_REF_NAME\}"/);
   assert.match(releaseYml, /gh release create/);
