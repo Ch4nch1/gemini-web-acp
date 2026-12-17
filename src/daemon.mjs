@@ -40,6 +40,11 @@ import {
   writeDaemonPreferences,
   wsExtensionUrl,
 } from './constants.mjs';
+import {
+  AutoBootstrapTracker,
+  isAutoBootstrapEnabled,
+  prependAutoBootstrapIfClaimed,
+} from './auto-bootstrap.mjs';
 import { ManagedBrowserController } from './browser.mjs';
 import {
   ASK_USER_TOOL_SCHEMA,
@@ -78,6 +83,7 @@ import {
   proactiveRolloverChars as resolveProactiveRolloverChars,
   proactiveRolloverSteps as resolveProactiveRolloverSteps,
   shouldProactiveRollover,
+  slimInitialHostEnvelope,
   splitTasksForCompaction,
 } from './harness.mjs';
 import { SessionMcpRegistry } from './mcp-stdio.mjs';
@@ -195,6 +201,8 @@ export class WebTaskCoordinator {
     this.browser = browser;
     this.env = env;
     this.sessionMcp = sessionMcp || new SessionMcpRegistry({ log });
+    this.autoBootstrap = new AutoBootstrapTracker();
+    this.autoBootstrapEnabled = isAutoBootstrapEnabled(env);
     this.defaultTransport = defaultTransport;
     this.nativeChipAppName = nativeChipAppName;
     this.timeoutMs = timeoutMs;
@@ -1357,7 +1365,7 @@ export class WebTaskCoordinator {
 
       const normalizedTurnPrompt = (!isFreshTabTurn && isFollowUp)
         ? deduplicateFollowUpHostEnvelope(initialTask.prompt)
-        : initialTask.prompt;
+        : (this.autoBootstrapEnabled ? slimInitialHostEnvelope(initialTask.prompt) : initialTask.prompt);
       const effectiveUserPrompt = seededTabContext
         ? `${seededTabContext}\n\n[Current User Prompt]\n${normalizedTurnPrompt}`
         : normalizedTurnPrompt;
@@ -2074,7 +2082,19 @@ ${diagCodeFrame}`] : []),
         stepImages = Array.isArray(batchRes.images) && batchRes.images.length > 0
           ? normalizeTurnImages(batchRes.images)
           : [];
-        tabApproxChars += batchRes.formattedBatch.length;
+        const bootstrapGeneration = `${compactedThroughTaskId || session?.compacted_at || 0}:r${rolloverCount}`;
+        const bootstrapped = prependAutoBootstrapIfClaimed({
+          tracker: this.autoBootstrap,
+          enabled: this.autoBootstrapEnabled,
+          sessionId: sessionId || taskId,
+          cwd: taskCwd,
+          roots: taskRoots,
+          projectTargets: wcProjectTargets,
+          generation: bootstrapGeneration,
+          formattedBatch: batchRes.formattedBatch,
+        });
+        const formattedToolBatch = bootstrapped.output;
+        tabApproxChars += formattedToolBatch.length;
 
         const guard = evaluateLoopGuard(loopGuard, batchRes.entries, { isReadOnlyTool: isToolReadOnly });
         if (guard.triggered) {
@@ -2145,7 +2165,7 @@ ${diagCodeFrame}`] : []),
               touchedFiles,
               executedTools: executedToolsHistory,
               accumulatedReply: accumulatedCleanReply,
-              pendingToolBatch: batchRes.formattedBatch,
+              pendingToolBatch: formattedToolBatch,
               loopDirective: guard.triggered ? guard.directive : '',
               toolNonce,
             }),
@@ -2164,7 +2184,7 @@ ${diagCodeFrame}`] : []),
           });
           stepPrompt = [
             '[Local WebCodex Tool Results]',
-            batchRes.formattedBatch,
+            formattedToolBatch,
             `[Tool Step Budget Reached (${this.maxReactSteps}/${this.maxReactSteps})]`,
             'Do NOT emit any `gwa_mcp_call` JSON block or call further tools. Synthesize a complete, well-structured final answer now using the tool outputs above and all evidence gathered in this turn, briefly noting any remaining unchecked items if applicable.',
           ].join('\n\n');
@@ -2186,7 +2206,7 @@ ${diagCodeFrame}`] : []),
               });
           stepPrompt = [
             '[Local WebCodex Tool Results]',
-            batchRes.formattedBatch,
+            formattedToolBatch,
             ...(guard.triggered ? [guard.directive] : []),
             stepReminder,
             'Continue based on the tool outputs above. Emit another fenced ```json tool-call envelope with the new nonce if further local inspection/edits are required, or provide your final answer directly.',
@@ -2262,6 +2282,7 @@ ${diagCodeFrame}`] : []),
   async deleteSessionAndTab(sessionId) {
     const active = this.store.activeTaskForSession(sessionId);
     if (active) await this.cancel(active.task_id);
+    this.autoBootstrap.releaseSession(sessionId);
     this.sessionMcp.closeSession(sessionId);
     this.store.deleteSession(sessionId);
     if (this.wsHub.isOnline()) {

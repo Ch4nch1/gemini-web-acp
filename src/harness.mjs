@@ -817,6 +817,33 @@ export function unwrapHostPromptEnvelope(rawPrompt) {
   };
 }
 
+const HOST_WORKSPACE_FOLDERS_RE = /<workspace_folders>([\s\S]*?)<\/workspace_folders>/gi;
+
+// On Turn 1 of a fresh Gemini Web conversation tab, strips ~7.5KB of static IDE system boilerplate
+// (<t3_code_instructions>, <pull_request_linking>) while preserving <user_request>, compact
+// <workspace_folders> roots, and <runtime_info>. Workspace layout & rule indices arrive lazily on
+// the first local tool call via Auto-Bootstrap instead of bloating non-tool turns.
+export function slimInitialHostEnvelope(rawPrompt) {
+  const unwrapped = unwrapHostPromptEnvelope(rawPrompt);
+  if (!unwrapped.hasHostEnvelope) return String(rawPrompt || '');
+  const raw = String(rawPrompt || '');
+  const folderLines = [];
+  for (const m of raw.matchAll(HOST_WORKSPACE_FOLDERS_RE)) {
+    for (const line of String(m[1] || '').split(/\r?\n/)) {
+      const cleaned = line.trim();
+      if (cleaned) folderLines.push(cleaned);
+    }
+  }
+  const parts = [`<user_request>\n${unwrapped.userRequest}\n</user_request>`];
+  if (folderLines.length > 0) {
+    parts.push(`<workspace_folders>\n${folderLines.slice(0, 12).join('\n').slice(0, 600)}\n</workspace_folders>`);
+  }
+  if (unwrapped.runtimeHint) {
+    parts.push(`<runtime_info>${unwrapped.runtimeHint}</runtime_info>`);
+  }
+  return parts.join('\n\n');
+}
+
 // On Turn 2+ inside an already-initialized Gemini Web conversation tab, collapses repeated static
 // host system blocks (<t3_code_instructions>, <pull_request_linking>, <workspace_folders>) that were
 // already delivered on Turn 1 of the same tab, cutting 8KB+ of redundant paste/prefill latency.
