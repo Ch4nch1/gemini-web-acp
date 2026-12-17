@@ -73,6 +73,7 @@ test('Orca contract: mid-turn session/cancel dispatches CANCEL_TURN over WebSock
   const endpoint = await listenWithSandboxFallback(daemon);
 
   let cancelReceived = false;
+  let sendTurnAccepted = false;
   const extWs = await wsHub.connectClient({
     wsUrl: `${endpoint.wsUrl}?token=${token}`,
     transport: endpoint.transport,
@@ -84,6 +85,7 @@ test('Orca contract: mid-turn session/cancel dispatches CANCEL_TURN over WebSock
     const msg = JSON.parse(String(evt.data));
     if (msg.type !== 'RPC_REQUEST') return;
     if (msg.command === 'SEND_TURN') {
+      sendTurnAccepted = true;
       extWs.send(JSON.stringify({ type: 'RPC_RESULT', id: msg.id, ok: true, result: { accepted: true, tabId: 42 } }));
     } else if (msg.command === 'CANCEL_TURN') {
       cancelReceived = true;
@@ -109,7 +111,13 @@ test('Orca contract: mid-turn session/cancel dispatches CANCEL_TURN over WebSock
       prompt: [{ type: 'text', text: 'Long running Gemini Web analysis' }],
     });
 
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait until the task fiber actually dispatched SEND_TURN to the extension (a fixed sleep races
+    // on slow CI runners where the queued kick() microtask may not have launched the task yet, and a
+    // cancel that lands pre-dispatch legitimately sends no CANCEL_TURN).
+    for (let i = 0; i < 200 && !sendTurnAccepted; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(sendTurnAccepted, true, 'Expected SEND_TURN to reach the extension before cancelling');
     orca.notify('session/cancel', { sessionId });
 
     const reply = await promptPromise;
