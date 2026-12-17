@@ -34,6 +34,7 @@ import {
   sleep,
   stateDir,
   strictPermissionGrants as resolveStrictPermissionGrants,
+  turnPhaseIdleMs as resolveTurnPhaseIdleMs,
   syncExtensionBootstrapFile,
   tokenPath,
   writeDaemonPreferences,
@@ -181,6 +182,7 @@ export class WebTaskCoordinator {
     proactiveRolloverSteps = undefined,
     proactiveRolloverChars = undefined,
     maxRollovers = undefined,
+    turnPhaseIdleMs = undefined,
     retryDelayMs = 250,
     toolBatchConcurrency = 4,
     toolBatchBudgetChars = 24_000,
@@ -219,6 +221,7 @@ export class WebTaskCoordinator {
       ? proactiveRolloverChars
       : resolveProactiveRolloverChars(env);
     this.maxRollovers = Number.isFinite(maxRollovers) ? maxRollovers : resolveMaxContextRollovers(env);
+    this.turnPhaseIdleMs = Math.max(0, Number(turnPhaseIdleMs ?? resolveTurnPhaseIdleMs(env)));
     this.retryDelayMs = retryDelayMs;
     this.toolBatchConcurrency = toolBatchConcurrency;
     this.toolBatchBudgetChars = toolBatchBudgetChars;
@@ -1527,6 +1530,8 @@ export class WebTaskCoordinator {
       const loopGuard = createLoopGuardState();
       const executedToolsHistory = [];
       const touchedFiles = [];
+      let turnPhase = 'streaming';
+      let turnPhaseTimer = null;
 
       for (;;) {
         if (slot.abortController.signal.aborted) {
@@ -1536,6 +1541,42 @@ export class WebTaskCoordinator {
         const replySnapshotBeforeStep = accumulatedCleanReply;
         let stepEmittedAnyDelta = false;
         let stepResult;
+        // "Reply finished but the turn is still running" visibility: while a step's browser
+        // stream is silent (tools executing, tab switching, rollover bookkeeping), surface an
+        // explicit turn_phase event instead of leaving the host guessing whether output ended.
+        const emitTurnPhase = (phase, extra = {}) => {
+          if (turnPhase === phase) return;
+          turnPhase = phase;
+          this.emitTaskEvent(taskId, {
+            type: 'turn_phase',
+            phase,
+            ...(phase === 'awaiting_tools' ? { idleMs: this.turnPhaseIdleMs } : {}),
+            ...extra,
+          });
+        };
+        const noteStreamActivity = () => {
+          if (turnPhaseTimer) {
+            clearTimeout(turnPhaseTimer);
+            turnPhaseTimer = null;
+          }
+          emitTurnPhase('streaming');
+        };
+        const armTurnPhaseWatchdog = () => {
+          if (this.turnPhaseIdleMs <= 0) return;
+          if (turnPhaseTimer) clearTimeout(turnPhaseTimer);
+          const armedAt = this.now();
+          turnPhaseTimer = setTimeout(() => {
+            turnPhaseTimer = null;
+            emitTurnPhase('awaiting_tools', { silentSinceTs: armedAt });
+          }, this.turnPhaseIdleMs);
+          turnPhaseTimer.unref?.();
+        };
+        const settleTurnPhaseWatchdog = () => {
+          if (turnPhaseTimer) {
+            clearTimeout(turnPhaseTimer);
+            turnPhaseTimer = null;
+          }
+        };
         try {
           stepResult = await this.#runSingleBrowserStep({
             taskId,
@@ -1553,6 +1594,7 @@ export class WebTaskCoordinator {
             loopbackTools,
             timeoutMs: taskBudgetMs,
             onCleanDelta: (delta) => {
+              noteStreamActivity();
               const prefix = !stepEmittedAnyDelta && reactStep > 0 && accumulatedCleanReply && !accumulatedCleanReply.endsWith('\n\n')
                 ? '\n\n'
                 : '';
@@ -1566,6 +1608,7 @@ export class WebTaskCoordinator {
             },
           });
         } catch (stepErr) {
+          settleTurnPhaseWatchdog();
           if (slot.abortController.signal.aborted) return;
 
           if (stepErr?.code === 'ERR_UPSTREAM_PAGE') {
@@ -1660,6 +1703,7 @@ export class WebTaskCoordinator {
         }
 
         const rawFinal = String(stepResult.finalText || '');
+        settleTurnPhaseWatchdog();
         tabSteps += 1;
         tabApproxChars += stepPrompt.length + rawFinal.length;
         const jsonPolicy = resolveJsonRecoveryPolicy(this.env);
@@ -1741,9 +1785,11 @@ export class WebTaskCoordinator {
           ? computeMonotonicStreamDelta(stepResult.emittedCleanPrefix, cleanStepText)
           : '';
         if (stepRemainder) {
+          noteStreamActivity();
           accumulatedCleanReply += stepRemainder;
           this.emitTaskEvent(taskId, { type: 'reply_delta', delta: stepRemainder, totalChars: accumulatedCleanReply.length });
         } else if (!stepResult.emittedCleanPrefix && cleanStepText) {
+          noteStreamActivity();
           const sep = accumulatedCleanReply ? '\n\n' : '';
           accumulatedCleanReply += `${sep}${cleanStepText}`;
           this.emitTaskEvent(taskId, { type: 'reply_delta', delta: `${sep}${cleanStepText}`, totalChars: accumulatedCleanReply.length });
@@ -1850,169 +1896,175 @@ ${diagCodeFrame}`] : []),
         reactStep += 1;
         this.store.updateTaskMeta(taskId, { reactSteps: reactStep, conversationUrl: activeConvUrl });
 
-        const batchRes = await executeLoopbackToolBatch(toolCalls, {
-          mode: initialTask.mode,
-          concurrency: this.toolBatchConcurrency,
-          totalBudgetChars: this.toolBatchBudgetChars,
-          isReadOnlyTool: isToolReadOnly,
-          signal: slot.abortController.signal,
-          createCallId: () => `wc_${randomUUID().slice(0, 8)}`,
-          onToolStart: ({ callId, name, arguments: callArgs }) => {
-            const mcpMeta = resolveMcpMeta(name);
-            const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
-            const desc = describeToolCall({
-              name,
-              args: callArgs,
-              cwd: taskCwd,
-              mcpServer: mcpMeta?.server || null,
-              mcpTool: mcpMeta?.tool || null,
-              readOnly,
-              openWorldHint: mcpMeta?.openWorldHint === true,
-            });
-            this.emitTaskEvent(taskId, {
-              type: 'tool_start',
-              source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
-              callId,
-              name,
-              args: callArgs,
-              kind: desc.kind,
-              title: desc.title,
-              ...(desc.locations ? { locations: desc.locations } : {}),
-              ...(desc._meta ? { _meta: desc._meta } : {}),
-            });
-          },
-          onToolEnd: ({ callId, name, isError, summary }) => {
-            const mcpMeta = resolveMcpMeta(name);
-            executedToolsHistory.push({ name, isError, summary });
-            this.emitTaskEvent(taskId, {
-              type: 'tool_end',
-              source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
-              callId,
-              name,
-              isError,
-              summary,
-            });
-          },
-          executeCall: async (name, callArgs, { signal, callId, project }) => {
-            if (name === 'update_plan') {
-              const entries = normalizeAcpPlanEntries(callArgs?.entries);
-              if (entries.length === 0) {
-                return {
-                  isError: true,
-                  output: 'update_plan requires a non-empty `entries` array with `{ content, status }`.',
-                };
-              }
-              this.emitTaskEvent(taskId, { type: 'plan_update', entries });
-              return {
-                isError: false,
-                output: `Updated session plan (${entries.length} step(s)).`,
-              };
-            }
-
-            if (name === 'ask_user') {
-              if (taskClientCaps?.elicitationForm !== true) {
-                return {
-                  isError: true,
-                  output: 'Host client does not advertise ACP form elicitation; ask your question directly in plain text instead.',
-                };
-              }
-              const elicitation = await this.requestUserElicitation(taskId, {
-                callId,
-                sessionId: sessionId || taskId,
+        armTurnPhaseWatchdog();
+        let batchRes;
+        try {
+          batchRes = await executeLoopbackToolBatch(toolCalls, {
+            mode: initialTask.mode,
+            concurrency: this.toolBatchConcurrency,
+            totalBudgetChars: this.toolBatchBudgetChars,
+            isReadOnlyTool: isToolReadOnly,
+            signal: slot.abortController.signal,
+            createCallId: () => `wc_${randomUUID().slice(0, 8)}`,
+            onToolStart: ({ callId, name, arguments: callArgs }) => {
+              const mcpMeta = resolveMcpMeta(name);
+              const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
+              const desc = describeToolCall({
+                name,
                 args: callArgs,
-                signal,
+                cwd: taskCwd,
+                mcpServer: mcpMeta?.server || null,
+                mcpTool: mcpMeta?.tool || null,
+                readOnly,
+                openWorldHint: mcpMeta?.openWorldHint === true,
               });
-              if (elicitation.action !== 'accept') {
-                return {
-                  isError: false,
-                  output: `User ${elicitation.action === 'decline' ? 'declined' : 'cancelled'} the input form. Proceed with sensible defaults or clarify in plain text.`,
-                };
-              }
-              return {
-                isError: false,
-                output: JSON.stringify({ action: 'accept', answers: elicitation.content || {} }),
-              };
-            }
-
-            const mcpMeta = resolveMcpMeta(name);
-            // A multi-worktree catalog needs one exact target per local call; never guess.
-            let callCwd = taskCwd;
-            if (!mcpMeta && wcProjectTargets.length > 1) {
-              const picked = selectWebCodexTarget(wcProjectTargets, project || '');
-              if (!picked.target) {
-                return {
-                  isError: true,
-                  output: `[Project target ${picked.reason}] Name one worktree with "project" in this call. Available: ${wcProjectTargets.map((t) => t.gitRoot).join(', ')}`,
-                };
-              }
-              callCwd = picked.target.gitRoot;
-            }
-            const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
-            const desc = describeToolCall({
-              name,
-              args: callArgs,
-              cwd: callCwd,
-              mcpServer: mcpMeta?.server || null,
-              mcpTool: mcpMeta?.tool || null,
-              readOnly,
-              openWorldHint: mcpMeta?.openWorldHint === true,
-            });
-
-            if (!readOnly) {
-              if (!taskApprovalMode) {
-                return {
-                  isError: true,
-                  output: `[Permission denied] Mutating tool "${name}" requires an active ACP approval channel.`,
-                };
-              }
-              const forceOpenWorldHitl = Boolean(mcpMeta?.openWorldHint === true && this.openWorldHitl);
-              const canAutoApproveWorkspaceEdit = this.strictPermissionGrants
-                ? (
-                    desc.kind === 'edit' &&
-                    !hasNonEditMutationOp(callArgs) &&
-                    areLocationsWithinRoots(desc.locations, { cwd: callCwd, roots: taskRoots })
-                  )
-                : ['edit', 'delete', 'move'].includes(desc.kind);
-              const needsApproval = mcpMeta
-                ? (taskApprovalMode !== 'yolo' || forceOpenWorldHitl)
-                : (taskApprovalMode === 'default' || (
-                    taskApprovalMode === 'auto-edit' &&
-                    !canAutoApproveWorkspaceEdit
-                  ));
-              if (needsApproval) {
-                const allowed = await this.requestToolPermission(taskId, {
-                  callId,
-                  name,
-                  args: callArgs,
-                  kind: desc.kind,
-                  title: desc.title,
-                  locations: desc.locations,
-                  _meta: desc._meta,
-                  source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
-                  signal,
-                });
-                if (!allowed) {
+              this.emitTaskEvent(taskId, {
+                type: 'tool_start',
+                source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
+                callId,
+                name,
+                args: callArgs,
+                kind: desc.kind,
+                title: desc.title,
+                ...(desc.locations ? { locations: desc.locations } : {}),
+                ...(desc._meta ? { _meta: desc._meta } : {}),
+              });
+            },
+            onToolEnd: ({ callId, name, isError, summary }) => {
+              const mcpMeta = resolveMcpMeta(name);
+              executedToolsHistory.push({ name, isError, summary });
+              this.emitTaskEvent(taskId, {
+                type: 'tool_end',
+                source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
+                callId,
+                name,
+                isError,
+                summary,
+              });
+            },
+            executeCall: async (name, callArgs, { signal, callId, project }) => {
+              if (name === 'update_plan') {
+                const entries = normalizeAcpPlanEntries(callArgs?.entries);
+                if (entries.length === 0) {
                   return {
                     isError: true,
-                    output: `[Permission denied] The host did not approve "${name}". The tool did not run.`,
+                    output: 'update_plan requires a non-empty `entries` array with `{ content, status }`.',
                   };
                 }
+                this.emitTaskEvent(taskId, { type: 'plan_update', entries });
+                return {
+                  isError: false,
+                  output: `Updated session plan (${entries.length} step(s)).`,
+                };
               }
-            }
 
-            if (mcpMeta) {
-              return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
-            }
-            if (useBuiltinWorkspaceTools && BUILTIN_WORKSPACE_TOOL_NAMES.has(name)) {
-              return executeBuiltinWorkspaceTool(name, callArgs, {
+              if (name === 'ask_user') {
+                if (taskClientCaps?.elicitationForm !== true) {
+                  return {
+                    isError: true,
+                    output: 'Host client does not advertise ACP form elicitation; ask your question directly in plain text instead.',
+                  };
+                }
+                const elicitation = await this.requestUserElicitation(taskId, {
+                  callId,
+                  sessionId: sessionId || taskId,
+                  args: callArgs,
+                  signal,
+                });
+                if (elicitation.action !== 'accept') {
+                  return {
+                    isError: false,
+                    output: `User ${elicitation.action === 'decline' ? 'declined' : 'cancelled'} the input form. Proceed with sensible defaults or clarify in plain text.`,
+                  };
+                }
+                return {
+                  isError: false,
+                  output: JSON.stringify({ action: 'accept', answers: elicitation.content || {} }),
+                };
+              }
+
+              const mcpMeta = resolveMcpMeta(name);
+              // A multi-worktree catalog needs one exact target per local call; never guess.
+              let callCwd = taskCwd;
+              if (!mcpMeta && wcProjectTargets.length > 1) {
+                const picked = selectWebCodexTarget(wcProjectTargets, project || '');
+                if (!picked.target) {
+                  return {
+                    isError: true,
+                    output: `[Project target ${picked.reason}] Name one worktree with "project" in this call. Available: ${wcProjectTargets.map((t) => t.gitRoot).join(', ')}`,
+                  };
+                }
+                callCwd = picked.target.gitRoot;
+              }
+              const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
+              const desc = describeToolCall({
+                name,
+                args: callArgs,
                 cwd: callCwd,
-                roots: taskRoots,
-                signal,
+                mcpServer: mcpMeta?.server || null,
+                mcpTool: mcpMeta?.tool || null,
+                readOnly,
+                openWorldHint: mcpMeta?.openWorldHint === true,
               });
-            }
-            return this.webcodex.callTool(name, callArgs, { cwd: callCwd, signal });
-          },
-        });
+
+              if (!readOnly) {
+                if (!taskApprovalMode) {
+                  return {
+                    isError: true,
+                    output: `[Permission denied] Mutating tool "${name}" requires an active ACP approval channel.`,
+                  };
+                }
+                const forceOpenWorldHitl = Boolean(mcpMeta?.openWorldHint === true && this.openWorldHitl);
+                const canAutoApproveWorkspaceEdit = this.strictPermissionGrants
+                  ? (
+                      desc.kind === 'edit' &&
+                      !hasNonEditMutationOp(callArgs) &&
+                      areLocationsWithinRoots(desc.locations, { cwd: callCwd, roots: taskRoots })
+                    )
+                  : ['edit', 'delete', 'move'].includes(desc.kind);
+                const needsApproval = mcpMeta
+                  ? (taskApprovalMode !== 'yolo' || forceOpenWorldHitl)
+                  : (taskApprovalMode === 'default' || (
+                      taskApprovalMode === 'auto-edit' &&
+                      !canAutoApproveWorkspaceEdit
+                    ));
+                if (needsApproval) {
+                  const allowed = await this.requestToolPermission(taskId, {
+                    callId,
+                    name,
+                    args: callArgs,
+                    kind: desc.kind,
+                    title: desc.title,
+                    locations: desc.locations,
+                    _meta: desc._meta,
+                    source: mcpMeta ? 'host_mcp' : 'webcodex_loopback',
+                    signal,
+                  });
+                  if (!allowed) {
+                    return {
+                      isError: true,
+                      output: `[Permission denied] The host did not approve "${name}". The tool did not run.`,
+                    };
+                  }
+                }
+              }
+
+              if (mcpMeta) {
+                return this.sessionMcp.callTool(sessionId, name, callArgs, { signal });
+              }
+              if (useBuiltinWorkspaceTools && BUILTIN_WORKSPACE_TOOL_NAMES.has(name)) {
+                return executeBuiltinWorkspaceTool(name, callArgs, {
+                  cwd: callCwd,
+                  roots: taskRoots,
+                  signal,
+                });
+              }
+              return this.webcodex.callTool(name, callArgs, { cwd: callCwd, signal });
+            },
+          });
+        } finally {
+          settleTurnPhaseWatchdog();
+        }
 
         for (const fp of extractTouchedFilesFromBatch(batchRes.entries)) {
           if (!touchedFiles.includes(fp) && touchedFiles.length < 40) {
@@ -2395,6 +2447,11 @@ export function createDaemonServer({
     if (pathname === '/internal/quota' && (req.method === 'GET' || req.method === 'POST')) {
       const quota = await effectiveCoordinator.readQuota();
       sendJson(res, 200, quota);
+      return;
+    }
+
+    if (pathname === '/internal/usage' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, usage: store.getUsageLedger() });
       return;
     }
 

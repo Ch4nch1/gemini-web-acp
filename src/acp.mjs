@@ -1301,6 +1301,14 @@ export function createAcpHandler({
                   messageId: `${thoughtMessageId}-${thoughtSegment}`,
                   content: { type: 'text', text: evt.delta },
                 });
+              } else if (evt.type === 'turn_phase' && evt.phase === 'awaiting_tools') {
+                // Reply text has stopped streaming while the turn keeps running (tool batch,
+                // tab switch, rollover bookkeeping); say so instead of looking like a hang.
+                sendNotification(sessionId, {
+                  sessionUpdate: 'agent_thought_chunk',
+                  messageId: `${thoughtMessageId}-${thoughtSegment}`,
+                  content: { type: 'text', text: `\n[Reply output finished; turn still waiting on local tool execution (${Math.round((evt.idleMs || 0) / 1000)}s silent)...]\n` },
+                });
               } else if (evt.type === 'plan_update' && Array.isArray(evt.entries)) {
                 sendNotification(sessionId, {
                   sessionUpdate: 'plan',

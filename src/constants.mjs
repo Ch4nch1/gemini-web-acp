@@ -20,6 +20,7 @@ export const DEFAULT_MCP_SETTLE_GRACE_MS = 3_000;
 export const DEFAULT_WS_RECONNECT_GRACE_MS = 10_000;
 export const DEFAULT_WS_CONNECT_WAIT_MS = 15_000;
 export const DEFAULT_QUOTA_COOLDOWN_MS = 60_000;
+export const DEFAULT_TURN_PHASE_IDLE_MS = 15_000;
 export const DEFAULT_MAX_REACT_STEPS = 16;
 export const TAB_ROTATE_INTERVAL_MS = 2_200;
 export const DEFAULT_LAUNCHD_LABEL = 'com.local.gemini-web-acp.daemon';
@@ -406,6 +407,15 @@ export function quotaCooldownMs(env = process.env) {
   }
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_QUOTA_COOLDOWN_MS;
+}
+
+export function turnPhaseIdleMs(env = process.env) {
+  const raw = env.GEMINI_WEB_ACP_TURN_PHASE_IDLE_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_TURN_PHASE_IDLE_MS;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_TURN_PHASE_IDLE_MS;
 }
 
 export function strictPermissionGrants(env = process.env) {

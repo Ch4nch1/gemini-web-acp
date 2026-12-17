@@ -630,3 +630,214 @@ test('cold-start offline turn waits for extension reconnect, optionally auto-lau
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test('usage ledger aggregates completed/failed tasks per window from the store and exposes GET /internal/usage', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const token = 'u'.repeat(64);
+  const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
+  const daemon = createDaemonServer({ token, store, wsHub });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  try {
+    const mkTask = async (taskId, { mode = 'task', model = 'gemini-pro', prompt, reply = null, fail = false, reactSteps = 0 }) => {
+      store.createTask({ taskId, sessionId: `s_${taskId}`, mode, model, marker: `m_${taskId}`, prompt });
+      store.transition(taskId, 'submitting');
+      store.transition(taskId, 'running');
+      store.updateTaskMeta(taskId, { reactSteps, model });
+      if (fail) {
+        store.transition(taskId, 'failed', { errorCode: 'ERR_TEST', errorDetail: 'boom' });
+      } else {
+        store.transition(taskId, 'completed', { reply });
+      }
+    };
+    await mkTask('u_done_1', { prompt: 'fix the login bug', reply: 'Fixed login flow.', reactSteps: 3, model: 'gemini-pro' });
+    await mkTask('u_fail_1', { prompt: 'search the codebase', fail: true, reactSteps: 1, model: 'gemini-flash' });
+    // Cancelled tasks must not count as usage.
+    store.createTask({ taskId: 'u_cancel', sessionId: 's_u_cancel', mode: 'task', marker: 'm_c', prompt: 'cancelled prompt' });
+    store.transition('u_cancel', 'submitting');
+    store.transition('u_cancel', 'cancelled');
+
+    const ledger = store.getUsageLedger();
+    const all = ledger.windows.all;
+    assert.equal(all.tasks, 2);
+    assert.equal(all.completed, 1);
+    assert.equal(all.failed, 1);
+    assert.equal(all.reactSteps, 4);
+    assert.equal(all.promptChars, 'fix the login bug'.length + 'search the codebase'.length);
+    assert.equal(all.replyChars, 'Fixed login flow.'.length);
+    assert.equal(all.byModel['gemini-pro'].tasks, 1);
+    assert.equal(all.byModel['gemini-flash'].tasks, 1);
+    assert.ok(ledger.windows.last_5h.tasks >= 2);
+    assert.ok(ledger.windows.last_7d.tasks >= 2);
+    assert.ok(ledger.windows.last_30d.tasks >= 2);
+
+    const res = await endpoint.fetchImpl(`${endpoint.url}/internal/usage`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.usage.windows.all.tasks, 2);
+  } finally {
+    await endpoint.close();
+    store.close();
+  }
+});
+
+test('long tool batch emits turn_phase awaiting_tools then restores streaming phase after the next reply delta', async () => {
+  // Fixture mirrors the harness-hardening unattended test but with approvalMode 'yolo' so the
+  // mutating run_shell mock actually executes (unapproved mutating tools fail fast and leave no
+  // silent window). Step 1 replies with a tool envelope whose call sleeps past turnPhaseIdleMs;
+  // step 2 finishes the turn.
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [
+          { name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: {} } },
+          { name: 'run_shell', description: 'Run shell', inputSchema: { type: 'object', properties: {} } },
+        ],
+        url: '',
+        projectRef: 'agent:local:turn-phase',
+      };
+    },
+    async callTool(name, args) {
+      if (name === 'run_shell') {
+        await delay(120);
+        return { isError: false, output: 'slept' };
+      }
+      return { isError: false, output: `ok:${name}` };
+    },
+  };
+
+  let step = 0;
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    step += 1;
+    const nonce = extractPromptNonce(payload.text);
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_phase_demo'].join('/');
+    queueMicrotask(() => {
+      if (step === 1) {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: [
+            '```json',
+            JSON.stringify({
+              gwa_mcp_call: {
+                nonce,
+                calls: [
+                  { tool: 'read_files', arguments: { items: [{ path: 'README.md' }] } },
+                  { tool: 'run_shell', arguments: { command: 'sleep 0.12' } },
+                ],
+              },
+            }),
+            '```',
+          ].join('\n'),
+          conversationUrl: convUrl,
+        });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Tools finished; final answer ready.',
+          conversationUrl: convUrl,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: mockWebcodex,
+    timeoutMs: 2000,
+    turnPhaseIdleMs: 40,
+  });
+  const events = [];
+  coordinator.events.on('task:t_phase_watchdog', (evt) => events.push(evt));
+  try {
+    coordinator.submit({
+      taskId: 't_phase_watchdog',
+      sessionId: 's_phase_watchdog',
+      prompt: 'Run tools slowly so the phase watchdog fires',
+      mode: 'task',
+      approvalMode: 'yolo',
+    });
+    await until(() => store.get('t_phase_watchdog')?.status === 'completed');
+
+    const phases = events.filter((e) => e.type === 'turn_phase').map((e) => e.phase);
+    assert.ok(phases.includes('awaiting_tools'), `expected awaiting_tools phase, got ${JSON.stringify(phases)}`);
+    const restored = events.filter((e) => e.type === 'turn_phase' && e.phase === 'streaming');
+    assert.ok(restored.length >= 1, `expected streaming phase restore, got ${JSON.stringify(phases)}`);
+    const awaiting = events.find((e) => e.type === 'turn_phase' && e.phase === 'awaiting_tools');
+    assert.equal(awaiting.idleMs, 40);
+    assert.ok(Number.isFinite(awaiting.silentSinceTs));
+    // The turn must still complete normally with the reply intact.
+    assert.match(store.get('t_phase_watchdog').reply, /final answer ready/);
+  } finally {
+    store.close();
+  }
+});
+
+test('turnPhaseIdleMs=0 disables the phase watchdog entirely', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [{ name: 'run_shell', description: 'Run shell', inputSchema: { type: 'object', properties: {} } }],
+        url: '',
+        projectRef: 'agent:local:phase-off',
+      };
+    },
+    async callTool() {
+      await delay(60);
+      return { isError: false, output: 'slept' };
+    },
+  };
+  let step = 0;
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    step += 1;
+    const nonce = extractPromptNonce(payload.text);
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_phase_off'].join('/');
+    queueMicrotask(() => {
+      if (step === 1) {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: ['```json', JSON.stringify({ gwa_mcp_call: { nonce, calls: [{ tool: 'run_shell', arguments: { command: 'sleep 0.06' } }] } }), '```'].join('\n'),
+          conversationUrl: convUrl,
+        });
+      } else {
+        wsHub.emit('event', { type: 'TURN_DONE', turnId: payload.turnId, finalText: 'done', conversationUrl: convUrl });
+      }
+    });
+    return { accepted: true };
+  };
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: mockWebcodex,
+    timeoutMs: 2000,
+    turnPhaseIdleMs: 0,
+  });
+  const events = [];
+  coordinator.events.on('task:t_phase_off', (evt) => events.push(evt));
+  try {
+    coordinator.submit({
+      taskId: 't_phase_off',
+      sessionId: 's_phase_off',
+      prompt: 'Watchdog disabled',
+      mode: 'task',
+    });
+    await until(() => store.get('t_phase_off')?.status === 'completed');
+    assert.equal(events.filter((e) => e.type === 'turn_phase').length, 0);
+  } finally {
+    store.close();
+  }
+});
