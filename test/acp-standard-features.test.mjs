@@ -742,6 +742,42 @@ test('Phase 4: Built-in zero-dep workspace tools enforce root confinement + sha2
   }
 });
 
+test('run_shell injects non-interactive env defaults (PAGER/GIT_PAGER/GIT_TERMINAL_PROMPT) without clobbering explicit overrides', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gwa-run-shell-env-'));
+  try {
+    // Defaults kick in when the daemon environment does not set the variable.
+    const pagerRes = await executeBuiltinWorkspaceTool('run_shell', {
+      command: 'sh -c \'echo "PAGER=$PAGER GIT_PAGER=$GIT_PAGER PROMPT=$GIT_TERMINAL_PROMPT TERM=$TERM"\'',
+    }, { cwd: root, roots: [root] });
+    assert.equal(pagerRes.isError, false);
+    assert.match(pagerRes.output, /PAGER=cat/);
+    assert.match(pagerRes.output, /GIT_PAGER=cat/);
+    assert.match(pagerRes.output, /PROMPT=0/);
+    assert.match(pagerRes.output, /TERM=dumb/);
+
+    // Explicit daemon-environment overrides win over the defaults.
+    const previousPager = process.env.PAGER;
+    const previousGitPager = process.env.GIT_PAGER;
+    process.env.PAGER = 'less';
+    process.env.GIT_PAGER = 'delta';
+    try {
+      const overrideRes = await executeBuiltinWorkspaceTool('run_shell', {
+        command: 'sh -c \'echo "PAGER=$PAGER GIT_PAGER=$GIT_PAGER"\'',
+      }, { cwd: root, roots: [root] });
+      assert.equal(overrideRes.isError, false);
+      assert.match(overrideRes.output, /PAGER=less/);
+      assert.match(overrideRes.output, /GIT_PAGER=delta/);
+    } finally {
+      if (previousPager === undefined) delete process.env.PAGER;
+      else process.env.PAGER = previousPager;
+      if (previousGitPager === undefined) delete process.env.GIT_PAGER;
+      else process.env.GIT_PAGER = previousGitPager;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('buildDeterministicCompactionSummary merges 5-section state across repeated rollovers without recursive nesting and self-heals legacy summaries', () => {
   let summary = '';
   const batches = [

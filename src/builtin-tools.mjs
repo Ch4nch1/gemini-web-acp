@@ -556,6 +556,16 @@ function executeBuiltinRunShell(args, { cwd, roots, signal }) {
   const timeoutMs = Math.min(120_000, Math.max(1_000, Number.isInteger(args?.timeout_ms) ? args.timeout_ms : 30_000));
   const shellBin = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
   const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
+  // Unattended turns must never hang on interactive pagers or credential prompts inside
+  // spawned CLI tools; only set defaults the daemon environment has not overridden.
+  const shellEnv = {
+    ...process.env,
+    PAGER: process.env.PAGER || 'cat',
+    GIT_PAGER: process.env.GIT_PAGER || 'cat',
+    GIT_TERMINAL_PROMPT: process.env.GIT_TERMINAL_PROMPT || '0',
+    SYSTEMD_COLOR: process.env.SYSTEMD_COLOR || '0',
+    TERM: process.env.TERM || 'dumb',
+  };
 
   return new Promise((resolveShell) => {
     execFile(
@@ -566,6 +576,7 @@ function executeBuiltinRunShell(args, { cwd, roots, signal }) {
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         signal,
+        env: shellEnv,
       },
       (error, stdout, stderr) => {
         const combined = [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n' : '');
