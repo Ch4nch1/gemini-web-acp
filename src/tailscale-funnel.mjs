@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isPlainObject } from './constants.mjs';
+import { DEFAULT_NATIVE_MCP_CHIP_NAME, isPlainObject } from './constants.mjs';
 
 const MAC_APP_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
 
@@ -254,7 +254,7 @@ export function disableTailscaleFunnel({
 export function formatTunnelSetupGuide({
   status,
   gatewayPort,
-  chipAppName = 'WebCodex',
+  chipAppName = DEFAULT_NATIVE_MCP_CHIP_NAME,
   secretFile = '',
 } = {}) {
   const mcpUrl = status?.publicMcpUrl || `<your-https-tunnel>/mcp`;
@@ -264,9 +264,9 @@ export function formatTunnelSetupGuide({
     `Public Streamable HTTP MCP URL: ${mcpUrl}`,
     ...(secretFile ? [`OAuth / Bearer Passcode File: ${secretFile} (mode 0600)`] : []),
     '',
-    'Bind once in Gemini Web Custom Apps:',
-    `  1. Open Gemini Web Apps settings -> Add Custom MCP App ("${chipAppName}")`,
-    `  2. Enter Server URL: ${mcpUrl}`,
+    'Bind once in Gemini Custom Apps (Cloud MCP):',
+    '  1. Open Gemini Settings -> Connected Apps -> Add Custom MCP -> Cloud MCP',
+    `  2. Enter Server URL: ${mcpUrl} (Gemini auto-discovers app name "${chipAppName}" from serverInfo)`,
     '  3. Complete the OAuth 2.1 PKCE consent prompt using the passcode in the file above',
     '  4. Use `/transport auto` (auto-switches to native MCP in Task mode when tunnel is online, falls back to loopback WebCodex when offline).',
   ];

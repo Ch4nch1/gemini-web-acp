@@ -24,6 +24,7 @@ import {
   isAllowedLoopbackOrigin,
   isPlainObject,
   maxReactSteps as resolveMaxReactSteps,
+  nativeMcpChipName,
   nativeMcpEnabled,
   nativeMcpPort as resolveNativeMcpPort,
   nativeMcpSecretPath,
@@ -185,7 +186,7 @@ export class WebTaskCoordinator {
     nativeMcpGateway = null,
     tunnelStatusProvider = null,
     defaultTransport = defaultToolTransport(env),
-    nativeChipAppName = env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex',
+    nativeChipAppName = nativeMcpChipName(env),
     timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
     mcpSettleGraceMs = DEFAULT_MCP_SETTLE_GRACE_MS,
     reconnectGraceMs = DEFAULT_WS_RECONNECT_GRACE_MS,
@@ -2556,6 +2557,20 @@ export function createDaemonServer({
     const { pathname, searchParams } = url;
 
     if (pathname === '/internal/health' && req.method === 'GET') {
+      const isFastProbe = req.headers['x-gwa-fast-health'] === '1' || searchParams.get('fast') === '1';
+      if (isFastProbe) {
+        sendJson(res, 200, {
+          ok: true,
+          fast: true,
+          service: PACKAGE_NAME,
+          version: PACKAGE_VERSION,
+          pid: process.pid,
+          hostingMode: resolveDaemonHostingMode(env),
+          node: process.version,
+          now: now(),
+        });
+        return;
+      }
       const probeCwd = searchParams.get('cwd') || null;
       const wcStatus = await webcodex.probeStatus({ cwd: probeCwd });
       sendJson(res, 200, {
@@ -3062,8 +3077,8 @@ export async function listenWithSandboxFallback(daemon) {
 async function exitIfAlreadyServing(port, token, log) {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/internal/health`, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(1_500),
+      headers: { Authorization: `Bearer ${token}`, 'X-Gwa-Fast-Health': '1' },
+      signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) return false;
     const payload = await response.json();

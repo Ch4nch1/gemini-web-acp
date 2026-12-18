@@ -535,3 +535,78 @@ test('macOS background launch resolves .app bundle paths and builds open -g -n a
     '--no-first-run',
   ]);
 });
+
+test('fast /internal/health probe skips slow subprocess probes via X-Gwa-Fast-Health and ?fast=1', async () => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const token = 'f'.repeat(64);
+  const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
+  let slowProbeCalls = 0;
+  const slowWebcodex = {
+    async probeStatus() {
+      slowProbeCalls += 1;
+      await new Promise((r) => setTimeout(r, 3_200));
+      return { connected: false };
+    },
+  };
+  const daemon = createDaemonServer({ token, store, wsHub, webcodex: slowWebcodex });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  try {
+    const fastStart = Date.now();
+    for (const [suffix, extraHeaders] of [
+      ['', { 'X-Gwa-Fast-Health': '1' }],
+      ['?fast=1', {}],
+    ]) {
+      const fastRes = await endpoint.fetchImpl(`${endpoint.url}/internal/health${suffix}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...extraHeaders,
+        },
+      });
+      assert.equal(fastRes.status, 200);
+      const fastBody = await fastRes.json();
+      assert.equal(fastBody.service, 'gemini-web-acp');
+      assert.equal(fastBody.fast, true);
+    }
+    assert.equal(slowProbeCalls, 0);
+    assert.ok(Date.now() - fastStart < 1_000);
+  } finally {
+    await endpoint.close();
+    store.close();
+  }
+});
+
+test('stop-daemon diagnoses token-mismatched gemini-web-acp instances instead of mislabeling them foreign', async (t) => {
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const token = 'f'.repeat(64);
+  const wsHub = new ExtensionWsHub({ token, heartbeatIntervalMs: 0 });
+  const daemon = createDaemonServer({ token, store, wsHub });
+  const endpoint = await listenWithSandboxFallback(daemon);
+  const state = mkdtempSync(join(tmpdir(), 'gwa-token-mismatch-'));
+  try {
+    if (endpoint.transport !== 'tcp') {
+      t.skip('TCP loopback listen blocked by sandbox for subprocess CLI check');
+      return;
+    }
+
+    const boundPort = new URL(endpoint.url).port;
+    writeFileSync(join(state, 'loopback-id.txt'), `${'0'.repeat(64)}\n`, { mode: 0o600 });
+    const child = spawn(process.execPath, ['--no-warnings', CLI_SOURCE, 'stop-daemon'], {
+      env: {
+        ...process.env,
+        GEMINI_WEB_ACP_DIR: state,
+        GEMINI_WEB_ACP_PORT: String(boundPort),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += String(c); });
+    const exitCode = await new Promise((resolveExit) => child.on('close', resolveExit));
+    assert.equal(exitCode, 1);
+    assert.match(stderr, /different state directory or token/);
+    assert.match(stderr, /did not stop it/);
+  } finally {
+    await endpoint.close();
+    store.close();
+    rmSync(state, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AutoBootstrapTracker } from '../src/auto-bootstrap.mjs';
+import { DEFAULT_NATIVE_MCP_CHIP_NAME, nativeMcpChipName } from '../src/constants.mjs';
 import { WebTaskCoordinator } from '../src/daemon.mjs';
 import { createNativeMcpGateway, NATIVE_MCP_PROTOCOL_VERSION } from '../src/native-mcp-gateway.mjs';
 import { TaskStore } from '../src/store.mjs';
@@ -464,7 +465,10 @@ test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTask
     assert.match(sentPayloads[0].text, /gwa_mcp_call/);
     assert.equal(sentPayloads[0].gatewayActiveTurnsDuringSend, 0);
 
-    // Case B: Tunnel comes online -> 'auto' switches to 'native' on a fresh session (chipAppName='WebCodex', activeTurn registered, no gwa_mcp_call prompt injection)
+    // Case B: Tunnel comes online -> 'auto' switches to 'native' on a fresh session (chipAppName matches Cloud MCP Title-Cased serverInfo name, activeTurn registered, no gwa_mcp_call prompt injection)
+    assert.equal(DEFAULT_NATIVE_MCP_CHIP_NAME, 'Gemini Web Acp Native Mcp');
+    assert.equal(nativeMcpChipName({}), 'Gemini Web Acp Native Mcp');
+    assert.equal(nativeMcpChipName({ GEMINI_WEB_ACP_NATIVE_CHIP: 'CustomChip' }), 'CustomChip');
     funnelOnline = true;
     coordinator.getTunnelStatus({ force: true });
     assert.equal(coordinator.resolveEffectiveTransport('auto', 'task'), 'native');
@@ -484,7 +488,7 @@ test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTask
     });
     await coordinator.waitForIdle();
     assert.equal(sentPayloads.length, 2);
-    assert.equal(sentPayloads[1].chipAppName, 'WebCodex');
+    assert.equal(sentPayloads[1].chipAppName, 'Gemini Web Acp Native Mcp');
     assert.doesNotMatch(sentPayloads[1].text, /gwa_mcp_call/);
     assert.equal(sentPayloads[1].gatewayActiveTurnsDuringSend, 1);
     // Unregistered cleanly in finally{}

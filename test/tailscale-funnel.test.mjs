@@ -130,11 +130,12 @@ test('getTunnelStatus, enableTailscaleFunnel, and disableTailscaleFunnel handle 
   const guide = formatTunnelSetupGuide({
     status: enabled.status,
     gatewayPort: 18770,
-    chipAppName: 'WebCodex',
     secretFile: '/tmp/state/native-mcp-secret.txt',
   });
   assert.match(guide, /127\.0\.0\.1:18770/);
   assert.match(guide, /ACTIVE/);
+  assert.match(guide, /Cloud MCP/);
+  assert.match(guide, /Gemini Web Acp Native Mcp/);
   assert.match(guide, /\/transport auto/);
 
   const disabled = disableTailscaleFunnel({

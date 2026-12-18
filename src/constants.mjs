@@ -11,6 +11,7 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export const DEFAULT_PORT = 18769;
 export const DEFAULT_NATIVE_MCP_PORT = 18770;
+export const DEFAULT_NATIVE_MCP_CHIP_NAME = 'Gemini Web Acp Native Mcp';
 export const DEFAULT_WEBCODEX_PORT = 3006;
 export const VALID_TOOL_TRANSPORTS = Object.freeze(['auto', 'loopback', 'native', 'none']);
 
@@ -394,6 +395,13 @@ export function nativeMcpPort(env = process.env) {
 export function nativeMcpEnabled(env = process.env) {
   const parsed = parseOptionalBoolEnv(env.GEMINI_WEB_ACP_NATIVE_MCP);
   return parsed !== null ? parsed : true;
+}
+
+export function nativeMcpChipName(env = process.env) {
+  const raw = typeof env?.GEMINI_WEB_ACP_NATIVE_CHIP === 'string'
+    ? env.GEMINI_WEB_ACP_NATIVE_CHIP.trim()
+    : '';
+  return raw || DEFAULT_NATIVE_MCP_CHIP_NAME;
 }
 
 export function nativeMcpSecretPath(env = process.env) {

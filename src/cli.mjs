@@ -24,6 +24,7 @@ import {
   ensureStateDir,
   ensureToken,
   launchdLabel,
+  nativeMcpChipName,
   nativeMcpPort,
   nativeMcpSecretPath,
   port,
@@ -304,10 +305,26 @@ function probeTcp(portNumber, timeoutMs = 400) {
   });
 }
 
-async function readOwnedDaemonHealth() {
+async function readOwnedDaemonHealth({ timeoutMs = 8_000 } = {}) {
   try {
-    const payload = await queryDaemonEndpoint('/internal/health');
+    const payload = await queryDaemonEndpoint('/internal/health', {
+      timeoutMs,
+      headers: { 'X-Gwa-Fast-Health': '1' },
+    });
     return payload?.service === PACKAGE_NAME ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPublicDaemonHealth({ timeoutMs = 2_500 } = {}) {
+  try {
+    const response = await fetch(`${baseUrl()}/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    const payload = await response.json();
+    return payload && typeof payload === 'object' ? payload : null;
   } catch {
     return null;
   }
@@ -341,13 +358,14 @@ export function probeLoadedLaunchdAgent({
   }
 }
 
-async function queryDaemonEndpoint(pathname, { method = 'GET', body, timeoutMs = 2000 } = {}) {
+async function queryDaemonEndpoint(pathname, { method = 'GET', body, headers = {}, timeoutMs = 8_000 } = {}) {
   const tok = readFileSync(tokenPath(), 'utf8').trim();
   const response = await fetch(`${baseUrl()}${pathname}`, {
     method,
     headers: {
       Authorization: `Bearer ${tok}`,
       ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
     },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
@@ -447,7 +465,14 @@ if (isCliEntryPoint(process.argv[1])) {
     const current = await readOwnedDaemonHealth();
     const listening = await probeTcp(portNumber);
     if (!current && listening) {
-      console.error(`Port ${portNumber} is in use by a process that is not a ${PACKAGE_NAME} daemon. This command did not stop it.`);
+      const publicHealth = await readPublicDaemonHealth();
+      if (publicHealth?.service === PACKAGE_NAME) {
+        console.error(
+          `Port ${portNumber} is running a ${PACKAGE_NAME} daemon (v${publicHealth.version || 'unknown'}) initialized with a different state directory or token (expected ${tokenPath()}). Align GEMINI_WEB_ACP_DIR or restart ${launchdInfo.loaded ? launchdInfo.target : 'that daemon instance'}. This command did not stop it.`,
+        );
+      } else {
+        console.error(`Port ${portNumber} is in use by a process that is not a ${PACKAGE_NAME} daemon. This command did not stop it.`);
+      }
       process.exitCode = 1;
     } else {
       if (current) {
@@ -595,7 +620,7 @@ if (isCliEntryPoint(process.argv[1])) {
       t3BaseDir: t3Dir || undefined,
       installDir: dirname(CLI_PATH),
       browserStatus: controller.status(),
-      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 1500 }),
+      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 8000 }),
     });
     if (jsonMode) {
       console.log(JSON.stringify(report, null, 2));
@@ -669,7 +694,7 @@ if (isCliEntryPoint(process.argv[1])) {
       t3BaseDir: t3Dir,
       installDir: dirname(CLI_PATH),
       browserStatus: controller.status(),
-      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 1500 }),
+      queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 8000 }),
     });
     console.log('');
     console.log(formatDoctorReport(report));
@@ -711,7 +736,7 @@ if (isCliEntryPoint(process.argv[1])) {
     const secretFile = nativeMcpSecretPath();
     ensureNativeMcpSecret(secretFile);
     const gwPort = nativeMcpPort();
-    const chipAppName = process.env.GEMINI_WEB_ACP_NATIVE_CHIP || 'WebCodex';
+    const chipAppName = nativeMcpChipName();
     if (action === 'up' || action === 'enable') {
       const res = enableTailscaleFunnel({ gatewayPort: gwPort });
       if (!res.ok) {
