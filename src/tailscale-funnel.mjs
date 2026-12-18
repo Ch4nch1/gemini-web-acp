@@ -4,6 +4,18 @@ import { resolve } from 'node:path';
 import { DEFAULT_NATIVE_MCP_CHIP_NAME, isPlainObject } from './constants.mjs';
 
 const MAC_APP_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+const LAUNCHD_XPC_ENV_KEYS = ['XPC_SERVICE_NAME', 'XPC_FLAGS', 'LAUNCH_JOB_LABEL', '__CFBundleIdentifier'];
+
+// macOS Tailscale.app is a combined GUI+CLI binary that crashes with SIGABRT when invoked
+// as a CLI subprocess under a launchd daemon that inherits XPC_SERVICE_NAME.
+export function sanitizeTailscaleEnv(env = process.env) {
+  if (!env || typeof env !== 'object') return env;
+  const clean = { ...env };
+  for (const key of LAUNCHD_XPC_ENV_KEYS) {
+    delete clean[key];
+  }
+  return clean;
+}
 
 function execFileAsync(file, args, options, execFileImpl = execFile) {
   return new Promise((resolveExec) => {
@@ -178,10 +190,11 @@ export function getTunnelStatus({
     };
   }
 
+  const tsEnv = sanitizeTailscaleEnv(env);
   const stRes = spawnSyncImpl(cliPath, ['status', '--json'], {
     encoding: 'utf8',
     timeout: 5_000,
-    env,
+    env: tsEnv,
   });
   const stJson = safeParseJson(stRes?.stdout);
   const backendState = typeof stJson?.BackendState === 'string'
@@ -195,7 +208,7 @@ export function getTunnelStatus({
     const fnRes = spawnSyncImpl(cliPath, ['funnel', 'status', '--json'], {
       encoding: 'utf8',
       timeout: 5_000,
-      env,
+      env: tsEnv,
     });
     const fnJson = safeParseJson(fnRes?.stdout);
     funnelActive = isFunnelForwardingToPort(fnJson, gatewayPort);
@@ -247,10 +260,11 @@ export async function getTunnelStatusAsync({
     };
   }
 
+  const tsEnv = sanitizeTailscaleEnv(env);
   const stRes = await execFileAsync(cliPath, ['status', '--json'], {
     encoding: 'utf8',
     timeout: 5_000,
-    env,
+    env: tsEnv,
   }, execFileImpl);
   const stJson = safeParseJson(stRes?.stdout);
   const backendState = typeof stJson?.BackendState === 'string'
@@ -264,7 +278,7 @@ export async function getTunnelStatusAsync({
     const fnRes = await execFileAsync(cliPath, ['funnel', 'status', '--json'], {
       encoding: 'utf8',
       timeout: 5_000,
-      env,
+      env: tsEnv,
     }, execFileImpl);
     const fnJson = safeParseJson(fnRes?.stdout);
     funnelActive = isFunnelForwardingToPort(fnJson, gatewayPort);
@@ -307,16 +321,17 @@ export function enableTailscaleFunnel({
     };
   }
 
+  const tsEnv = sanitizeTailscaleEnv(env);
   let runRes = spawnSyncImpl(cliPath, ['funnel', '--bg', '--yes', String(gatewayPort)], {
     encoding: 'utf8',
     timeout: 15_000,
-    env,
+    env: tsEnv,
   });
   if (runRes?.status !== 0 && /unknown flag|flag provided but not defined/i.test(String(runRes?.stderr || ''))) {
     runRes = spawnSyncImpl(cliPath, ['funnel', '--bg', String(gatewayPort)], {
       encoding: 'utf8',
       timeout: 15_000,
-      env,
+      env: tsEnv,
     });
   }
 
@@ -324,7 +339,7 @@ export function enableTailscaleFunnel({
   if (runRes?.status !== 0) {
     let detail = combinedOut || `tailscale funnel exited with status ${runRes?.status ?? 'unknown'}`;
     if (/funnel.*not enabled|\bf\/funnel\?node=/i.test(detail)) {
-      const stRes = spawnSyncImpl(cliPath, ['status', '--json'], { encoding: 'utf8', timeout: 4_000, env });
+      const stRes = spawnSyncImpl(cliPath, ['status', '--json'], { encoding: 'utf8', timeout: 4_000, env: tsEnv });
       const loginName = parseTailscaleLoginName(safeParseJson(stRes?.stdout));
       const accountHint = loginName
         ? `Tip: Sign into Tailscale Admin in your browser as "${loginName}" (matching this machine's tailnet account) — opening the activation link under a different browser account returns "404 node not found".`
@@ -363,16 +378,17 @@ export function disableTailscaleFunnel({
     };
   }
 
+  const tsEnv = sanitizeTailscaleEnv(env);
   let runRes = spawnSyncImpl(cliPath, ['funnel', '--https=443', 'off'], {
     encoding: 'utf8',
     timeout: 10_000,
-    env,
+    env: tsEnv,
   });
   if (runRes?.status !== 0) {
     runRes = spawnSyncImpl(cliPath, ['funnel', 'reset'], {
       encoding: 'utf8',
       timeout: 10_000,
-      env,
+      env: tsEnv,
     });
   }
   const combinedOut = [runRes?.stdout, runRes?.stderr].filter(Boolean).join('\n').trim();

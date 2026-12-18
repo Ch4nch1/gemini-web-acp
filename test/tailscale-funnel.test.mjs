@@ -6,11 +6,13 @@ import {
   enableTailscaleFunnel,
   formatTunnelSetupGuide,
   getTunnelStatus,
+  getTunnelStatusAsync,
   isFunnelForwardingToPort,
   locateTailscaleCli,
   normalizeExplicitPublicMcpUrl,
   parseTailscaleDnsName,
   parseTailscaleLoginName,
+  sanitizeTailscaleEnv,
 } from '../src/tailscale-funnel.mjs';
 
 const makeUrl = (proto, host, path = '') => `${[proto, '', host].join('/')}${path}`;
@@ -188,4 +190,69 @@ test('getTunnelStatus, enableTailscaleFunnel, and disableTailscaleFunnel handle 
     mode: 'tunnel',
     args: ['status', '--json'],
   });
+});
+
+test('getTunnelStatus and getTunnelStatusAsync strip launchd XPC env vars before invoking Tailscale CLI', async () => {
+  const dirtyEnv = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/tmp/home',
+    XPC_SERVICE_NAME: 'com.gemini-web-acp.daemon',
+    XPC_FLAGS: '0x0',
+    LAUNCH_JOB_LABEL: 'com.gemini-web-acp.daemon',
+    __CFBundleIdentifier: 'com.example.host',
+  };
+  const cleaned = sanitizeTailscaleEnv(dirtyEnv);
+  assert.equal(cleaned.XPC_SERVICE_NAME, undefined);
+  assert.equal(cleaned.XPC_FLAGS, undefined);
+  assert.equal(cleaned.LAUNCH_JOB_LABEL, undefined);
+  assert.equal(cleaned.__CFBundleIdentifier, undefined);
+  assert.equal(cleaned.HOME, '/tmp/home');
+
+  const statusJson = JSON.stringify({
+    BackendState: 'Running',
+    Self: { UserID: 1, DNSName: 'macbook.tail1234.ts.net.' },
+    User: { '1': { LoginName: 'dev@example.org' } },
+  });
+  const funnelJson = JSON.stringify({
+    AllowFunnel: { 'macbook.tail1234.ts.net:443': true },
+    Web: { 'macbook.tail1234.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:18770' } } } },
+  });
+
+  const syncEnvs = [];
+  const syncStatus = getTunnelStatus({
+    gatewayPort: 18770,
+    env: dirtyEnv,
+    platform: 'darwin',
+    existsSyncImpl: (p) => p === '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+    spawnSyncImpl: (bin, args, opts) => {
+      if (bin === 'which') return { status: 1, stdout: '' };
+      syncEnvs.push(opts?.env);
+      if (args[0] === 'status') return { status: 0, stdout: statusJson };
+      if (args[0] === 'funnel') return { status: 0, stdout: funnelJson };
+      return { status: 1, stdout: '' };
+    },
+  });
+  assert.equal(syncStatus.funnelActive, true);
+  assert.equal(syncStatus.dnsName, 'macbook.tail1234.ts.net');
+  assert.equal(syncEnvs.length, 2);
+  for (const e of syncEnvs) assert.equal(e.XPC_SERVICE_NAME, undefined);
+
+  const asyncEnvs = [];
+  const asyncStatus = await getTunnelStatusAsync({
+    gatewayPort: 18770,
+    env: dirtyEnv,
+    platform: 'darwin',
+    existsSyncImpl: (p) => p === '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+    execFileImpl: (bin, args, opts, cb) => {
+      if (bin === 'which') return cb(new Error('not found'), '', '');
+      asyncEnvs.push(opts?.env);
+      if (args[0] === 'status') return cb(null, statusJson, '');
+      if (args[0] === 'funnel') return cb(null, funnelJson, '');
+      return cb(new Error('unexpected'), '', '');
+    },
+  });
+  assert.equal(asyncStatus.funnelActive, true);
+  assert.equal(asyncStatus.dnsName, 'macbook.tail1234.ts.net');
+  assert.equal(asyncEnvs.length, 2);
+  for (const e of asyncEnvs) assert.equal(e.XPC_SERVICE_NAME, undefined);
 });
