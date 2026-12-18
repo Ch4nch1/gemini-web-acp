@@ -1,6 +1,6 @@
 # Changelog / 版本发布说明
 
-## Unreleased
+## v0.5.0 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）
 
@@ -10,13 +10,23 @@
 - **遗留清理**：T3 Code 设置中遗留的 `gemini-mac-app` provider 由下一次 `setup --apply` 自动删除；`GEMINI_WEB_ACP_MAC_PORT`（18768）不再使用。
 - **保留不变**：Web 端全部能力（ACP v1、多页签并发、内置/WebCodex 双引擎、原生 Cloud MCP 网关、`/pull`、用量账本）与 `host-mcp` stdio 注入路径均不受影响。
 
-### English Release Notes (Unreleased)
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.0.tar.gz`：开箱即用单仓全量运行包（Node 24 核心、内置回退工具、MV3 扩展、许可证与校验脚本；较 v0.4.0 瘦身约 22%）
+- `gemini-web-acp-extension-v0.5.0.zip`：独立 Chrome MV3 扩展包（`ISOLATED` world）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.0`)
 
 Removes the macOS official `Gemini.app` AX bridge slice absorbed in v0.4.0 (`src/mac-app/*` + `swift/*`, ~6.9k lines), returning to the standard-interface, platform-generic single-bridge positioning. Platform-specific GUI automation depends on macOS TCC grants and private accessibility fingerprints (fragile against `Gemini.app` updates) and duplicated a full daemon/acp/store state machine parallel to the main stack; its generic value is covered by standard-interface equivalents: `host-mcp` (stdio) or `native-mcp-gateway` (HTTP) inject local tools into any MCP-capable app, and `/pull` keeps Web-side conversation discovery and continuation.
 
 - **Removed** the `mac-acp` / `mac-daemon` / `mcp-shim` / `build-ax` / `authorize-ax` / `install-cua` / `mac-status` / `stop-mac-daemon` / `restart-mac-daemon` subcommands and the `--with-mac-app` / `--without-mac-app` / `--copy-mcp-shim` flags; `setup` / `init` / `doctor` no longer probe for `Gemini.app`.
 - **Legacy cleanup**: a leftover `gemini-mac-app` provider in T3 Code settings is deleted automatically by the next `setup --apply`; `GEMINI_WEB_ACP_MAC_PORT` (18768) is no longer used.
 - **Unchanged**: all Web-side capabilities (ACP v1, multi-tab concurrency, built-in/WebCodex dual engine, native Cloud MCP gateway, `/pull`, usage ledger) and the `host-mcp` stdio injection path.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.0.tar.gz`: out-of-the-box single-repo runtime bundle (Node 24 core, built-in fallback tools, MV3 extension, licenses, and verification scripts; ~22% smaller than v0.4.0)
+- `gemini-web-acp-extension-v0.5.0.zip`: standalone Chrome MV3 extension bundle (`ISOLATED` world)
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
 
 ## v0.4.0 (2026-12-18)
 
