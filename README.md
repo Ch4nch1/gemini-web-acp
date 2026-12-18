@@ -9,7 +9,15 @@
 
 把 **Gemini Web**（浏览器网页版）变成任意 ACP v1 宿主（T3 Code / Orca / Zed 等）可调度的编码代理后端。零第三方 npm 依赖，纯 Node.js ≥ 24 + Chrome MV3 扩展；所有对外接口都是标准 ACP / MCP，不绑定任何单一平台或桌面应用。
 
-**它解决什么问题**：Gemini 网页版有免费额度，但没有 API。本项目用受管独立 Chromium 多页签并发驱动网页版，把它包装成标准 ACP v1 智能体——宿主编排器照常派发任务、调用工具、审批权限，网页版在后台页签里默默干活，不抢你的焦点，也不碰你日常浏览器的登录态。
+**它解决什么问题**：把你在浏览器中已登录的 Gemini Web 会话通过标准 ACP / MCP 协议桥接到本地开发工作流——受管独立 Chromium 在后台页签中配合宿主编排器执行任务、调用工具与审批权限，不抢日常浏览器焦点，也不碰日常浏览器的登录态（实验性个人工具；需要稳定配额与合规 SLA 请直接使用官方 Gemini API）。
+
+> [!WARNING]
+> **风险与合规声明 / Risk & Compliance Disclaimer**
+> - **非官方实验工具**：本项目为个人实验性工具，与 Google 无任何关联、合作或背书。
+> - **服务条款与账号风控**：通过浏览器扩展自动化操作 `gemini.google.com` 可能违反 [Google 服务条款](https://policies.google.com/terms) 与 [生成式 AI 附加服务条款](https://policies.google.com/terms/generative-ai)，存在触发验证码、限流、降级甚至封号的风险。请仅在备用测试账号上使用，严禁用于批量抓取或绕过服务限制；正式、生产或高频工作流请使用官方 Google AI Studio / Gemini API。
+> - **前端稳定性与本机安全**：网页端 DOM 结构随时可能改版导致选择器与自动化失效；请保持默认安全护栏开启，切勿在守护进程环境变量中存入敏感或生产密钥。
+>
+> **Unofficial & Experimental**: This project is an independent, experimental personal tool and is not affiliated with or endorsed by Google. Automating `gemini.google.com` via a browser extension may violate the Google Terms of Service and Generative AI Additional Terms, risking CAPTCHAs, rate limiting, throttling/degradation, or account suspension. Use only with a dedicated/secondary test account, never for bulk scraping or bypassing service limits, and use the official Google AI Studio / Gemini API for production, high-frequency, or compliant workloads. Web DOM changes may break automation at any time; keep default security guardrails enabled and never place sensitive/production secrets in daemon environment variables.
 
 ## 目录
 
@@ -31,14 +39,14 @@
 ## 特性
 
 - **标准 ACP v1**：完整会话生命周期（`session/new` / `load` / `fork` / `compact`）、细粒度 `session/request_permission` 权限回调、`elicitation/create` 表单问答、标准 `plan` 进度卡片、多模态图片输入。
-- **多页签并发**：受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket，多个会话页签后台并发生成，`2200ms` 轮换破除后台降频，绝不抢焦点。
+- **多页签并发**：受管独立 Chromium Profile + `/ws/extension` 持久 WebSocket，多个会话页签在受管独立 Profile 中后台保活与调度，不抢占日常浏览器焦点。
 - **双引擎本地工具**：安装 [`webcodex`](https://github.com/yyjeqhc/webcodex) 后自动升级为 8 工具异步长任务引擎；未安装时自动回退到内置 Node 24 零依赖 4 工具集（读 / 搜 / 改 / 跑 Shell），解压即用。
 - **宿主 MCP 直通**：宿主下发的 stdio `mcpServers` 按会话挂载进同一工具循环，凭据不落盘。
 - **原生 Cloud MCP 网关**：物理隔离端口上的 OAuth 2.1 PKCE Streamable HTTP `/mcp`（零明文令牌落盘），配合 Tailscale Funnel 让 Gemini 网页版直接调用本机工具；`/transport auto` 在本机回环与云端原生之间零开销自动切换。
 - **标准接口注入本地工具**：三条 MCP 通道覆盖所有客户端形态——`mcp-bridge`（stdio）、原生网关（HTTP + OAuth 2.1）、`host-mcp`（只读观测），让 IDE、桌面助手、Gemini 网页版或其他 agent 各走各的门，用上同一套本机工具面。
 - **长任务可靠性**：五段式无损压缩换页（零静默截断）、流式 DOM 重排防丢尾、分级 JSON 修复引擎（带精确 `line:col` 诊断回传）、回合静默看门狗。
 - **会话接力**：`/pull` 把网页已开页签与历史会话导入当前会话继续协作；首调自动裁剪宿主静态模板并注入工作区摘要。
-- **零配额用量账本**：本地 SQLite 统计任务/步数/字符用量，无需任何 token API。
+- **本地用量账本**：基于本地 SQLite 统计任务/步数/字符，不发起额外网络请求。
 
 ## 环境要求
 
@@ -286,6 +294,12 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `allow-always` 细粒度范围 | 仅按安全子命令（如 `cmd:git:status`）与根目录内纯 `edit` 缓存；永不缓存 `delete` 与解释器命令 | `GEMINI_WEB_ACP_STRICT_PERMISSION_GRANTS=0` |
 | Google 原生确认卡 | 默认唤出页签由用户真实点击，绝不静默代点安全弹窗 | `GEMINI_WEB_ACP_AUTO_CLICK_NATIVE_CARD=1` 恢复宿主代点 |
 | JSON 分级修复 | 仅自动修复不改写语义的尾部噪声；字符串内部破坏一律报错提示 AI 重发 | `GEMINI_WEB_ACP_JSON_POLICY=strict` 关闭全部自动修复 |
+
+**使用建议**：
+
+- 仅使用备用测试账号登录受管浏览器 Profile，避免影响主力 Google 账号。
+- 保持默认 HITL 人工确认护栏（日常避免使用 `--yolo` 全自动放行）。
+- 不要在守护进程环境变量中存放生产密钥；Tailscale Funnel 仅在明确需要远程接入时开启。
 
 ## 架构概览
 
