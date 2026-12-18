@@ -442,3 +442,55 @@ test('Unified repository bundles swift/ in package.json and passes swiftc -typec
   );
   assert.equal(res.status, 0, res.stderr || res.stdout);
 });
+
+test('startMcpShim auto-spawns mac-daemon once on connection failure and retries initialize cleanly', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'gwa-shim-autospawn-'));
+  let online = false;
+  let spawnCalls = 0;
+
+  const shimIn = new PassThrough();
+  const shimOut = new PassThrough();
+  const rl = startMcpShim({
+    input: shimIn,
+    output: shimOut,
+    env: { GEMINI_WEB_ACP_MAC_DIR: stateRoot },
+    url: `${['http:', '', '127.0.0.1:18768'].join('/')}/mcp`,
+    token: 's'.repeat(64),
+    autoSpawn: true,
+    enableSseNotifications: false,
+    spawnImpl: () => {
+      spawnCalls += 1;
+      online = true;
+      return { unref() {} };
+    },
+    fetchImpl: async (target) => {
+      if (!online) throw new Error('connect ECONNREFUSED 127.0.0.1:18768');
+      if (String(target).endsWith('/internal/health')) {
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Mcp-Session-Id': 'autospawn-sid' }),
+        async text() {
+          return JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } } },
+          });
+        },
+      };
+    },
+  });
+  const peer = createRpcPeer(shimIn, shimOut);
+
+  try {
+    const res = await peer.call('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    assert.equal(spawnCalls, 1);
+    assert.equal(res.result.protocolVersion, '2025-06-18');
+  } finally {
+    rl.close();
+    peer.close();
+    rmSync(stateRoot, { recursive: true, force: true });
+  }
+});

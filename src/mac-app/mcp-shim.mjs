@@ -1,18 +1,42 @@
-import { readFileSync } from 'node:fs';
+import { spawn as realSpawn } from 'node:child_process';
+import { openSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import readline from 'node:readline';
-import { PACKAGE_NAME, macBaseUrl, macTokenPath } from './config.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  PACKAGE_NAME,
+  ensureStateDir,
+  ensureToken,
+  macBaseUrl,
+  macStateDir,
+  macTokenPath,
+  sleep,
+} from './config.mjs';
+
+const CLI_ENTRYPOINT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
 
 export function startMcpShim({
   input = process.stdin,
   output = process.stdout,
   env = process.env,
   url = `${macBaseUrl(env)}/mcp`,
-  token = readFileSync(macTokenPath(env), 'utf8').trim(),
+  token = null,
   fetchImpl = fetch,
+  autoSpawn = fetchImpl === fetch && env.GEMINI_WEB_ACP_AUTO_SPAWN !== '0',
+  spawnImpl = realSpawn,
+  cliPath = CLI_ENTRYPOINT,
   enableSseNotifications = true,
 } = {}) {
+  const bearerToken = typeof token === 'string' && token
+    ? token
+    : (() => {
+        ensureStateDir(macStateDir(env));
+        return ensureToken(macTokenPath(env));
+      })();
+  const healthUrl = url.replace(/\/mcp(?:\/cua)?\/?$/, '/internal/health');
   let sessionId = null;
   let sseController = null;
+  let autoSpawnPromise = null;
   let closed = false;
 
   function emitError(id, detail) {
@@ -24,6 +48,42 @@ export function startMcpShim({
     })}\n`);
   }
 
+  async function tryAutoSpawnMacDaemonOnce() {
+    if (!autoSpawn) return false;
+    if (!autoSpawnPromise) {
+      autoSpawnPromise = (async () => {
+        try {
+          const dir = ensureStateDir(macStateDir(env));
+          const logFd = openSync(join(dir, 'daemon.log'), 'a');
+          const child = spawnImpl(process.execPath, ['--no-warnings', cliPath, 'mac-daemon'], {
+            detached: true,
+            stdio: ['ignore', logFd, logFd],
+            env: { ...env },
+          });
+          child.unref?.();
+          const deadline = Date.now() + 6_000;
+          while (Date.now() < deadline) {
+            try {
+              const probe = await fetchImpl(healthUrl, {
+                headers: { Authorization: `Bearer ${bearerToken}` },
+                signal: AbortSignal.timeout(1_000),
+              });
+              if (probe.ok) return true;
+            } catch {}
+            await sleep(150);
+          }
+        } catch {
+          // Sandboxed MCP hosts (such as Gemini.app Seatbelt) may block detached child spawning;
+          // caller falls back to reporting instructions to start mac-daemon from Terminal.
+        }
+        return false;
+      })().finally(() => {
+        autoSpawnPromise = null;
+      });
+    }
+    return autoSpawnPromise;
+  }
+
   function connectNotificationStream(activeSid) {
     if (!enableSseNotifications || !activeSid || sseController || closed) return;
     sseController = new AbortController();
@@ -33,7 +93,7 @@ export function startMcpShim({
           method: 'GET',
           headers: {
             Accept: 'text/event-stream',
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${bearerToken}`,
             'Mcp-Session-Id': activeSid,
           },
           signal: sseController.signal,
@@ -63,9 +123,11 @@ export function startMcpShim({
     })();
   }
 
+  // Serialize stdin JSON-RPC lines in order so `initialize` completes before `notifications/initialized` / `tools/list`
+  let lineChain = Promise.resolve();
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
 
-  rl.on('line', async (line) => {
+  async function processLine(line) {
     const trimmed = line.trim();
     if (!trimmed) return;
 
@@ -76,19 +138,36 @@ export function startMcpShim({
       return;
     }
 
-    const headers = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      Authorization: `Bearer ${token}`,
+    const buildHeaders = () => {
+      const headers = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${bearerToken}`,
+      };
+      if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+      return headers;
     };
-    if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+
+    const postOnce = () => fetchImpl(url, {
+      method: 'POST',
+      headers: buildHeaders(),
+      body: JSON.stringify(message),
+    });
 
     try {
-      const response = await fetchImpl(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(message),
-      });
+      let response;
+      try {
+        response = await postOnce();
+      } catch (netErr) {
+        if (await tryAutoSpawnMacDaemonOnce()) {
+          response = await postOnce();
+        } else {
+          throw new Error(
+            `${netErr?.message || String(netErr)} (mac-daemon offline; run "${PACKAGE_NAME} restart-mac-daemon" in Terminal)`,
+          );
+        }
+      }
+
       const returned = response.headers.get('mcp-session-id');
       if (returned) {
         sessionId = returned;
@@ -108,6 +187,10 @@ export function startMcpShim({
     } catch (error) {
       emitError(message.id, error?.message || String(error));
     }
+  }
+
+  rl.on('line', (line) => {
+    lineChain = lineChain.then(() => processLine(line)).catch(() => {});
   });
 
   rl.on('close', () => {
@@ -116,7 +199,7 @@ export function startMcpShim({
     if (!sessionId) return;
     fetchImpl(url, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}`, 'Mcp-Session-Id': sessionId },
+      headers: { Authorization: `Bearer ${bearerToken}`, 'Mcp-Session-Id': sessionId },
     }).catch(() => {});
   });
 
