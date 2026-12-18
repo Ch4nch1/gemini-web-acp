@@ -7,7 +7,7 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/<owner>/gemini-web-acp/main/scripts/install.sh | sh
-#   sh scripts/install.sh --from-tarball ./dist/gemini-web-acp-v0.3.0.tar.gz
+#   sh scripts/install.sh --from-tarball ./dist/gemini-web-acp-v0.4.0.tar.gz
 
 REPO="${GEMINI_WEB_ACP_REPO:-}"
 VERSION="${GEMINI_WEB_ACP_VERSION:-latest}"
@@ -39,7 +39,7 @@ Usage: install.sh [options]
   --from-tarball PATH   Install from a local gemini-web-acp-v*.tar.gz release archive
   --checksums PATH      Optional SHA256SUMS.txt file for local tarball verification
   --repo OWNER/REPO     GitHub repository for downloading release archives
-  --version TAG         Release tag (e.g. v0.3.0) or "latest" (default: latest)
+  --version TAG         Release tag (e.g. v0.4.0) or "latest" (default: latest)
   --prefix DIR          Install directory (default: ~/.local/share/gemini-web-acp)
   --bin-dir DIR         Launcher bin directory (default: ~/.local/bin)
   --init                Run 'gemini-web-acp init' immediately after installation

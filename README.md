@@ -8,14 +8,14 @@
 
 **首选推荐组合：T3 Code（ACP 宿主）+ WebCodex（本地工作区引擎）**。
 
-从 GitHub Releases 下载 `gemini-web-acp-v0.3.0.tar.gz` 与 `SHA256SUMS.txt` 即可开箱使用（前置要求：**Node.js >= 24** + 任意 Chromium 系浏览器）。**零第三方 npm 依赖，无需 `npm install`**；未安装 `webcodex` 时会自动回退到内置 Node 24 工作区工具集（4 工具），**但强烈推荐安装 [`webcodex`](https://github.com/yyjeqhc/webcodex)** 以解锁 8 工具异步长任务托管（`observe_jobs` / `stop_job`）与多仓库隔离；守护进程默认采用 `acp-autospawn` 按需后台拉起，无需预配常驻服务。
+从 GitHub Releases 下载 `gemini-web-acp-v0.4.0.tar.gz` 与 `SHA256SUMS.txt` 即可开箱使用（前置要求：**Node.js >= 24** + 任意 Chromium 系浏览器）。**零第三方 npm 依赖，无需 `npm install`**；未安装 `webcodex` 时会自动回退到内置 Node 24 工作区工具集（4 工具），**但强烈推荐安装 [`webcodex`](https://github.com/yyjeqhc/webcodex)** 以解锁 8 工具异步长任务托管（`observe_jobs` / `stop_job`）与多仓库隔离；守护进程默认采用 `acp-autospawn` 按需后台拉起，无需预配常驻服务。
 
 ### 方式 A：让 AI 帮你装（推荐，复制提示词给 Claude Code / Codex / Cursor 等任意 AI）
 
 将下面这段提示词直接发给你手头已有的 AI 编程助手，它会自动完成校验、解压与宿主注册，并在唯一需要人工登录浏览器的步骤停下来等你：
 
 ```text
-请帮我安装并配置 gemini-web-acp（Release 包位于当前目录或 ~/Downloads 下的 gemini-web-acp-v0.3.0.tar.gz）：
+请帮我安装并配置 gemini-web-acp（Release 包位于当前目录或 ~/Downloads 下的 gemini-web-acp-v0.4.0.tar.gz）：
 1. 检查本机 node -v >= 24；如有 SHA256SUMS.txt，先做 SHA-256 校验。
 2. 将压缩包解压到 ~/.local/share/gemini-web-acp（避免放在 ~/Desktop 或 ~/Documents 触发 macOS TCC 限制）。
 3. 执行 node --no-warnings ~/.local/share/gemini-web-acp/src/cli.mjs setup --t3-dir ~/.t3 --apply 注册到 T3 Code（无损备份原 settings.json）。
@@ -30,7 +30,7 @@
 ```bash
 # 1. 从本地 Release 包（或 --repo OWNER/REPO）一键校验并安装到 ~/.local/share/gemini-web-acp
 #    同时在 ~/.local/bin/gemini-web-acp 生成锁定 Node 24 的启动脚本（免疫 macOS GUI 找不到 nvm PATH）
-sh scripts/install.sh --from-tarball ./gemini-web-acp-v0.3.0.tar.gz --checksums ./SHA256SUMS.txt
+sh scripts/install.sh --from-tarball ./gemini-web-acp-v0.4.0.tar.gz --checksums ./SHA256SUMS.txt
 
 # 2. 一键完成引导：Node 24 检查 → 可选自动下载官方 Chrome for Testing（免手动加载扩展）→ 注册 T3 Code → 弹窗登录
 gemini-web-acp init
@@ -59,11 +59,11 @@ gemini-web-acp doctor
 }
 ```
 
-**推荐搭配与进阶升级（详见下方章节）**：
+**推荐搭配与全链路自动发现（详见下方章节）**：
 - **推荐安装 `webcodex`**：本机安装 `webcodex` 后会自动从内置 4 工具升级为 8 工具引擎（支持 `observe_jobs` / `stop_job` 异步长任务托管、多仓库隔离与 `read_tool_manifest` 动态工具发现）。
-- **Web 双模原生 MCP（`/transport auto` + Tailscale Funnel）**：保持 `127.0.0.1` WebCodex 为零配置默认通道的同时，提供物理隔离在 `127.0.0.1:18770`（零 `/internal/*` 与 `/ws/extension` 路由暴露）的 OAuth 2.1 PKCE `S256` Streamable HTTP `/mcp` 网关；执行 `gemini-web-acp tunnel up` 一键开启 Tailscale Funnel 并在 Gemini Web Custom Apps 绑定一次后，`/transport auto` 会在隧道在线时自动切流原生 MCP、离线时无缝回退本地回环。
+- **默认 `/transport auto` 零开销双模（对齐 `v0.3.0` 开箱即用 + 原生 Cloud MCP 自动切流）**：未配置隧道或未绑定 Cloud MCP 时，默认 `auto` 在内存态 **0ms 直通 `127.0.0.1` WebCodex（或内置回退工具）**，不执行任何外部子进程探测；需要云原生工具调用时执行 `gemini-web-acp tunnel up --copy-secret` 开启物理隔离在 `127.0.0.1:18770`（零 `/internal/*` 与 `/ws/extension` 暴露）的 Tailscale Funnel，在 Gemini 设置 -> 关联应用 -> Cloud MCP 填入输出的 `/mcp` 地址（自动识别名称 `Gemini Web Acp Native Mcp`）并用剪贴板密码完成单次 OAuth 2.1 PKCE 授权后，网关仅落盘 SHA-256 令牌哈希摘要（`0600` `native-mcp-oauth.json`，零明文 Token），跨重启持久有效，在线自动走原生 MCP、离线自动回退本地回环。
 - **首调 `Auto-Bootstrap` 与 `/pull` 既有对话接力**：首轮自动剥离宿主 ~7.5 KB 静态模板并在首次调用本地工具时单次注入 `<= 1,200` 字符工作区摘要与规则索引；在 T3 Code 输入 `/pull list`、`/pull current` 或 `/pull <标题或ID>` 即可将网页已打开页签、侧边栏历史或 `Gemini.app` 已有对话导入当前会话继续协作。
-- **单仓统一支持 macOS 官方 `Gemini.app`（`--with-mac-app`）**：在 macOS 上执行 `gemini-web-acp build-ax && gemini-web-acp authorize-ax` 编译并授权 `GeminiMacAppAX.app`，再运行 `gemini-web-acp setup --t3-dir ~/.t3 --with-mac-app --apply` 即可在 T3 Code 同时注册 `Gemini Web`（`acp`）与 `Gemini App`（`mac-acp`，自动挂载原生 Connected Folders，并通过 `gemini-web-acp mcp-shim` 动态聚合 `cua_repl` 与 T3 当前会话 `mcpServers`）。
+- **macOS 官方 `Gemini.app` 自动发现与按需编译**：在装有 `/Applications/Gemini.app` 的 Mac 上，`gemini-web-acp init` 与 `setup --t3-dir ~/.t3 --apply` 会自动在 T3 Code 同时注册 `Gemini Web`（`acp`）与 `Gemini App`（`mac-acp`，可用 `--without-mac-app` 关闭），首次调用 AX 时自动按需编译签名 `~/Applications/GeminiMacAppAX.app`（执行 `gemini-web-acp authorize-ax` 授权一次辅助功能即可），并直接输出展开后的绝对路径 `<launcherPath> mcp-shim`（切勿在 `Gemini.app` 本地 MCP 命令框填写 `~/`；`mcp-shim` 会按需自动拉起 `mac-daemon` 并动态聚合 `cua_repl` 与 T3 当前会话 `mcpServers`）。
 - **升级开机常驻**：参考下方「可选系统级常驻与崩溃自愈（macOS `launchd`）」加载 LaunchAgent。
 - **自定义运行参数**：在 `launchd` plist 的 `EnvironmentVariables` 或启动环境中配置下方「运行时与五段式换页调优配置」与「安全护栏与保留回退开关」。
 
@@ -152,21 +152,28 @@ extension/                   Chrome MV3 扩展（100% ISOLATED world，零 MAIN 
   background.js              /ws/extension 长连接 + hydration 唤醒门闩 + GWA_TICK_TURN IPC 保活 + sessionTabs 轮换
   popup.html / popup.js      扩展工具栏连接状态面板与后台自动拉起浏览器开关
   content.js                 中英文周期表模型菜单 + 图片粘贴 + 流式提取 + 中英文配额解析 + 手动轮次同步
+swift/
+  GeminiMacAppAX.swift       macOS 官方 Gemini.app 原生 Accessibility / Connected Folders / 对话拉取辅助引擎
+  Info.plist / build.sh      ~/Applications/GeminiMacAppAX.app 自动编译与本地签名脚本
 src/
-  constants.mjs              常量、18769 端口、/mcp URL 规范化、超时层级与路径解析
+  constants.mjs              常量、三隔离端口（18769 Web / 18770 Native MCP / 18768 Mac App）、超时层级与路径解析
+  auto-bootstrap.mjs         首调工作区摘要（<=1200 字符）与 AGENTS.md/CLAUDE.md 规则索引单次注入跟踪器
+  native-mcp-gateway.mjs     物理隔离 18770 端口的 OAuth 2.1 PKCE S256 + SHA-256 无明文持久化 Streamable HTTP /mcp 网关
+  tailscale-funnel.mjs       Tailscale Funnel 自动状态探测、账号匹配提示与公网 HTTPS 隧道向导
+  mac-app/                   单仓统一 macOS 官方 Gemini.app 垂直切片（ax / coordinator / daemon / mcp-shim / acp / store / install）
   ws-hub.mjs                 零依赖 Node 24 RFC 6455 WebSocket 服务端 (/ws/extension)
-  store.mjs                  node:sqlite 多会话并发状态库（含 compaction 摘要、单事务 session/fork 与本地用量账本聚合）
+  store.mjs                  node:sqlite 多会话并发状态库（含 /pull 导入、compaction 摘要、session/fork 与本地用量账本）
   builtin-tools.mjs          内置零依赖 Node 24 工作区回退工具、ask_user 表单校验与 update_plan 规范化
   json-recovery.mjs          零依赖三段式工具 JSON 恢复引擎（Tier A/B/C 分级策略 + 精确 line:col/JSONPath/代码框诊断器）
   webcodex.mjs               127.0.0.1 WebCodex 自动发现/拉起/多仓库隔离 + CommonMark 行首围栏与中途 nonce 纠错恢复
   mcp-stdio.mjs              会话级内存态宿主 Stdio MCP 客户端与图片块提取器
-  harness.mjs                并发批处理、24K 弹性预算、五段式会话压缩/70-30 切分、10步/90K 五段式换页、宿主 XML 去重与权限映射
+  harness.mjs                并发批处理、24K 弹性预算、首轮静态模板裁剪、五段式换页 10步/90K 与权限映射
   browser.mjs                受管独立 Chromium 启动、C++ 防遮挡冻结参数、纯谓词 PGID 归属校验与 open -g -n 后台拉起
-  daemon.mjs                 常驻协调核（多会话并发 Fiber + 流式重排防丢尾 + 触顶强制汇总 + openWorld HITL + 真实限额熔断 + turn_phase 步间静默看门狗）
-  acp.mjs                    标准 ACP v1 服务端（Compaction + session/fork + elicitation/create + plan + EPIPE 收敛）
+  daemon.mjs                 常驻协调核（auto 零开销双模 + 快速健康探针 + 多会话并发 Fiber + openWorld HITL + 限额熔断）
+  acp.mjs                    标准 ACP v1 服务端（/pull + /compact + session/fork + elicitation/create + plan + EPIPE 收敛）
   host-mcp.mjs               默认 5 工具只读观测 stdio MCP（--full 或环境变量可回退 9 工具）
-  onboarding.mjs             零依赖开箱引导（Node 24 预检、Node 锁定启动器、官方 Chrome for Testing 下载器、doctor 诊断）
-  cli.mjs                    多态 CLI 入口（init / doctor / install-browser / daemon / restart-daemon / launch-browser / setup / acp / status）
+  onboarding.mjs             零依赖开箱引导（Node 24 预检、锁定启动器、CfT 下载器、Gemini.app 自动探测与 doctor 诊断）
+  cli.mjs                    统一多态 CLI 入口（init / doctor / tunnel / acp / mac-acp / mcp-shim / daemon / setup / status）
 test/
   onboarding.test.mjs
   acp-standard-features.test.mjs
@@ -283,8 +290,13 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 
 | 环境变量 | 默认值 | 作用说明 |
 |---|---|---|
-| `GEMINI_WEB_ACP_PORT` | `18769` | 本地 HTTP/SSE 与 `/ws/extension` 监听端口 |
-| `GEMINI_WEB_ACP_DIR` | `<repo>/runtime-data` | SQLite 台账、`0600` 令牌与受管浏览器独立 Profile 存储根目录 |
+| `GEMINI_WEB_ACP_PORT` | `18769` | Web 守护进程本地 HTTP/SSE 与 `/ws/extension` 监听端口 |
+| `GEMINI_WEB_ACP_TOOL_TRANSPORT` | `auto` | 默认工具传输模式：`auto`（未绑定 Cloud MCP 或隧道离线时 0ms 直通 `loopback`，单次绑定且隧道在线时自动走 `native`）、`loopback`、`native`、`none` |
+| `GEMINI_WEB_ACP_NATIVE_MCP_PORT` | `18770` | 物理隔离的 OAuth 2.1 Streamable HTTP `/mcp` 网关监听端口（零 `/internal/*` 路由） |
+| `GEMINI_WEB_ACP_NATIVE_CHIP` | `Gemini Web Acp Native Mcp` | `native` 模式下首轮自动激活的 Cloud MCP `@` 应用名称（默认对齐 `serverInfo.name` 自动派生名） |
+| `GEMINI_WEB_ACP_PUBLIC_MCP_URL` | 空（自动读 Funnel） | 自定义公网 HTTPS `/mcp` 端点（不使用 Tailscale Funnel 时可指向 Cloudflare Tunnel 等 HTTPS 反代） |
+| `GEMINI_WEB_ACP_MAC_PORT` | `18768` | macOS 官方 `Gemini.app` 本地守护进程与 `mcp-shim` 监听端口 |
+| `GEMINI_WEB_ACP_DIR` | `<repo>/runtime-data` | SQLite 台账、`0600` 令牌、SHA-256 OAuth 哈希状态与受管浏览器独立 Profile 存储根目录 |
 | `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮用户提问允许的最大本地工具往返步数（触顶时自动撤除 `nonce` 执行最后一次强制汇总步） |
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS` | `10` | 单个网页标签页触发五段式主动压缩换页的步数阈值（`0` 表示仅按字符阈值或网页报错换页） |
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS` | `90000` | 单个网页标签页累计往返字符触发五段式主动换页的阈值 |

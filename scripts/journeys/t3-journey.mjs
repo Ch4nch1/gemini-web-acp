@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createDaemonBackend, serveAcp } from '../../src/acp.mjs';
-import { baseUrl, ensureToken, repoRoot, syncExtensionBootstrapFile, tokenPath } from '../../src/constants.mjs';
+import { PACKAGE_VERSION, baseUrl, ensureToken, repoRoot, syncExtensionBootstrapFile, tokenPath } from '../../src/constants.mjs';
 import { createDaemonServer, listenWithSandboxFallback } from '../../src/daemon.mjs';
 import { TaskStore } from '../../src/store.mjs';
 import { ExtensionWsHub } from '../../src/ws-hub.mjs';
@@ -58,7 +58,7 @@ async function createFixtureEnvironment() {
     httpServer: daemon.server,
     token,
   });
-  extWs.send(JSON.stringify({ type: 'HELLO', extensionVersion: '0.3.0', managedTabs: [] }));
+  extWs.send(JSON.stringify({ type: 'HELLO', extensionVersion: PACKAGE_VERSION, managedTabs: [] }));
   extWs.onmessage = (evt) => {
     const msg = JSON.parse(String(evt.data));
     if (msg.type !== 'RPC_REQUEST') return;

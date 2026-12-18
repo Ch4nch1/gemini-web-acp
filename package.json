@@ -1,9 +1,9 @@
 {
   "name": "gemini-web-acp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "license": "MIT",
-  "description": "Zero-dependency Node 24 Gemini Web Multi-Tab ACP v1 Bridge with Session Compaction, Fork, Form Elicitation, Built-in Workspace Tools, and Loopback WebCodex MCP support for T3 Code, Orca, and Zed.",
+  "description": "Zero-dependency Node 24 Unified ACP v1 Bridge for Gemini Web and macOS Official Gemini.app — with Auto-Discovery, Isolated OAuth 2.1 Streamable HTTP MCP, Loopback WebCodex MCP, /pull Continuity, and Auto-Bootstrap for T3 Code, Orca, and Zed.",
   "type": "module",
   "bin": {
     "gemini-web-acp": "./src/cli.mjs"

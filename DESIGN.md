@@ -38,9 +38,9 @@
 | `scripts/check-open-source-hygiene.mjs` + `scripts/build-release.mjs` + `.github/workflows/{ci,release}.yml` | M | 提交前与发版前强制拦截凭证/路径泄露、锁定四处版本号一致并产出可校验的单仓 Release 包 |
 | `scripts/journeys/{disconnect-journey,t3-journey}.mjs` | M | 显式 `--real` 门控端到端旅程，拆分「提交验收」与「完成验收」，单次尝试不盲重试 |
 | `src/auto-bootstrap.mjs`（首调 `AutoBootstrapTracker` + `slimInitialHostEnvelope` 首轮静态宿主大包装裁剪） | Z；O | 首轮不再塞入 ~7.5 KB 静态宿主模板，改在该会话首次调用本地工具时按 `(sessionId, cwd, generation)` 单次拼入 `<= 1,200` 字符工作区摘要与规则索引 |
-| `src/native-mcp-gateway.mjs` + `src/tailscale-funnel.mjs`（物理隔离端口 `18770`、OAuth 2.1 PKCE `S256` / RFC 7591 DCR、Streamable HTTP `/mcp`、`tunnel [status\|up\|down]` 与 `/transport auto` 双模） | A；W；Z | 保持 WebCodex 回环为零门槛默认，同时支持 Tailscale Funnel 在线时自动切流原生 MCP，且隧道端口物理不含任何 `/internal/*` 或 `/ws/extension` 路由 |
+| `src/native-mcp-gateway.mjs` + `src/tailscale-funnel.mjs`（物理隔离端口 `18770`、OAuth 2.1 PKCE `S256` / RFC 7591 DCR、SHA-256 无明文令牌摘要落盘 `native-mcp-oauth.json`、Streamable HTTP `/mcp`、`tunnel [status\|up\|down] [--copy-secret]` 与默认 `/transport auto` 零开销自动发现） | A；W；Z | 未绑定 Cloud MCP 时 `auto` 0ms 直通 `127.0.0.1` 回环（不派发子进程探测）；单次绑定后跨重启保留 SHA-256 哈希状态，隧道在线自动切流 `@Gemini Web Acp Native Mcp`、离线无缝回退本地回环，且隧道端口物理不含 `/internal/*` 或 `/ws/extension` |
 | `/pull` 会话拉取与续聊（Web 端 `PULL_CONVERSATION` / `LIST_RECENT_CONVERSATIONS` + Mac 端 `pull-session` / `list-sessions`） | M；H | 支持直接发现并拉取网页已打开页签、侧边栏历史或 `Gemini.app` 已有对话导入 SQLite，支持 `session/load` 重放、无锚点增量 `/sync` 与在 T3 Code 内无缝续聊 |
-| `src/mac-app/*` + `swift/GeminiMacAppAX.swift`（单仓统一 macOS 官方 `Gemini.app` AX 引擎、原生 Connected Folders 挂载、`cua_repl` 沙箱逃逸与 T3 `SessionMcpRegistry` 动态聚合 `mcp-shim`） | M；H；A | 在同一零依赖仓库内同时覆盖 Gemini Web 与 macOS `Gemini.app`，复用 `SessionMcpRegistry` 通过 SSE `notifications/tools/list_changed` 向 `Gemini.app` 动态透传 T3 会话级 MCP 工具 |
+| `src/mac-app/*` + `swift/GeminiMacAppAX.swift`（单仓统一 macOS 官方 `Gemini.app` 自动发现、按需自动编译 `GeminiMacAppAX.app`、原生 Connected Folders 挂载、`cua_repl` 沙箱逃逸与自动拉起 `mac-daemon` 的串行化 `mcp-shim`） | M；H；A | 在装有 `/Applications/Gemini.app` 的 Mac 上由 `init`/`setup` 自动注册双后端并输出展开后的绝对路径 `mcp-shim` 命令，复用 `SessionMcpRegistry` 通过 SSE `notifications/tools/list_changed` 动态透传 T3 会话级 MCP 工具 |
 
 ## 二、明确延后
 

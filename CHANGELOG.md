@@ -1,10 +1,55 @@
 # Changelog / 版本发布说明
 
-## Unreleased
+## v0.4.0 (2026-12-18)
 
-- **Non-Interactive `run_shell` Environment Defaults (`src/builtin-tools.mjs`)**: bounded shell commands now inherit `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `SYSTEMD_COLOR=0`, and `TERM=dumb` defaults (unless already set in the daemon environment) so unattended ReAct steps never hang on interactive pagers or Git credential prompts.
-- **Turn Phase Watchdog — "Reply Finished, Turn Still Working" Visibility (`src/daemon.mjs`, `src/acp.mjs`, `src/constants.mjs`)**: when reply streaming goes silent mid-turn (tool batch, tab switch, rollover bookkeeping) for `GEMINI_WEB_ACP_TURN_PHASE_IDLE_MS` (default `15000`, `0` disables), the daemon emits a `turn_phase: awaiting_tools` task event with `idleMs`/`silentSinceTs`, restored to `turn_phase: streaming` on the next reply delta; the ACP layer surfaces it as an `agent_thought_chunk` status note so hosts no longer mistake a busy turn for a hang.
-- **Local Zero-Quota Usage Ledger (`src/store.mjs`, `src/daemon.mjs`, `src/host-mcp.mjs`, `src/cli.mjs`)**: derives per-window usage (`last_5h` / `today` / `last_7d` / `last_30d` / `all`) purely from persisted completed/failed tasks — turn counts, prompt/reply characters, ReAct steps, and per-model split — with no schema changes and no token estimation; exposed via `GET /internal/usage`, the new read-only `gemini_get_usage_ledger` host-MCP tool (read-only surface now 5 tools, full surface 9), and `gemini-web-acp usage` CLI.
+### 中文发布说明（Release Notes — zh-CN）
+
+`gemini-web-acp v0.4.0` 是一次 **单仓统一架构（Gemini Web + macOS 官方 `Gemini.app`）、全链路 WebCodex 式零配置自动发现与原生 Cloud MCP 双模升级** 的里程碑版本。完全对齐 `v0.3.0` 的 **100% 零外部 npm 依赖（纯 Node.js >= 24 + MV3 扩展）** 与 **零门槛开箱即用体验**。
+
+#### 1. 对齐 `v0.3.0` 的零门槛开箱即用与全链路自动发现（`auto` 默认）
+- **默认传输升级为 `/transport auto`（零开销快路径）**：未绑定 Cloud MCP 或未开启 HTTPS 隧道时，`resolveEffectiveTransport('auto', mode)` 在内存态 **0ms 直通 `127.0.0.1` WebCodex（未安装 `webcodex` 时自动回退内置 Node 24 4 工具）**，不派生任何 `tailscale` 子进程，也不会误点尚未绑定的 `@Chip`，开箱体验与 `v0.3.0` 100% 一致。
+- **单次 OAuth 绑定后跨重启自动切流（无明文令牌落盘）**：一旦完成单次 Cloud MCP OAuth 2.1 授权，`0600` `<stateDir>/native-mcp-oauth.json` 仅持久化 DCR 客户端元数据与 `access_token` / `refresh_token` 的 **SHA-256 哈希摘要（磁盘零明文 Bearer Token）**；守护进程重启或机器重启后无需重新绑定，隧道在线时自动启用原生 `@Gemini Web Acp Native Mcp` Streamable HTTP，断网/关隧道时无缝回退本地回环。
+- **macOS 官方 `Gemini.app` 自动探测与按需编译**：在装有 `/Applications/Gemini.app` 的 Mac 上运行 `gemini-web-acp init` 或 `setup --t3-dir ~/.t3 --apply`（可用 `--without-mac-app` 关闭），会自动在 T3 Code 同时注册 `gemini-web-acp`（`acp`）与 `gemini-mac-app`（`mac-acp`）；首次调用 AX 时按需自动编译并签名 `~/Applications/GeminiMacAppAX.app`；`mcp-shim` 在 `mac-daemon` 未启动时自动后台拉起并串行化 stdio JSON-RPC 握手；`init` 与 `doctor` 直接输出展开后的绝对路径 `<launcherPath> mcp-shim`（规避 `Gemini.app` 本地 MCP 命令框不展开 `~/` 的问题）。
+
+#### 2. 物理隔离的 OAuth 2.1 Streamable HTTP 原生 MCP 网关与 Tailscale Funnel 协同
+- **双端口物理隔离（`127.0.0.1:18770`）**：`src/native-mcp-gateway.mjs` 独立监听 `18770` 端口并配发独立 `native-mcp-secret.txt`（`0600`），物理不含任何 `/internal/*` 或 `/ws/extension` 路由（硬返回 `404`）；支持 RFC 9728 / RFC 8414 `.well-known` 发现、RFC 7591 动态客户端注册（DCR）、OAuth 2.1 Authorization Code + PKCE（`S256`）以及 MCP `2025-11-25` / `2025-06-18` Streamable HTTP。
+- **Cloud MCP 自动名称对齐与 `tunnel` 诊断**：默认原生应用名 `DEFAULT_NATIVE_MCP_CHIP_NAME` 对齐 Google Cloud MCP 从 `serverInfo.name` 自动派生的 `'Gemini Web Acp Native Mcp'`（支持 `GEMINI_WEB_ACP_NATIVE_CHIP` 覆盖）；新增 `gemini-web-acp tunnel [status|up|down] [--copy-secret]`，在未开启 Funnel 返回激活链接时自动提示当前机器 Tailscale 登录账号，避免浏览器登错账号触发 `404 node not found`。
+
+#### 3. 单仓吸收 macOS 官方 `Gemini.app` 原生桥接引擎（`127.0.0.1:18768`）
+- **单仓双后端垂直切片（`src/mac-app/*` + `swift/*`）**：内置 Swift Accessibility 辅助应用源码与构建脚本，支持首轮自动挂载 `Gemini.app` 原生 Connected Folders，并通过 `gemini-web-acp mcp-shim` 动态聚合可选 `cua_repl` 桌面控制工具与 T3 Code 当前会话下发的 `SessionMcpRegistry`（`params.mcpServers`），实时通过 SSE 推送 `notifications/tools/list_changed` 并将工具调用卡片回传 T3 Code。
+
+#### 4. 首调 `Auto-Bootstrap`、双端 `/pull` 既有对话接力与可观测性加固
+- **首轮宿主模板瘦身与首调 `Auto-Bootstrap`（`src/auto-bootstrap.mjs`）**：首轮自动剥离约 `7.5 KB` 静态 `<t3_code_instructions>` / `<pull_request_linking>` 宿主模板，改在会话首次执行本地工具时按 `(sessionId, cwd, generation)` 单次注入 `<= 1,200` 字符的工作区摘要与 `AGENTS.md` / `CLAUDE.md` 规则索引（覆盖 `loopback` 与 `native` 双通道）。
+- **Web 与 `Gemini.app` 双端 `/pull` 既有对话发现与续聊**：支持 `/pull list`、`/pull current`、`/pull <对话URL或ID>` 与 `/pull <标题关键词>`，将浏览器已打开页签、侧边栏最近对话或 `Gemini.app` 历史对话清洗导入 SQLite，支持 `session/load` 完整按序重放、无锚点增量 `/sync` 与在 T3 Code 内无缝挂载本地工具续聊。
+- **守护进程快速探针、步间静默看门狗、非交互 Shell 与零配额用量账本**：
+  - `GET /internal/health` 支持 `X-Gwa-Fast-Health: 1` / `?fast=1` 快路径（跳过慢子进程探测）与跨目录 Token 不匹配精准报错，确保 `restart-daemon` / `stop-daemon` 瞬时响应。
+  - `run_shell` 默认注入 `PAGER=cat`、`GIT_PAGER=cat`、`GIT_TERMINAL_PROMPT=0` 防交互挂起；新增 `GEMINI_WEB_ACP_TURN_PHASE_IDLE_MS`（默认 `15000ms`）`turn_phase: awaiting_tools` 状态提示与 `gemini-web-acp usage` / `gemini_get_usage_ledger` 本地零配额用量账本。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.4.0.tar.gz`：开箱即用单仓全量运行包（含 Node 24 Web + macOS `Gemini.app` 双核、Swift AX 源码、内置回退工具、MV3 扩展、许可证与校验脚本）
+- `gemini-web-acp-extension-v0.4.0.zip`：独立 Chrome MV3 扩展包（`ISOLATED` world）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.4.0`)
+
+`gemini-web-acp v0.4.0` unifies **Gemini Web and official macOS `Gemini.app` in a single zero-dependency Node 24 repository**, upgrading every channel to **WebCodex-style zero-config auto-discovery** while preserving 100% out-of-the-box compatibility with `v0.3.0`.
+
+#### 1. `v0.3.0`-Aligned Out-of-the-Box UX & WebCodex-Style Auto-Discovery (`auto` Default)
+- **Zero-Overhead `/transport auto` Default**: When no Cloud MCP OAuth client is bound or the HTTPS tunnel is offline, `resolveEffectiveTransport('auto', mode)` fast-paths in 0ms to `127.0.0.1` WebCodex (or the built-in 4-tool Node 24 workspace engine) without spawning `tailscale` subprocesses or selecting unbound `@Chip` mentions.
+- **SHA-256 Hashed OAuth 2.1 State Persistence (`native-mcp-oauth.json`)**: Persists DCR client metadata and SHA-256 digests of issued `access_token` / `refresh_token` values (`mode 0600`, zero raw bearer tokens stored on disk) so one-time Cloud MCP binding survives daemon restarts and reboots.
+- **Automatic macOS `Gemini.app` Discovery & On-Demand `GeminiMacAppAX.app` Build**: On Macs with `/Applications/Gemini.app` installed, `init` and `setup` automatically register both `gemini-web-acp` (`acp`) and `gemini-mac-app` (`mac-acp`) in T3 Code (disable with `--without-mac-app`), auto-compile and sign `~/Applications/GeminiMacAppAX.app` on first AX invocation, auto-spawn `mac-daemon` from serialized `mcp-shim`, and print the expanded absolute `<launcherPath> mcp-shim` command (avoiding `Gemini.app`'s non-expanding `~/` input field).
+
+#### 2. Physically Isolated OAuth 2.1 Streamable HTTP Native MCP Gateway & Tailscale Funnel CLI
+- **Isolated Gateway (`127.0.0.1:18770`, `src/native-mcp-gateway.mjs`)**: Exposes zero `/internal/*` or `/ws/extension` routes (hard `404`), implementing RFC 9728/8414 `.well-known` discovery, RFC 7591 DCR, OAuth 2.1 Authorization Code + PKCE (`S256`), and Streamable HTTP `/mcp` (`2025-11-25` / `2025-06-18`) aligned with Cloud MCP's auto-derived `'Gemini Web Acp Native Mcp'` app name.
+- **Tailscale Funnel CLI (`gemini-web-acp tunnel [status|up|down] [--copy-secret]`)**: Automates background port-18770 Funnel forwarding, clipboard passcode copy, and tailnet `LoginName` mismatch hints preventing `404 node not found` browser activation errors.
+
+#### 3. Unified macOS `Gemini.app` Native Bridge (`127.0.0.1:18768`, `src/mac-app/*`, `swift/*`)
+- Absorbs the macOS `Gemini.app` AX/Connected Folders + `cua_repl` engine directly into `gemini-web-acp`, dynamically aggregating T3 Code per-session `mcpServers` via `SessionMcpRegistry` and live SSE `notifications/tools/list_changed` through `gemini-web-acp mcp-shim`.
+
+#### 4. First-Call `Auto-Bootstrap`, Web + Mac `/pull` Continuity & Runtime Observability
+- **Turn-1 Host Envelope Slimming & First-Call `Auto-Bootstrap` (`src/auto-bootstrap.mjs`)**: Strips ~7.5 KB static host XML boilerplate on Turn 1 and injects a `<= 1,200`-char workspace digest & `AGENTS.md`/`CLAUDE.md` rule index once on the first local tool call per session generation across both `loopback` and `native` transports.
+- **Cross-Surface `/pull` Conversation Discovery & Continuation**: `/pull [list | current | <url-or-id> | <title>]` discovers and imports open tabs, sidebar chats, or `Gemini.app` conversations into SQLite with full `session/load` replay, pre-marker `/sync`, and seamless local tool continuation.
+- **Fast Health Probe, Turn-Phase Watchdog, Non-Interactive Shell & Zero-Quota Usage Ledger**: Added `X-Gwa-Fast-Health: 1` / `?fast=1` instant ownership checks and token-mismatch diagnostics for `restart-daemon`/`stop-daemon`, non-interactive `PAGER`/`GIT_TERMINAL_PROMPT` defaults on `run_shell`, `turn_phase: awaiting_tools` status notifications, and `gemini-web-acp usage` / `gemini_get_usage_ledger`.
 
 ## v0.3.0 (2026-12-16)
 
