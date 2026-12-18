@@ -744,8 +744,18 @@ test('Phase 4: Built-in zero-dep workspace tools enforce root confinement + sha2
 
 test('run_shell injects non-interactive env defaults (PAGER/GIT_PAGER/GIT_TERMINAL_PROMPT) without clobbering explicit overrides', async () => {
   const root = mkdtempSync(join(tmpdir(), 'gwa-run-shell-env-'));
+  const savedDefaults = {
+    PAGER: process.env.PAGER,
+    GIT_PAGER: process.env.GIT_PAGER,
+    GIT_TERMINAL_PROMPT: process.env.GIT_TERMINAL_PROMPT,
+    TERM: process.env.TERM,
+  };
   try {
     // Defaults kick in when the daemon environment does not set the variable.
+    delete process.env.PAGER;
+    delete process.env.GIT_PAGER;
+    delete process.env.GIT_TERMINAL_PROMPT;
+    delete process.env.TERM;
     const pagerRes = await executeBuiltinWorkspaceTool('run_shell', {
       command: 'sh -c \'echo "PAGER=$PAGER GIT_PAGER=$GIT_PAGER PROMPT=$GIT_TERMINAL_PROMPT TERM=$TERM"\'',
     }, { cwd: root, roots: [root] });
@@ -774,6 +784,10 @@ test('run_shell injects non-interactive env defaults (PAGER/GIT_PAGER/GIT_TERMIN
       else process.env.GIT_PAGER = previousGitPager;
     }
   } finally {
+    for (const [key, val] of Object.entries(savedDefaults)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
