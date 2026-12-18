@@ -17,6 +17,7 @@
 - [环境要求](#环境要求)
 - [安装](#安装)
 - [快速开始](#快速开始)
+- [接入场景](#接入场景)
 - [T3 Code 配置](#t3-code-配置)
 - [守护进程托管模式](#守护进程托管模式)
 - [运行时配置](#运行时配置)
@@ -34,7 +35,7 @@
 - **双引擎本地工具**：安装 [`webcodex`](https://github.com/yyjeqhc/webcodex) 后自动升级为 8 工具异步长任务引擎；未安装时自动回退到内置 Node 24 零依赖 4 工具集（读 / 搜 / 改 / 跑 Shell），解压即用。
 - **宿主 MCP 直通**：宿主下发的 stdio `mcpServers` 按会话挂载进同一工具循环，凭据不落盘。
 - **原生 Cloud MCP 网关**：物理隔离端口上的 OAuth 2.1 PKCE Streamable HTTP `/mcp`（零明文令牌落盘），配合 Tailscale Funnel 让 Gemini 网页版直接调用本机工具；`/transport auto` 在本机回环与云端原生之间零开销自动切换。
-- **标准接口注入本地工具**：`host-mcp`（stdio MCP）与原生网关（HTTP MCP）让任何支持 MCP 的应用（IDE、桌面助手、其他 agent）直接用上本机工具面，无需绑定特定宿主。
+- **标准接口注入本地工具**：三条 MCP 通道覆盖所有客户端形态——`mcp-bridge`（stdio）、原生网关（HTTP + OAuth 2.1）、`host-mcp`（只读观测），让 IDE、桌面助手、Gemini 网页版或其他 agent 各走各的门，用上同一套本机工具面。
 - **长任务可靠性**：五段式无损压缩换页（零静默截断）、流式 DOM 重排防丢尾、分级 JSON 修复引擎（带精确 `line:col` 诊断回传）、回合静默看门狗。
 - **会话接力**：`/pull` 把网页已开页签与历史会话导入当前会话继续协作；首调自动裁剪宿主静态模板并注入工作区摘要。
 - **零配额用量账本**：本地 SQLite 统计任务/步数/字符用量，无需任何 token API。
@@ -112,6 +113,67 @@ gemini-web-acp status
 
 完成后在 T3 Code 里把 provider 切到 **Gemini Web** 即可开始对话。修改扩展代码后需在 `chrome://extensions` 点一次刷新。
 
+## 接入场景
+
+本机工具面只有一套（WebCodex 8 工具 / 内置 4 工具，同一执行路径、同一套护栏），但按客户端类型分四个标准入口。先选你的场景，再照做：
+
+### 场景对照表
+
+| 你想用什么来调本机工具 | 入口 | 鉴权 | 可用工具 |
+|---|---|---|---|
+| **T3 Code**（ACP 宿主） | `setup` 自动注册的 `acp` provider | ACP 会话内审批 | 全部 + 宿主 MCP 直通 |
+| **只支持本地命令的 MCP 应用**（桌面 AI 助手、部分 IDE、Gemini.app 等） | `mcp-bridge`（stdio MCP） | 本地 token 自动携带 | 全部 9 工具 |
+| **支持 HTTP + OAuth 的 MCP 客户端**（含 Gemini 网页版云端通道） | 原生网关 `/mcp`（Streamable HTTP） | OAuth 2.1 PKCE 或本地 token | 全部 9 工具 |
+| **只读观测 / 其他 agent 查状态** | `host-mcp`（stdio MCP） | 本地 token | 5 个只读工具 |
+
+### 场景 1：stdio-only 应用（以 Gemini.app 为例）
+
+应用的自定义 MCP 服务器设置里只能填一条本地命令时，用桥：
+
+```bash
+# 确认守护进程在线（桥依赖它提供的网关与 token）
+gemini-web-acp status
+
+# 在应用的 MCP 命令框填（用展开后的绝对路径，多数应用不展开 ~）：
+/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp mcp-bridge
+```
+
+桥是一条纯协议翻译管道：应用往 stdin 写 JSON-RPC，桥转发给本机 `127.0.0.1:18770` 网关并带回结果；`tools/list_changed` 等服务器通知经 SSE 透传回应用。零配置、零 OAuth——token 从 `runtime-data/native-mcp-secret.txt`（`0600`）自动读取。跨机器场景可设 `GEMINI_WEB_ACP_BRIDGE_URL=https://<funnel-host>/mcp` 指向远端网关。
+
+### 场景 2：让 Gemini 网页版反向调用本机工具（云端原生通道）
+
+网页版模型本身也能当工具调用方——网关经 Tailscale Funnel 暴露公网 HTTPS 后，在 Gemini 网页版「设置 → 关联应用」填入 `/mcp` 地址并完成一次 OAuth 授权：
+
+```bash
+gemini-web-acp tunnel up --copy-secret   # 开隧道并复制剪贴板密码
+gemini-web-acp tunnel status             # 查看激活链接与账号匹配提示
+```
+
+授权一次即持久（磁盘只存 SHA-256 哈希，零明文 token）；`/transport auto` 默认在本机回环与云端原生之间零开销自动切换，断网自动回退本机。不用隧道时 `tunnel down` 即可。
+
+### 场景 3：脚本 / curl 调试
+
+网关接受本地 bearer token 直接访问（无需 OAuth）：
+
+```bash
+TOKEN=$(cat ~/.local/share/gemini-web-acp/runtime-data/native-mcp-secret.txt)
+curl -s -X POST http://127.0.0.1:18770/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+### 场景 4：给其他 agent 的只读观测面
+
+不希望别的 agent 提交任务、只想让它看健康/模型/配额/结果时：
+
+```bash
+# 应用的 MCP 命令框填：
+/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp host-mcp
+```
+
+`host-mcp` 默认 5 工具只读（`--full` 可回退旧版提交面，不建议无人值守使用）。
+
 ## T3 Code 配置
 
 `gemini-web-acp setup --t3-dir ~/.t3 --apply` 会自动无损写入并备份 `~/.t3/userdata/settings.json`。手动配置可在 `providers` 下加入：
@@ -132,7 +194,7 @@ gemini-web-acp status
 }
 ```
 
-让其他支持自定义 MCP 的应用（如桌面 AI 助手）使用本地工具：把命令设为 `<launcher> host-mcp`（只读观测面）即可，stdio MCP 标准接口，无需任何平台专属配置。
+让其他 MCP 应用接入本机工具：按上面的[接入场景](#接入场景)选择 `mcp-bridge`（全工具）、原生网关（HTTP）或 `host-mcp`（只读）。
 
 ## 守护进程托管模式
 

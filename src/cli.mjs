@@ -120,6 +120,7 @@ export function classifyCliInvocation(argv) {
   if (first === 'stop-daemon') return { mode: 'stop-daemon', args: argv.slice(1) };
   if (first === 'restart-daemon') return { mode: 'restart-daemon', args: argv.slice(1) };
   if (first === 'host-mcp') return { mode: 'host-mcp', args: argv.slice(1) };
+  if (first === 'mcp-bridge') return { mode: 'mcp-bridge', args: argv.slice(1) };
   if (first === 'launch-browser') return { mode: 'launch-browser', args: argv.slice(1) };
   if (first === 'open-extensions') return { mode: 'open-extensions', args: argv.slice(1) };
   if (first === 'stop-browser') return { mode: 'stop-browser', args: argv.slice(1) };
@@ -367,6 +368,7 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (auto-spawns daemon if offline)
   ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
   ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
+  ${PACKAGE_NAME} mcp-bridge             Stdio-to-HTTP MCP bridge to the native gateway (full tool surface for stdio-only hosts)
   ${PACKAGE_NAME} setup [--t3-dir PATH] [--apply]
                                          Generate tokens, Node-pinned launcher, & T3 Code provider entry
   ${PACKAGE_NAME} status                 Query Web daemon hostingMode, extension WS, browser, & Native MCP status
@@ -414,6 +416,9 @@ if (isCliEntryPoint(process.argv[1])) {
     const { serveHostMcp } = await import('./host-mcp.mjs');
     const full = Array.isArray(parsed.args) && parsed.args.includes('--full');
     serveHostMcp(full ? { mode: 'full' } : {});
+  } else if (parsed.mode === 'mcp-bridge') {
+    const { startMcpBridge } = await import('./mcp-bridge.mjs');
+    startMcpBridge();
   } else if (parsed.mode === 'daemon') {
     if (!process.env.GEMINI_WEB_ACP_HOSTING_MODE && resolveDaemonHostingMode(process.env) === 'standalone') {
       process.env.GEMINI_WEB_ACP_HOSTING_MODE = 'cli-foreground';

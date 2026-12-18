@@ -1,5 +1,35 @@
 # Changelog / 版本发布说明
 
+## v0.5.1 (2026-12-18)
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本**复活了 v0.5.0 随 macOS 切片误删的 stdio↔HTTP MCP 桥**，以平台无关的 `mcp-bridge` 子命令形态重生，让只支持「本地命令」的 MCP 宿主（桌面 AI 助手、部分 IDE、Gemini.app 自定义 MCP 等）一条命令接入完整 9 工具面，无需实现 OAuth 或 Streamable HTTP。
+
+- **新增 `gemini-web-acp mcp-bridge`**：stdio JSON-RPC ⇄ `127.0.0.1:18770` 原生网关双向翻译。帧序列化保证 `initialize` 先于后续消息；服务器通知（`notifications/tools/list_changed` 等）经 SSE 透传回宿主；会话结束发送标准 `DELETE` 关闭。本地 token 从 `native-mcp-secret.txt`（`0600`）自动读取，或用 `GEMINI_WEB_ACP_NATIVE_MCP_SECRET` / `GEMINI_WEB_ACP_BRIDGE_URL`（跨机器指向 Funnel 公网网关）覆盖。
+- **README 新增「接入场景」章节**：四类客户端（T3 Code ACP / stdio-only 应用 / HTTP+OAuth 客户端 / 只读观测）的场景对照表与逐步配置，含 curl 调试样例。
+- **与 v0.4.0 被删的 `mcp-shim` 的区别**：零 macOS 依赖、指向通用原生网关而非已删除的 `mac-daemon`、无自动拉起后台进程的隐式行为（网关离线时桥在 stderr 输出明确的修复指引后原样转发错误）。
+- 工具面、执行路径与安全护栏零变化——桥只翻译协议，不新增工具。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.1.tar.gz`：含 `mcp-bridge` 的单仓运行包
+- `gemini-web-acp-extension-v0.5.1.zip`：MV3 扩展包（版本号随动）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.1`)
+
+Revives the stdio↔HTTP MCP bridge accidentally removed with the macOS slice in v0.5.0, reborn as the platform-neutral `mcp-bridge` subcommand: stdio-only MCP hosts (desktop assistants, some IDEs, Gemini.app custom MCP) get the full 9-tool surface with one command, no OAuth or Streamable HTTP required on their side.
+
+- **Added `gemini-web-acp mcp-bridge`**: bidirectional translation between stdio JSON-RPC and the native gateway on `127.0.0.1:18770`. Ordered frame processing keeps `initialize` ahead of follow-ups; server notifications (`notifications/tools/list_changed` etc.) pass through from SSE; standard `DELETE` on session close. The local token is auto-read from `native-mcp-secret.txt` (`0600`), overridable via `GEMINI_WEB_ACP_NATIVE_MCP_SECRET` / `GEMINI_WEB_ACP_BRIDGE_URL` (point at a Funnel public URL for remote hosts).
+- **README gains an "Integration scenarios" chapter**: a four-row scenario table (T3 Code ACP / stdio-only apps / HTTP+OAuth clients / read-only observability) with step-by-step wiring and a curl debugging sample.
+- **Difference from v0.4.0's removed `mcp-shim`**: zero macOS coupling, targets the generic native gateway instead of the removed `mac-daemon`, and no implicit background-daemon auto-spawn (when the gateway is offline the bridge prints an explicit fix hint on stderr and forwards the error verbatim).
+- Tool surface, execution path, and guardrails unchanged — the bridge translates protocol only and adds no tools.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.1.tar.gz`: single-repo runtime bundle including `mcp-bridge`
+- `gemini-web-acp-extension-v0.5.1.zip`: MV3 extension bundle (version bump only)
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
+
 ## v0.5.0 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）
