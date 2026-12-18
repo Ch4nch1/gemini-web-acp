@@ -14,7 +14,7 @@
 (function (root) {
   'use strict';
 
-  const EXTENSION_VERSION = '0.5.2';
+  const EXTENSION_VERSION = '0.5.3';
   const DEFAULT_WS_URL = 'ws://127.0.0.1:18769/ws/extension';
   const KEEPALIVE_ALARM = 'gwa-ws-keepalive';
   const TAB_ROTATE_INTERVAL_MS = 2200;

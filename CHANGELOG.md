@@ -1,5 +1,33 @@
 # Changelog / 版本发布说明
 
+## v0.5.3 (2026-12-18)
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本专项修复 `/sync` 从 Gemini Web 增量回读手动对话时的重复计数、空回复错位以及思考中过早同步问题。
+
+- **修复嵌套 `user-query` 节点导致单轮手动提问被重复计为 4 轮**：`extension/content.js` 新增 `dedupeOutermostNodes()` 仅保留最外层 `user-query` 与 `model-response` 容器，彻底消除嵌套 `.user-query-container` / `[data-test-id="user-query"]` 带来的重复抓取与索引错位，并改用 DOM 顺序归并同一提问后的多段回答（兼容 `@deep-research` 两段输出）。
+- **思考/生成中拦截与明确提示**：`scrapeManualTurnsWithStatus()` 检测尾部轮次是否仍处于思考或生成中（停止按钮可见、云端子智能体运行中、或仅有思考过程/空正文且无底部操作栏），暂不吐出空轮次，并在 `/sync` 回复中明确提示待网页回答完成后再同步。
+- **空回复自动回填与膨胀计数恢复**：`src/store.mjs` 的 `recordExternalTurns()` 支持对历史已同步但正文为空的 `web:manual` / `web:pulled` 记录原地回填完整回答（不重复增加 `sessions.turns`），并在旧版本撑大 `synced_external_count` 的会话中正常拾取后续新手动轮次。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.3.tar.gz`：单仓运行包
+- `gemini-web-acp-extension-v0.5.3.zip`：MV3 扩展包（含 `/sync` 节点去重与思考中守卫修复）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.3`)
+
+A focused patch release fixing `/sync` duplicate turn counts, reply misalignment, and premature empty-reply capture while Gemini Web is still thinking.
+
+- **Fixed nested `user-query` nodes inflating a single manual turn into 4 duplicates**: `extension/content.js` now deduplicates matched `user-query` and `model-response` containers to outermost DOM nodes (`dedupeOutermostNodes`) and groups all response blocks following each query in DOM order (supporting multi-block `@deep-research` replies).
+- **Held back in-progress thinking turns on `/sync`**: `scrapeManualTurnsWithStatus()` detects when the trailing manual turn is still generating (visible Stop button, active cloud subagent, or empty reply with thoughts and no finished footer chrome), withholding empty entries and surfacing a clear status notice in `/sync`.
+- **Automatic empty-reply backfill & inflated-count recovery**: `TaskStore.recordExternalTurns()` now backfills completed replies onto previously recorded empty `web:manual` / `web:pulled` rows without inflating `sessions.turns`, and recovers cleanly on sessions whose `synced_external_count` was inflated by prior builds.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.3.tar.gz`: standalone runtime bundle
+- `gemini-web-acp-extension-v0.5.3.zip`: MV3 extension bundle (with `/sync` DOM deduplication and in-progress turn guard)
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
+
 ## v0.5.2 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）
