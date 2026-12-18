@@ -408,6 +408,10 @@ export function nativeMcpSecretPath(env = process.env) {
   return join(stateDir(env), 'native-mcp-secret.txt');
 }
 
+export function nativeMcpOAuthStatePath(env = process.env) {
+  return join(stateDir(env), 'native-mcp-oauth.json');
+}
+
 export function ensureNativeMcpSecret(file = nativeMcpSecretPath()) {
   ensureStateDir(dirname(file));
   if (existsSync(file)) {
@@ -424,9 +428,9 @@ export function ensureNativeMcpSecret(file = nativeMcpSecretPath()) {
 }
 
 export function defaultToolTransport(env = process.env) {
-  const raw = (env.GEMINI_WEB_ACP_TOOL_TRANSPORT || 'loopback').trim().toLowerCase();
-  if (raw === 'auto' || raw === 'native' || raw === 'none') return raw;
-  return 'loopback';
+  const raw = (env.GEMINI_WEB_ACP_TOOL_TRANSPORT || 'auto').trim().toLowerCase();
+  if (raw === 'loopback' || raw === 'native' || raw === 'none') return raw;
+  return 'auto';
 }
 
 export function hostMcpMode(env = process.env) {

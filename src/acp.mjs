@@ -15,6 +15,7 @@ import {
   PACKAGE_VERSION,
   baseUrl,
   computeMonotonicStreamDelta,
+  defaultToolTransport,
   ensureStateDir,
   ensureToken,
   isPlainObject,
@@ -682,7 +683,7 @@ export function createAcpHandler({
         : (normalizedCwd !== '/' ? normalizedCwd : null),
       mode: VALID_MODES.has(persistedRow?.mode) ? persistedRow.mode : (previousState?.mode || 'task'),
       model,
-      toolTransport: persistedRow?.tool_transport || previousState?.toolTransport || 'loopback',
+      toolTransport: persistedRow?.tool_transport || previousState?.toolTransport || defaultToolTransport(env),
       availableModels,
       turns: persistedRow?.turns ?? previousState?.turns ?? 0,
       persisted: Boolean(persistedRow || previousState?.persisted),
@@ -1071,7 +1072,7 @@ export function createAcpHandler({
         // Prefer live in-memory mode/model/transport before persisted state (`claude-agent-acp#1749`).
         const effectiveMode = sourceInMem?.mode || sourcePersisted?.mode || 'task';
         const effectiveModel = sourceInMem?.model || sourcePersisted?.model || 'default';
-        const effectiveTransport = sourceInMem?.toolTransport || sourcePersisted?.tool_transport || 'loopback';
+        const effectiveTransport = sourceInMem?.toolTransport || sourcePersisted?.tool_transport || defaultToolTransport(env);
         const effectiveMcpServers = Array.isArray(params.mcpServers)
           ? params.mcpServers
           : (sourceInMem?.mcpServers || []);

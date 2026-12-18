@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { dirname, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import {
   PACKAGE_NAME,
@@ -33,6 +35,10 @@ const ACCESS_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
 
 function base64UrlSha256(verifier) {
   return createHash('sha256').update(String(verifier || ''), 'utf8').digest('base64url');
+}
+
+function hashToken(raw) {
+  return createHash('sha256').update(String(raw || ''), 'utf8').digest('hex');
 }
 
 function safeTimingEqual(a, b) {
@@ -125,6 +131,7 @@ export function createNativeMcpGateway({
   host = '127.0.0.1',
   port = 0,
   gatewaySecret,
+  oauthStateFile = '',
   publicBaseUrl = '',
   webcodex = null,
   sessionMcp = null,
@@ -143,24 +150,105 @@ export function createNativeMcpGateway({
     throw new Error('createNativeMcpGateway requires a gatewaySecret of at least 16 characters.');
   }
   const secret = gatewaySecret.trim();
+  const resolvedStateFile = typeof oauthStateFile === 'string' && oauthStateFile.trim()
+    ? resolve(oauthStateFile.trim())
+    : '';
 
-  const dcrClients = new Map(); // clientId -> { clientId, clientSecret, redirectUris, clientName }
+  const dcrClients = new Map(); // clientId -> { clientId, clientSecretHash, redirectUris, clientName }
   const authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, expiresAt }
-  const accessTokens = new Map(); // token -> { clientId, expiresAt }
-  const refreshTokens = new Map(); // token -> { clientId }
+  const accessTokens = new Map(); // sha256(token) -> { clientId, expiresAt }
+  const refreshTokens = new Map(); // sha256(token) -> { clientId, createdAt }
+  let bearerClientBound = false;
   const mcpSessions = new Map(); // mcpSessionId -> { createdAt, sseClients: Set<res>, lastSeenAt }
   // taskId -> { taskId, sessionId, sid, cwd, roots, mode, approvalMode, clientCapabilities, generation, signal }
   const activeTurns = new Map();
+
+  function loadPersistedOAuthState() {
+    if (!resolvedStateFile || !existsSync(resolvedStateFile)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(resolvedStateFile, 'utf8'));
+      if (!isPlainObject(parsed)) return;
+      const ts = now();
+      if (parsed.bearerClientBound === true) bearerClientBound = true;
+      if (Array.isArray(parsed.clients)) {
+        for (const c of parsed.clients) {
+          if (typeof c?.clientId === 'string' && Array.isArray(c?.redirectUris)) {
+            dcrClients.set(c.clientId, {
+              clientId: c.clientId,
+              clientSecretHash: typeof c.clientSecretHash === 'string' ? c.clientSecretHash : '',
+              redirectUris: c.redirectUris.filter((u) => isAllowedRedirectUri(u)),
+              clientName: typeof c.clientName === 'string' ? c.clientName.slice(0, 120) : 'Gemini Web Custom App',
+            });
+          }
+        }
+      }
+      if (Array.isArray(parsed.accessTokens)) {
+        for (const t of parsed.accessTokens) {
+          if (typeof t?.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(t.tokenHash) && Number(t?.expiresAt) > ts) {
+            accessTokens.set(t.tokenHash, {
+              clientId: String(t.clientId || ''),
+              expiresAt: Number(t.expiresAt),
+            });
+          }
+        }
+      }
+      if (Array.isArray(parsed.refreshTokens)) {
+        for (const rt of parsed.refreshTokens) {
+          if (typeof rt?.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(rt.tokenHash)) {
+            refreshTokens.set(rt.tokenHash, {
+              clientId: String(rt.clientId || ''),
+              createdAt: Number(rt.createdAt || ts),
+            });
+          }
+        }
+      }
+    } catch (err) {
+      log({ event: 'native_mcp_oauth_state_load_failed', detail: String(err?.message || err) });
+    }
+  }
+
+  function savePersistedOAuthState() {
+    if (!resolvedStateFile) return;
+    try {
+      pruneExpiredAuth();
+      mkdirSync(dirname(resolvedStateFile), { recursive: true, mode: 0o700 });
+      const payload = {
+        version: 1,
+        updatedAt: now(),
+        bearerClientBound,
+        clients: [...dcrClients.values()],
+        accessTokens: [...accessTokens.entries()].map(([tokenHash, rec]) => ({
+          tokenHash,
+          clientId: rec.clientId,
+          expiresAt: rec.expiresAt,
+        })),
+        refreshTokens: [...refreshTokens.entries()].map(([tokenHash, rec]) => ({
+          tokenHash,
+          clientId: rec.clientId,
+          createdAt: rec.createdAt || now(),
+        })),
+      };
+      const tmpFile = `${resolvedStateFile}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
+      writeFileSync(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      try { chmodSync(tmpFile, 0o600); } catch {}
+      renameSync(tmpFile, resolvedStateFile);
+      try { chmodSync(resolvedStateFile, 0o600); } catch {}
+    } catch (err) {
+      log({ event: 'native_mcp_oauth_state_save_failed', detail: String(err?.message || err) });
+    }
+  }
 
   function pruneExpiredAuth() {
     const ts = now();
     for (const [code, rec] of authCodes.entries()) {
       if (ts >= rec.expiresAt) authCodes.delete(code);
     }
-    for (const [tok, rec] of accessTokens.entries()) {
-      if (ts >= rec.expiresAt) accessTokens.delete(tok);
+    for (const [tokHash, rec] of accessTokens.entries()) {
+      if (ts >= rec.expiresAt) accessTokens.delete(tokHash);
     }
   }
+
+  loadPersistedOAuthState();
 
   function isBearerAuthorized(req) {
     pruneExpiredAuth();
@@ -170,7 +258,7 @@ export function createNativeMcpGateway({
     const candidate = m[1].trim();
     if (!candidate) return false;
     if (safeTimingEqual(candidate, secret)) return true;
-    const tokenRec = accessTokens.get(candidate);
+    const tokenRec = accessTokens.get(hashToken(candidate));
     if (tokenRec && now() < tokenRec.expiresAt) return true;
     return false;
   }
@@ -589,7 +677,13 @@ export function createNativeMcpGateway({
         const clientId = `gwa_client_${randomUUID().replaceAll('-', '')}`;
         const clientSecret = randomBytes(24).toString('base64url');
         const clientName = typeof input.client_name === 'string' ? input.client_name.slice(0, 120) : 'Gemini Web Custom App';
-        dcrClients.set(clientId, { clientId, clientSecret, redirectUris, clientName });
+        dcrClients.set(clientId, {
+          clientId,
+          clientSecretHash: hashToken(clientSecret),
+          redirectUris,
+          clientName,
+        });
+        savePersistedOAuthState();
         sendJson(res, 201, {
           client_id: clientId,
           client_secret: clientSecret,
@@ -691,8 +785,9 @@ export function createNativeMcpGateway({
           }
           const accessToken = `gwa_at_${randomBytes(32).toString('base64url')}`;
           const refreshToken = `gwa_rt_${randomBytes(32).toString('base64url')}`;
-          accessTokens.set(accessToken, { clientId: record.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
-          refreshTokens.set(refreshToken, { clientId: record.clientId });
+          accessTokens.set(hashToken(accessToken), { clientId: record.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
+          refreshTokens.set(hashToken(refreshToken), { clientId: record.clientId, createdAt: now() });
+          savePersistedOAuthState();
           sendJson(res, 200, {
             access_token: accessToken,
             token_type: 'Bearer',
@@ -705,13 +800,14 @@ export function createNativeMcpGateway({
 
         if (grantType === 'refresh_token') {
           const rt = String(params.refresh_token || '').trim();
-          const rec = refreshTokens.get(rt);
+          const rec = refreshTokens.get(hashToken(rt));
           if (!rec) {
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token.' });
             return;
           }
           const accessToken = `gwa_at_${randomBytes(32).toString('base64url')}`;
-          accessTokens.set(accessToken, { clientId: rec.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
+          accessTokens.set(hashToken(accessToken), { clientId: rec.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
+          savePersistedOAuthState();
           sendJson(res, 200, {
             access_token: accessToken,
             token_type: 'Bearer',
@@ -775,6 +871,10 @@ export function createNativeMcpGateway({
           const isBatch = Array.isArray(parsed);
           const messages = isBatch ? parsed : [parsed];
           const isInit = messages.some((m) => isPlainObject(m) && m.method === 'initialize');
+          if (isInit && !bearerClientBound && accessTokens.size === 0) {
+            bearerClientBound = true;
+            savePersistedOAuthState();
+          }
           let sid = headerSid;
           if (isInit && !sid) {
             sid = randomUUID();
@@ -894,7 +994,7 @@ export function createNativeMcpGateway({
     broadcastToolsChanged,
     hasAuthorizedClients() {
       pruneExpiredAuth();
-      return accessTokens.size > 0 || mcpSessions.size > 0;
+      return accessTokens.size > 0 || refreshTokens.size > 0 || mcpSessions.size > 0 || bearerClientBound;
     },
     status() {
       pruneExpiredAuth();
@@ -904,6 +1004,8 @@ export function createNativeMcpGateway({
         port: typeof addr === 'object' && addr ? addr.port : port,
         mcpSessions: mcpSessions.size,
         authorizedTokens: accessTokens.size,
+        refreshTokens: refreshTokens.size,
+        bearerClientBound,
         activeTurns: activeTurns.size,
       };
     },

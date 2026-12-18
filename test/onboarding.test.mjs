@@ -6,12 +6,14 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { buildReleaseBundle } from '../scripts/build-release.mjs';
 import { detectChromiumTarget } from '../src/browser.mjs';
-import { classifyCliInvocation } from '../src/cli.mjs';
+import { classifyCliInvocation, resolveIncludeMacApp } from '../src/cli.mjs';
 import {
   checkNodeVersion,
+  copyTextToClipboard,
   findInstalledManagedCft,
   formatDaemonOfflineMessage,
   formatDoctorReport,
+  formatMacMcpShimCommand,
   installChromeForTesting,
   isInsideMacTccFolder,
   managedCftRootDir,
@@ -239,5 +241,89 @@ test('scripts/install.sh installs cleanly from a local release tarball with SHA-
     assert.equal(ver.stdout.trim(), '0.68.0');
   } finally {
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('resolveIncludeMacApp, formatMacMcpShimCommand, copyTextToClipboard, and runDoctor cover macOS Gemini.app & Native MCP auto-discovery', async () => {
+  assert.equal(
+    resolveIncludeMacApp([], {}, { platform: 'darwin', detectMacApp: () => ({ installed: true, appPath: '/Applications/Gemini.app' }) }),
+    true,
+  );
+  assert.equal(
+    resolveIncludeMacApp(['--without-mac-app'], {}, { platform: 'darwin', detectMacApp: () => ({ installed: true, appPath: '/Applications/Gemini.app' }) }),
+    false,
+  );
+  assert.equal(
+    resolveIncludeMacApp([], {}, { platform: 'linux', detectMacApp: () => ({ installed: false, appPath: null }) }),
+    false,
+  );
+
+  const shimCmd = formatMacMcpShimCommand('/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp');
+  assert.equal(shimCmd, '/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp mcp-shim');
+  assert.equal(shimCmd.includes('~/'), false);
+
+  const clip = copyTextToClipboard('nmcp_secret_123', {
+    platform: 'darwin',
+    spawnSyncImpl: (cmd, _args, opts) => {
+      assert.equal(cmd, 'pbcopy');
+      assert.equal(opts.input, 'nmcp_secret_123');
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(clip, { copied: true, tool: 'pbcopy' });
+
+  const tmp = mkdtempSync(join(tmpdir(), 'gwa-doctor-v04-'));
+  try {
+    const t3Dir = join(tmp, '.t3');
+    mkdirSync(join(t3Dir, 'userdata'), { recursive: true });
+    const launcherPath = '/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp';
+    writeFileSync(join(t3Dir, 'userdata', 'settings.json'), JSON.stringify({
+      providerInstances: {
+        'gemini-web-acp': { enabled: true, config: { commandPath: launcherPath, commandArgs: ['acp'] } },
+        'gemini-mac-app': { enabled: true, config: { commandPath: launcherPath, commandArgs: ['mac-acp'] } },
+      },
+    }));
+
+    const tunnelUrl = `${['https:', '', 'devbox.tail9999.ts.net'].join('/')}/mcp`;
+    const pendingBindReport = await runDoctor({
+      env: { GEMINI_WEB_ACP_DIR: tmp },
+      platform: 'darwin',
+      nodeVersion: '24.22.1',
+      nodePath: '/Users/example/.nvm/versions/node/v24.22.1/bin/node',
+      installDir: '/Users/example/.local/share/gemini-web-acp',
+      t3BaseDir: t3Dir,
+      browserStatus: {
+        executable: '/Users/example/.local/share/gemini-web-acp/cft/chrome',
+        appName: 'Chrome for Testing',
+        supportsUnpackedExtension: true,
+      },
+      macAppStatus: {
+        installed: true,
+        appPath: '/Applications/Gemini.app',
+        axBuilt: true,
+        launcherPath,
+      },
+      daemonHealth: {
+        service: 'gemini-web-acp',
+        pid: 1234,
+        hostingMode: 'cli-detached',
+        ws: { online: true },
+        nativeMcp: {
+          enabled: true,
+          listening: true,
+          port: 18770,
+          clientBound: false,
+          readyForAuto: false,
+          tunnel: { funnelActive: true, publicMcpUrl: tunnelUrl },
+        },
+      },
+    });
+    const byId = Object.fromEntries(pendingBindReport.checks.map((c) => [c.id, c]));
+    assert.equal(byId.mac_app.status, 'pass');
+    assert.match(byId.mac_app.summary, /mcp-shim/);
+    assert.equal(byId.native_mcp.status, 'warn');
+    assert.match(byId.native_mcp.fix, /--copy-secret/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

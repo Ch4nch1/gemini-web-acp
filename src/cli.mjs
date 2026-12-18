@@ -38,6 +38,8 @@ import {
 import { ManagedBrowserController } from './browser.mjs';
 import {
   MAC_SERVICE_NAME,
+  axBinaryPath,
+  detectInstalledGeminiMacApp,
   macBaseUrl,
   macPort,
   macStateDir,
@@ -49,9 +51,12 @@ import {
 } from './mac-app/install.mjs';
 import {
   checkNodeVersion,
+  copyTextToClipboard,
   formatDaemonOfflineMessage,
   formatDoctorReport,
+  formatMacMcpShimCommand,
   installChromeForTesting,
+  managedLauncherPath,
   promptYesNo,
   runDoctor,
   writeNodePinnedLauncher,
@@ -394,10 +399,11 @@ Zero-AX Multi-Tab Gemini Web Bridge + 127.0.0.1 WebCodex MCP ReAct Engine + Unif
   ${PACKAGE_NAME} acp                    Standard ACP v1 stdio server (auto-spawns daemon if offline)
   ${PACKAGE_NAME} --acp [--yolo ...]     Standard ACP v1 stdio server (Orca Gemini slot override)
   ${PACKAGE_NAME} host-mcp [--full]      Read-only status stdio MCP (--full for legacy submit)
-  ${PACKAGE_NAME} setup [--t3-dir PATH] [--with-mac-app] [--apply]
-                                         Generate tokens, Node-pinned launcher, & T3 Code provider entries
+  ${PACKAGE_NAME} setup [--t3-dir PATH] [--with-mac-app|--without-mac-app] [--apply]
+                                         Generate tokens, Node-pinned launcher, & T3 Code provider entries (auto-detects Gemini.app on macOS)
   ${PACKAGE_NAME} status                 Query Web daemon hostingMode, extension WS, browser, & Native MCP status
-  ${PACKAGE_NAME} tunnel [status|up|down] Manage Tailscale Funnel HTTPS tunnel to isolated Native MCP port (${nativeMcpPort()})
+  ${PACKAGE_NAME} tunnel [status|up|down] [--copy-secret]
+                                         Manage Tailscale Funnel HTTPS tunnel to isolated Native MCP port (${nativeMcpPort()})
   ${PACKAGE_NAME} models [--mode task]   List unlocked Gemini Web models
   ${PACKAGE_NAME} quota                  Read Gemini Web 5-hour & weekly usage quota
   ${PACKAGE_NAME} usage                  Read local task-derived usage ledger (turns, chars, steps)
@@ -423,6 +429,15 @@ function getFlagValue(args, flagName) {
     if (args[i].startsWith(`${flagName}=`)) return args[i].slice(flagName.length + 1);
   }
   return null;
+}
+
+export function resolveIncludeMacApp(args = [], env = process.env, {
+  platform = process.platform,
+  detectMacApp = detectInstalledGeminiMacApp,
+} = {}) {
+  if (Array.isArray(args) && args.includes('--without-mac-app')) return false;
+  if (Array.isArray(args) && args.includes('--with-mac-app')) return true;
+  return Boolean(detectMacApp(env, { platform })?.installed);
 }
 
 if (isCliEntryPoint(process.argv[1])) {
@@ -580,23 +595,33 @@ if (isCliEntryPoint(process.argv[1])) {
       wsUrl: `ws://127.0.0.1:${port()}/ws/extension`,
       token,
     });
-    const withMacApp = parsed.args.includes('--with-mac-app');
+    const detectedMac = detectInstalledGeminiMacApp();
+    const withMacApp = resolveIncludeMacApp(parsed.args);
     if (withMacApp) {
       ensureStateDir(macStateDir());
       ensureToken(macTokenPath());
     }
     const noPinNode = parsed.args.includes('--no-pin-node');
     const launcher = noPinNode ? null : writeNodePinnedLauncher({ cliPath: CLI_PATH });
+    const commandEntryPath = launcher ? launcher.launcherPath : CLI_PATH;
     const t3Dir = getFlagValue(parsed.args, '--t3-dir');
     const t3Result = t3Dir
       ? configureT3Settings({
           t3BaseDir: t3Dir,
-          commandPath: launcher ? launcher.launcherPath : CLI_PATH,
+          commandPath: commandEntryPath,
           apply: parsed.args.includes('--apply'),
           includeMacApp: withMacApp,
         })
       : null;
-    console.log(JSON.stringify({ ok: true, stateDir: dir, executable, launcher, bootstrap, t3code: t3Result }, null, 2));
+    const macApp = withMacApp
+      ? {
+          enabled: true,
+          autoDetected: !parsed.args.includes('--with-mac-app') && Boolean(detectedMac.installed),
+          appPath: detectedMac.appPath,
+          mcpShimCommand: formatMacMcpShimCommand(commandEntryPath),
+        }
+      : { enabled: false };
+    console.log(JSON.stringify({ ok: true, stateDir: dir, executable, launcher, bootstrap, macApp, t3code: t3Result }, null, 2));
   } else if (parsed.mode === 'install-browser') {
     const channel = getFlagValue(parsed.args, '--channel') || 'Stable';
     const force = parsed.args.includes('--force');
@@ -616,10 +641,17 @@ if (isCliEntryPoint(process.argv[1])) {
     const jsonMode = parsed.args.includes('--json');
     const t3Dir = getFlagValue(parsed.args, '--t3-dir');
     const controller = new ManagedBrowserController();
+    const detectedMac = detectInstalledGeminiMacApp();
+    const defaultLauncher = existsSync(managedLauncherPath()) ? managedLauncherPath() : CLI_PATH;
     const report = await runDoctor({
       t3BaseDir: t3Dir || undefined,
       installDir: dirname(CLI_PATH),
       browserStatus: controller.status(),
+      macAppStatus: {
+        ...detectedMac,
+        axBuilt: existsSync(axBinaryPath()),
+        launcherPath: defaultLauncher,
+      },
       queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 8000 }),
     });
     if (jsonMode) {
@@ -633,14 +665,22 @@ if (isCliEntryPoint(process.argv[1])) {
     const skipBrowserInstall = parsed.args.includes('--skip-browser-install');
     const noLaunch = parsed.args.includes('--no-launch');
     const noPinNode = parsed.args.includes('--no-pin-node');
+    const copyMcpShim = parsed.args.includes('--copy-mcp-shim');
     const t3Dir = getFlagValue(parsed.args, '--t3-dir') || join(realUserHomeDir(), '.t3');
+    const detectedMac = detectInstalledGeminiMacApp();
+    const withMacApp = resolveIncludeMacApp(parsed.args);
 
     ensureStateDir();
     ensureCliExecutable();
     const token = ensureToken();
     syncExtensionBootstrapFile({ wsUrl: `ws://127.0.0.1:${port()}/ws/extension`, token });
+    if (withMacApp) {
+      ensureStateDir(macStateDir());
+      ensureToken(macTokenPath());
+    }
     const launcher = noPinNode ? null : writeNodePinnedLauncher({ cliPath: CLI_PATH });
-    console.log(`[1/4] State initialized & Node 24 launcher ready: ${launcher ? launcher.launcherPath : CLI_PATH}`);
+    const commandEntryPath = launcher ? launcher.launcherPath : CLI_PATH;
+    console.log(`[1/4] State initialized & Node 24 launcher ready: ${commandEntryPath}`);
 
     const controller = new ManagedBrowserController();
     let bStatus = controller.status();
@@ -664,12 +704,24 @@ if (isCliEntryPoint(process.argv[1])) {
     if (existsSync(t3SettingsFile)) {
       const t3Res = configureT3Settings({
         t3BaseDir: t3Dir,
-        commandPath: launcher ? launcher.launcherPath : CLI_PATH,
+        commandPath: commandEntryPath,
         apply: true,
+        includeMacApp: withMacApp,
       });
-      console.log(`[3/4] T3 Code registered (${t3Res.file}${t3Res.backup ? `, backup: ${t3Res.backup}` : ''})`);
+      console.log(`[3/4] T3 Code registered (${t3Res.file}${withMacApp ? ` · providers: ${T3_PROVIDER_ID} + ${T3_MAC_PROVIDER_ID}` : ''})`);
     } else {
       console.log(`[3/4] T3 Code settings not found at ${t3SettingsFile} (skipped; run '${PACKAGE_NAME} setup --t3-dir <path> --apply' later if needed).`);
+    }
+
+    if (withMacApp) {
+      if (!existsSync(axBinaryPath()) && existsSync('/usr/bin/swiftc')) {
+        const { buildMacAxHelper } = await import('./mac-app/install.mjs');
+        buildMacAxHelper();
+      }
+      const shimCmd = formatMacMcpShimCommand(commandEntryPath);
+      const copiedShim = copyMcpShim ? copyTextToClipboard(shimCmd).copied : false;
+      console.log(`      macOS Gemini.app Local MCP command (use exact absolute path, never '~/'):`);
+      console.log(`      ${shimCmd}${copiedShim ? ' [copied to clipboard]' : ''}`);
     }
 
     if (!noLaunch) {
@@ -694,6 +746,11 @@ if (isCliEntryPoint(process.argv[1])) {
       t3BaseDir: t3Dir,
       installDir: dirname(CLI_PATH),
       browserStatus: controller.status(),
+      macAppStatus: {
+        ...detectedMac,
+        axBuilt: existsSync(axBinaryPath()),
+        launcherPath: commandEntryPath,
+      },
       queryDaemonHealth: () => queryDaemonEndpoint('/internal/health', { timeoutMs: 8000 }),
     });
     console.log('');
@@ -731,10 +788,12 @@ if (isCliEntryPoint(process.argv[1])) {
   } else if (parsed.mode === 'tunnel') {
     const { disableTailscaleFunnel, enableTailscaleFunnel, formatTunnelSetupGuide, getTunnelStatus } = await import('./tailscale-funnel.mjs');
     const jsonMode = Array.isArray(parsed.args) && parsed.args.includes('--json');
+    const wantCopySecret = Array.isArray(parsed.args) && parsed.args.includes('--copy-secret');
     const action = (Array.isArray(parsed.args) ? parsed.args.find((a) => !a.startsWith('-')) : '') || 'status';
     ensureStateDir();
     const secretFile = nativeMcpSecretPath();
-    ensureNativeMcpSecret(secretFile);
+    const secretValue = ensureNativeMcpSecret(secretFile);
+    const copiedSecret = wantCopySecret ? copyTextToClipboard(secretValue).copied : false;
     const gwPort = nativeMcpPort();
     const chipAppName = nativeMcpChipName();
     if (action === 'up' || action === 'enable') {
@@ -744,9 +803,9 @@ if (isCliEntryPoint(process.argv[1])) {
         else console.error(`[${res.code}] ${res.detail}`);
         process.exitCode = 1;
       } else if (jsonMode) {
-        console.log(JSON.stringify({ ...res, secretFile }, null, 2));
+        console.log(JSON.stringify({ ...res, secretFile, copiedSecret }, null, 2));
       } else {
-        console.log(formatTunnelSetupGuide({ status: res.status, gatewayPort: gwPort, chipAppName, secretFile }));
+        console.log(formatTunnelSetupGuide({ status: res.status, gatewayPort: gwPort, chipAppName, secretFile, copiedSecret }));
       }
     } else if (action === 'down' || action === 'off' || action === 'disable') {
       const res = disableTailscaleFunnel({ gatewayPort: gwPort });
@@ -762,9 +821,9 @@ if (isCliEntryPoint(process.argv[1])) {
     } else if (action === 'status') {
       const st = getTunnelStatus({ gatewayPort: gwPort });
       if (jsonMode) {
-        console.log(JSON.stringify({ ok: true, status: st, secretFile }, null, 2));
+        console.log(JSON.stringify({ ok: true, status: st, secretFile, copiedSecret }, null, 2));
       } else {
-        console.log(formatTunnelSetupGuide({ status: st, gatewayPort: gwPort, chipAppName, secretFile }));
+        console.log(formatTunnelSetupGuide({ status: st, gatewayPort: gwPort, chipAppName, secretFile, copiedSecret }));
       }
     } else {
       console.error(`Unknown tunnel subcommand: ${action} (expected status, up, or down)`);

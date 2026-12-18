@@ -43,6 +43,19 @@ export function parseTailscaleDnsName(statusPayload) {
   return rawDns || null;
 }
 
+export function parseTailscaleLoginName(statusPayload) {
+  if (!isPlainObject(statusPayload)) return null;
+  const selfUserId = statusPayload?.Self?.UserID;
+  const users = isPlainObject(statusPayload?.User) ? statusPayload.User : null;
+  if (users && (typeof selfUserId === 'number' || typeof selfUserId === 'string')) {
+    const rec = users[String(selfUserId)];
+    if (typeof rec?.LoginName === 'string' && rec.LoginName.trim()) {
+      return rec.LoginName.trim();
+    }
+  }
+  return null;
+}
+
 export function isFunnelForwardingToPort(funnelPayload, gatewayPort) {
   if (!isPlainObject(funnelPayload)) return false;
   const portStr = String(gatewayPort);
@@ -109,6 +122,7 @@ export function getTunnelStatus({
       cliPath: null,
       backendState: explicitPublicUrl ? 'custom_url' : 'not_installed',
       dnsName: null,
+      loginName: null,
       funnelActive: Boolean(explicitPublicUrl),
       provider: explicitPublicUrl ? 'custom' : 'none',
       publicBaseUrl: explicitPublicUrl ? explicitPublicUrl.replace(/\/mcp\/?$/, '') : null,
@@ -127,6 +141,7 @@ export function getTunnelStatus({
     ? stJson.BackendState
     : (stRes?.status === 0 ? 'Running' : 'Offline');
   const dnsName = parseTailscaleDnsName(stJson);
+  const loginName = parseTailscaleLoginName(stJson);
 
   let funnelActive = false;
   if (backendState === 'Running') {
@@ -141,13 +156,14 @@ export function getTunnelStatus({
 
   const tsBaseUrl = dnsName ? ['https:', '', dnsName].join('/') : null;
   const tsMcpUrl = tsBaseUrl ? `${tsBaseUrl}/mcp` : null;
-  const effectiveMcpUrl = explicitPublicUrl || (funnelActive ? tsMcpUrl : tsMcpUrl);
+  const effectiveMcpUrl = explicitPublicUrl || tsMcpUrl;
 
   return {
     installed: true,
     cliPath,
     backendState,
     dnsName,
+    loginName,
     funnelActive: Boolean(funnelActive || explicitPublicUrl),
     tailscaleFunnelActive: funnelActive,
     provider: explicitPublicUrl ? 'custom' : 'tailscale',
@@ -190,10 +206,19 @@ export function enableTailscaleFunnel({
 
   const combinedOut = [runRes?.stdout, runRes?.stderr].filter(Boolean).join('\n').trim();
   if (runRes?.status !== 0) {
+    let detail = combinedOut || `tailscale funnel exited with status ${runRes?.status ?? 'unknown'}`;
+    if (/funnel.*not enabled|\bf\/funnel\?node=/i.test(detail)) {
+      const stRes = spawnSyncImpl(cliPath, ['status', '--json'], { encoding: 'utf8', timeout: 4_000, env });
+      const loginName = parseTailscaleLoginName(safeParseJson(stRes?.stdout));
+      const accountHint = loginName
+        ? `Tip: Sign into Tailscale Admin in your browser as "${loginName}" (matching this machine's tailnet account) — opening the activation link under a different browser account returns "404 node not found".`
+        : 'Tip: Ensure your browser is signed into the exact same Tailscale account as this machine — an account mismatch returns "404 node not found".';
+      detail = `${detail}\n\n${accountHint}`;
+    }
     return {
       ok: false,
       code: 'ERR_TAILSCALE_FUNNEL_FAILED',
-      detail: combinedOut || `tailscale funnel exited with status ${runRes?.status ?? 'unknown'}`,
+      detail,
     };
   }
 
@@ -256,19 +281,22 @@ export function formatTunnelSetupGuide({
   gatewayPort,
   chipAppName = DEFAULT_NATIVE_MCP_CHIP_NAME,
   secretFile = '',
+  copiedSecret = false,
 } = {}) {
   const mcpUrl = status?.publicMcpUrl || `<your-https-tunnel>/mcp`;
   const lines = [
     `Isolated Native MCP Gateway: 127.0.0.1:${gatewayPort} (zero /internal/* routes exposed)`,
-    `Tunnel Status: ${status?.funnelActive ? 'ACTIVE' : 'INACTIVE'} (${status?.provider || 'none'}${status?.backendState ? `, state=${status.backendState}` : ''})`,
+    `Tunnel Status: ${status?.funnelActive ? 'ACTIVE' : 'INACTIVE'} (${status?.provider || 'none'}${status?.backendState ? `, state=${status.backendState}` : ''}${status?.loginName ? `, account=${status.loginName}` : ''})`,
     `Public Streamable HTTP MCP URL: ${mcpUrl}`,
-    ...(secretFile ? [`OAuth / Bearer Passcode File: ${secretFile} (mode 0600)`] : []),
+    ...(secretFile
+      ? [`OAuth / Bearer Passcode File: ${secretFile} (mode 0600)${copiedSecret ? ' [copied to clipboard]' : ''}`]
+      : []),
     '',
     'Bind once in Gemini Custom Apps (Cloud MCP):',
     '  1. Open Gemini Settings -> Connected Apps -> Add Custom MCP -> Cloud MCP',
     `  2. Enter Server URL: ${mcpUrl} (Gemini auto-discovers app name "${chipAppName}" from serverInfo)`,
-    '  3. Complete the OAuth 2.1 PKCE consent prompt using the passcode in the file above',
-    '  4. Use `/transport auto` (auto-switches to native MCP in Task mode when tunnel is online, falls back to loopback WebCodex when offline).',
+    '  3. Complete the OAuth 2.1 PKCE consent prompt using the passcode above (tip: pass --copy-secret to copy it to clipboard)',
+    '  4. Default `/transport auto` switches automatically to native Cloud MCP once bound & online, and falls back to 127.0.0.1 loopback when offline.',
   ];
   return lines.join('\n');
 }

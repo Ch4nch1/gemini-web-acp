@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AutoBootstrapTracker } from '../src/auto-bootstrap.mjs';
-import { DEFAULT_NATIVE_MCP_CHIP_NAME, nativeMcpChipName } from '../src/constants.mjs';
+import { DEFAULT_NATIVE_MCP_CHIP_NAME, defaultToolTransport, nativeMcpChipName } from '../src/constants.mjs';
 import { WebTaskCoordinator } from '../src/daemon.mjs';
 import { createNativeMcpGateway, NATIVE_MCP_PROTOCOL_VERSION } from '../src/native-mcp-gateway.mjs';
 import { TaskStore } from '../src/store.mjs';
@@ -446,11 +446,14 @@ test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTask
   });
 
   try {
+    assert.equal(defaultToolTransport({}), 'auto');
+    assert.equal(defaultToolTransport({ GEMINI_WEB_ACP_TOOL_TRANSPORT: 'loopback' }), 'loopback');
+
     // Migration allows updating legacy session to 'auto'
     const updated = store.updateSessionOptions('legacy-s1', { toolTransport: 'auto' });
     assert.equal(updated.tool_transport, 'auto');
 
-    // Case A: Tunnel offline & zero OAuth clients -> 'auto' falls back to 'loopback' (WebCodex header + empty chip)
+    // Case A: Tunnel offline & zero OAuth clients -> 'auto' falls back to 'loopback' in 0ms
     assert.equal(coordinator.resolveEffectiveTransport('auto', 'task'), 'loopback');
     coordinator.submit({
       taskId: 't-offline-1',
@@ -465,20 +468,36 @@ test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTask
     assert.match(sentPayloads[0].text, /gwa_mcp_call/);
     assert.equal(sentPayloads[0].gatewayActiveTurnsDuringSend, 0);
 
-    // Case B: Tunnel comes online -> 'auto' switches to 'native' on a fresh session (chipAppName matches Cloud MCP Title-Cased serverInfo name, activeTurn registered, no gwa_mcp_call prompt injection)
+    // Case A2: Tunnel turned on BEFORE 1-time Cloud MCP binding -> stays safely on 'loopback'
+    funnelOnline = true;
+    coordinator.getTunnelStatus({ force: true });
+    assert.equal(gw.hasAuthorizedClients(), false);
+    assert.equal(coordinator.resolveEffectiveTransport('auto', 'task'), 'loopback');
+
+    // Case B: Cloud MCP client binds once (initialize) + tunnel online -> 'auto' switches to 'native'
     assert.equal(DEFAULT_NATIVE_MCP_CHIP_NAME, 'Gemini Web Acp Native Mcp');
     assert.equal(nativeMcpChipName({}), 'Gemini Web Acp Native Mcp');
     assert.equal(nativeMcpChipName({ GEMINI_WEB_ACP_NATIVE_CHIP: 'CustomChip' }), 'CustomChip');
-    funnelOnline = true;
-    coordinator.getTunnelStatus({ force: true });
+    const bindRes = await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: NATIVE_MCP_PROTOCOL_VERSION, capabilities: {} },
+      }),
+    });
+    assert.equal(bindRes.status, 200);
+    assert.equal(gw.hasAuthorizedClients(), true);
     assert.equal(coordinator.resolveEffectiveTransport('auto', 'task'), 'native');
 
-    store.upsertSession({
+    const defaultAutoSession = store.upsertSession({
       sessionId: 'auto-native-s2',
       cwd: dir,
       mode: 'task',
-      toolTransport: 'auto',
     });
+    assert.equal(defaultAutoSession.tool_transport, 'auto');
     coordinator.submit({
       taskId: 't-online-2',
       sessionId: 'auto-native-s2',
@@ -493,9 +512,105 @@ test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTask
     assert.equal(sentPayloads[1].gatewayActiveTurnsDuringSend, 1);
     // Unregistered cleanly in finally{}
     assert.equal(gw.status().activeTurns, 0);
+
+    // Case C: Bound client goes offline (tunnel down) -> 'auto' seamlessly falls back to 'loopback'
+    funnelOnline = false;
+    coordinator.getTunnelStatus({ force: true });
+    assert.equal(coordinator.resolveEffectiveTransport('auto', 'task'), 'loopback');
   } finally {
     await gw.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) on disk and restores OAuth state across restarts', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'gwa-oauth-persist-'));
+  const oauthStateFile = join(stateRoot, 'native-mcp-oauth.json');
+  const secret = 'test_native_mcp_secret_persist_abcdef012345';
+  const callbackUri = makeUrl('https:', 'client.internal', '/oauth/cb');
+
+  const gw1 = createNativeMcpGateway({
+    gatewaySecret: secret,
+    oauthStateFile,
+    builtinToolsEnabled: true,
+  });
+
+  let issuedTokens = null;
+  try {
+    const reg = await (await gw1.fetch(gwUrl('/oauth/register'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Cloud MCP Client', redirect_uris: [callbackUri] }),
+    })).json();
+
+    const verifier = 'persist_verifier_abcdefghijklmnopqrstuvwxyz0123456789';
+    const challenge = pkceChallenge(verifier);
+    const authRes = await gw1.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: reg.client_id,
+        redirect_uri: callbackUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    const code = new URL(authRes.headers.get('location')).searchParams.get('code');
+    issuedTokens = await (await gw1.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: callbackUri,
+        code_verifier: verifier,
+      }).toString(),
+    })).json();
+    assert.ok(issuedTokens.access_token.startsWith('gwa_at_'));
+    assert.ok(issuedTokens.refresh_token.startsWith('gwa_rt_'));
+
+    assert.equal(existsSync(oauthStateFile), true);
+    const rawDiskText = readFileSync(oauthStateFile, 'utf8');
+    assert.equal(rawDiskText.includes(issuedTokens.access_token), false, 'Raw access_token must never touch disk');
+    assert.equal(rawDiskText.includes(issuedTokens.refresh_token), false, 'Raw refresh_token must never touch disk');
+    assert.equal(rawDiskText.includes(reg.client_secret), false, 'Raw client_secret must never touch disk');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(oauthStateFile).mode & 0o777, 0o600);
+    }
+  } finally {
+    await gw1.close();
+  }
+
+  const gw2 = createNativeMcpGateway({
+    gatewaySecret: secret,
+    oauthStateFile,
+    builtinToolsEnabled: true,
+  });
+  try {
+    assert.equal(gw2.hasAuthorizedClients(), true, 'Restored gateway immediately recognizes bound OAuth client');
+    const pingRes = await gw2.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${issuedTokens.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(pingRes.status, 200);
+
+    const refreshed = await (await gw2.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: issuedTokens.refresh_token,
+      }).toString(),
+    })).json();
+    assert.ok(refreshed.access_token.startsWith('gwa_at_'));
+  } finally {
+    await gw2.close();
+    rmSync(stateRoot, { recursive: true, force: true });
   }
 });

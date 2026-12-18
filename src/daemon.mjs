@@ -26,6 +26,7 @@ import {
   maxReactSteps as resolveMaxReactSteps,
   nativeMcpChipName,
   nativeMcpEnabled,
+  nativeMcpOAuthStatePath,
   nativeMcpPort as resolveNativeMcpPort,
   nativeMcpSecretPath,
   normalizeConversationTitle,
@@ -1418,32 +1419,37 @@ export class WebTaskCoordinator {
         enabled: false,
         listening: false,
         port: resolveNativeMcpPort(this.env),
+        clientBound: false,
+        readyForAuto: false,
         tunnel: null,
       };
     }
     const gw = this.nativeMcpGateway.status();
+    const clientBound = Boolean(this.nativeMcpGateway.hasAuthorizedClients?.());
     const tunnel = this.getTunnelStatus();
+    const gatewayReachable = Boolean(gw.listening || this.nativeMcpGateway.allowInProcessAuto === true);
     return {
       enabled: true,
       ...gw,
-      readyForAuto: Boolean(
-        (gw.listening || typeof this.nativeMcpGateway.fetch === 'function')
-        && (this.nativeMcpGateway.hasAuthorizedClients() || tunnel?.funnelActive),
-      ),
+      clientBound,
+      readyForAuto: Boolean(gatewayReachable && clientBound && tunnel?.funnelActive),
       tunnel,
     };
   }
 
   resolveEffectiveTransport(configuredTransport, mode) {
     if (!isAgenticMode(mode)) return 'none';
-    const raw = configuredTransport || this.defaultTransport || 'loopback';
+    const raw = configuredTransport || this.defaultTransport || 'auto';
     if (raw !== 'auto') return raw;
     if (!this.nativeMcpGateway) return 'loopback';
     const gw = this.nativeMcpGateway.status?.() || {};
-    const tunnel = this.getTunnelStatus();
     const gatewayReachable = Boolean(gw.listening || this.nativeMcpGateway.allowInProcessAuto === true);
-    const tunnelOrClientOnline = Boolean(this.nativeMcpGateway.hasAuthorizedClients?.() || tunnel?.funnelActive);
-    return (gatewayReachable && tunnelOrClientOnline) ? 'native' : 'loopback';
+    if (!gatewayReachable) return 'loopback';
+    // Zero-overhead fast-path: until a Cloud MCP client has bound once via OAuth 2.1 or /mcp initialize,
+    // keep 127.0.0.1 loopback immediately without spawning tailscale subprocesses or selecting an unbound @Chip.
+    if (!this.nativeMcpGateway.hasAuthorizedClients?.()) return 'loopback';
+    const tunnel = this.getTunnelStatus();
+    return tunnel?.funnelActive ? 'native' : 'loopback';
   }
 
   async #executeTask(initialTask, slot) {
@@ -3128,6 +3134,7 @@ export async function startDaemon(env = process.env) {
       host: '127.0.0.1',
       port: resolveNativeMcpPort(env),
       gatewaySecret,
+      oauthStateFile: nativeMcpOAuthStatePath(env),
       publicBaseUrl: (env.GEMINI_WEB_ACP_PUBLIC_MCP_URL || '').replace(/\/mcp\/?$/, ''),
       webcodex,
       sessionMcp: coordinator.sessionMcp,

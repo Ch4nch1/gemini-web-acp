@@ -133,3 +133,27 @@ export function axBinaryPath(env = process.env) {
   if (env.GEMINI_WEB_ACP_AX_BIN) return resolve(env.GEMINI_WEB_ACP_AX_BIN);
   return join(axAppPath(env), 'Contents', 'MacOS', 'GeminiMacAppAX');
 }
+
+export function detectInstalledGeminiMacApp(env = process.env, {
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+} = {}) {
+  if (platform !== 'darwin') {
+    return { installed: false, appPath: null };
+  }
+  const explicit = typeof env?.GEMINI_WEB_ACP_GEMINI_APP === 'string'
+    ? env.GEMINI_WEB_ACP_GEMINI_APP.trim()
+    : '';
+  const home = realUserHomeDir(env);
+  const candidates = [
+    ...(explicit ? [resolve(expandHome(explicit, env))] : []),
+    '/Applications/Gemini.app',
+    join(home, 'Applications', 'Gemini.app'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSyncImpl(candidate)) {
+      return { installed: true, appPath: candidate };
+    }
+  }
+  return { installed: false, appPath: null };
+}

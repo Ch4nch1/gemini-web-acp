@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   roots_json TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('task', 'plan', 'chat')),
   model TEXT NOT NULL DEFAULT 'default',
-  tool_transport TEXT NOT NULL DEFAULT 'loopback' CHECK (tool_transport IN ('auto', 'loopback', 'native', 'none')),
+  tool_transport TEXT NOT NULL DEFAULT 'auto' CHECK (tool_transport IN ('auto', 'loopback', 'native', 'none')),
   attach_directory TEXT,
   conversation_url TEXT,
   conversation_id TEXT,
@@ -185,7 +185,7 @@ export class TaskStore {
     additionalDirectories = [],
     mode = 'task',
     model = 'default',
-    toolTransport = 'loopback',
+    toolTransport = 'auto',
     attachDirectory,
   }) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) {
@@ -687,7 +687,7 @@ export class TaskStore {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'mode must be task, plan, or chat.');
     }
     const effectiveModel = model || source?.model || 'default';
-    const effectiveTransport = toolTransport || source?.tool_transport || 'loopback';
+    const effectiveTransport = toolTransport || source?.tool_transport || 'auto';
     if (!['auto', 'loopback', 'native', 'none'].includes(effectiveTransport)) {
       throw new WebAcpError('ERR_INVALID_ARGUMENT', 'toolTransport must be auto, loopback, native, or none.');
     }

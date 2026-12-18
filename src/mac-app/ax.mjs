@@ -61,6 +61,12 @@ async function runHelperViaBundle(appPath, binPath, payload, timeoutMs, env = pr
       501,
     );
   }
+  if (!existsSync(binPath) && env.GEMINI_WEB_ACP_AX_AUTOBUILD !== '0' && existsSync('/usr/bin/swiftc')) {
+    try {
+      const { buildMacAxHelper } = await import('./install.mjs');
+      buildMacAxHelper({ outPath: appPath, env });
+    } catch {}
+  }
   const baseDir = ensureStateDir(macStateDir(env));
   const callDir = mkdtempSync(join(baseDir, 'ax-call-'));
   const reqFile = join(callDir, 'request.json');

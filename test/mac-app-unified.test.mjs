@@ -9,7 +9,7 @@ import test from 'node:test';
 import { classifyCliInvocation, configureT3Settings } from '../src/cli.mjs';
 import { repoRoot } from '../src/constants.mjs';
 import { createMacDaemonBackend, serveMacAcp } from '../src/mac-app/acp.mjs';
-import { T3_MAC_PROVIDER_ID, swiftDir } from '../src/mac-app/config.mjs';
+import { T3_MAC_PROVIDER_ID, detectInstalledGeminiMacApp, swiftDir } from '../src/mac-app/config.mjs';
 import { MacTaskCoordinator, SilentApprover } from '../src/mac-app/coordinator.mjs';
 import { CuaMcpBridge } from '../src/mac-app/cua-proxy.mjs';
 import { createMacDaemonServer, listenMacWithSandboxFallback } from '../src/mac-app/daemon.mjs';
@@ -493,4 +493,25 @@ test('startMcpShim auto-spawns mac-daemon once on connection failure and retries
     peer.close();
     rmSync(stateRoot, { recursive: true, force: true });
   }
+});
+
+test('detectInstalledGeminiMacApp detects official Gemini.app on macOS and returns false on non-darwin', () => {
+  assert.deepEqual(
+    detectInstalledGeminiMacApp({}, { platform: 'linux', existsSyncImpl: () => true }),
+    { installed: false, appPath: null },
+  );
+  assert.deepEqual(
+    detectInstalledGeminiMacApp({}, {
+      platform: 'darwin',
+      existsSyncImpl: (p) => p === '/Applications/Gemini.app',
+    }),
+    { installed: true, appPath: '/Applications/Gemini.app' },
+  );
+  assert.deepEqual(
+    detectInstalledGeminiMacApp(
+      { GEMINI_WEB_ACP_GEMINI_APP: '/opt/Custom/Gemini.app' },
+      { platform: 'darwin', existsSyncImpl: (p) => p === '/opt/Custom/Gemini.app' },
+    ),
+    { installed: true, appPath: '/opt/Custom/Gemini.app' },
+  );
 });
