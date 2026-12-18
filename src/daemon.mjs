@@ -50,7 +50,7 @@ import {
   wsExtensionUrl,
 } from './constants.mjs';
 import { createNativeMcpGateway } from './native-mcp-gateway.mjs';
-import { getTunnelStatus } from './tailscale-funnel.mjs';
+import { getTunnelStatus, getTunnelStatusAsync } from './tailscale-funnel.mjs';
 import {
   AutoBootstrapTracker,
   isAutoBootstrapEnabled,
@@ -1209,10 +1209,11 @@ export class WebTaskCoordinator {
   }
 
   kick() {
-    if (this.pumping) return;
+    if (this.pumping || this.store?.db?.isOpen === false) return;
     this.pumping = true;
-    queueMicrotask(() => {
+    setImmediate(() => {
       try {
+        if (this.store?.db?.isOpen === false) return;
         // Dispatch all runnable sessions concurrently!
         for (;;) {
           const next = this.store.nextRunnableQueued();
@@ -1227,6 +1228,7 @@ export class WebTaskCoordinator {
   }
 
   #notifyIdleIfEmpty() {
+    if (this.store?.db?.isOpen === false) return;
     if (this.inFlightTasks.size === 0 && !this.store.nextRunnableQueued()) {
       const waiters = this.idleWaiters;
       this.idleWaiters = [];
@@ -1413,6 +1415,20 @@ export class WebTaskCoordinator {
     return computed;
   }
 
+  async getTunnelStatusAsync({ force = false } = {}) {
+    const ts = this.now();
+    if (!force && this.cachedTunnelStatus && ts - this.cachedTunnelStatusAt < 10_000) {
+      return this.cachedTunnelStatus;
+    }
+    const gwPort = this.nativeMcpGateway?.status?.()?.port || resolveNativeMcpPort(this.env);
+    const computed = typeof this.tunnelStatusProvider === 'function'
+      ? await this.tunnelStatusProvider({ gatewayPort: gwPort, env: this.env })
+      : await getTunnelStatusAsync({ gatewayPort: gwPort, env: this.env });
+    this.cachedTunnelStatus = computed;
+    this.cachedTunnelStatusAt = this.now();
+    return computed;
+  }
+
   getNativeMcpHealth() {
     if (!this.nativeMcpGateway) {
       return {
@@ -1452,11 +1468,24 @@ export class WebTaskCoordinator {
     return tunnel?.funnelActive ? 'native' : 'loopback';
   }
 
+  async resolveEffectiveTransportAsync(configuredTransport, mode) {
+    if (!isAgenticMode(mode)) return 'none';
+    const raw = configuredTransport || this.defaultTransport || 'auto';
+    if (raw !== 'auto') return raw;
+    if (!this.nativeMcpGateway) return 'loopback';
+    const gw = this.nativeMcpGateway.status?.() || {};
+    const gatewayReachable = Boolean(gw.listening || this.nativeMcpGateway.allowInProcessAuto === true);
+    if (!gatewayReachable) return 'loopback';
+    if (!this.nativeMcpGateway.hasAuthorizedClients?.()) return 'loopback';
+    const tunnel = await this.getTunnelStatusAsync();
+    return tunnel?.funnelActive ? 'native' : 'loopback';
+  }
+
   async #executeTask(initialTask, slot) {
     const { task_id: taskId, session_id: sessionId } = initialTask;
     const session = sessionId ? this.store.getSession(sessionId) : null;
     const configuredTransport = session?.tool_transport || this.defaultTransport;
-    const transport = this.resolveEffectiveTransport(configuredTransport, initialTask.mode);
+    const transport = await this.resolveEffectiveTransportAsync(configuredTransport, initialTask.mode);
     const taskBudgetMs = initialTask.timeout_ms || this.timeoutMs;
     const isFollowUp = Boolean(
       initialTask.continue_from_task_id ||
@@ -2941,6 +2970,8 @@ export function createDaemonServer({
       sendError(res, error);
     }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   wsHub.attach(server);
 

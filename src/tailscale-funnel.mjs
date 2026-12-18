@@ -1,9 +1,26 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DEFAULT_NATIVE_MCP_CHIP_NAME, isPlainObject } from './constants.mjs';
 
 const MAC_APP_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+
+function execFileAsync(file, args, options, execFileImpl = execFile) {
+  return new Promise((resolveExec) => {
+    try {
+      execFileImpl(file, args, options, (error, stdout, stderr) => {
+        resolveExec({
+          status: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
+          stdout: typeof stdout === 'string' ? stdout : String(stdout || ''),
+          stderr: typeof stderr === 'string' ? stderr : String(stderr || ''),
+          error: error || null,
+        });
+      });
+    } catch (error) {
+      resolveExec({ status: 1, stdout: '', stderr: '', error });
+    }
+  });
+}
 
 export function locateTailscaleCli(env = process.env, {
   platform = process.platform,
@@ -19,6 +36,36 @@ export function locateTailscaleCli(env = process.env, {
 
   const whichRes = spawnSyncImpl('which', ['tailscale'], { encoding: 'utf8', env });
   if (whichRes?.status === 0 && typeof whichRes.stdout === 'string' && whichRes.stdout.trim()) {
+    const first = whichRes.stdout.trim().split(/\r?\n/)[0].trim();
+    if (first) return first;
+  }
+
+  const candidates = [
+    ...(platform === 'darwin' ? [MAC_APP_TAILSCALE_BIN] : []),
+    '/opt/homebrew/bin/tailscale',
+    '/usr/local/bin/tailscale',
+    '/usr/bin/tailscale',
+  ];
+  for (const candidate of candidates) {
+    if (existsSyncImpl(candidate)) return candidate;
+  }
+  return null;
+}
+
+export async function locateTailscaleCliAsync(env = process.env, {
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  execFileImpl = execFile,
+} = {}) {
+  const explicit = typeof env?.GEMINI_WEB_ACP_TAILSCALE_BIN === 'string'
+    ? env.GEMINI_WEB_ACP_TAILSCALE_BIN.trim()
+    : '';
+  if (explicit && existsSyncImpl(explicit)) {
+    return resolve(explicit);
+  }
+
+  const whichRes = await execFileAsync('which', ['tailscale'], { encoding: 'utf8', timeout: 2_000, env }, execFileImpl);
+  if (whichRes.status === 0 && whichRes.stdout.trim()) {
     const first = whichRes.stdout.trim().split(/\r?\n/)[0].trim();
     if (first) return first;
   }
@@ -150,6 +197,75 @@ export function getTunnelStatus({
       timeout: 5_000,
       env,
     });
+    const fnJson = safeParseJson(fnRes?.stdout);
+    funnelActive = isFunnelForwardingToPort(fnJson, gatewayPort);
+  }
+
+  const tsBaseUrl = dnsName ? ['https:', '', dnsName].join('/') : null;
+  const tsMcpUrl = tsBaseUrl ? `${tsBaseUrl}/mcp` : null;
+  const effectiveMcpUrl = explicitPublicUrl || tsMcpUrl;
+
+  return {
+    installed: true,
+    cliPath,
+    backendState,
+    dnsName,
+    loginName,
+    funnelActive: Boolean(funnelActive || explicitPublicUrl),
+    tailscaleFunnelActive: funnelActive,
+    provider: explicitPublicUrl ? 'custom' : 'tailscale',
+    publicBaseUrl: explicitPublicUrl
+      ? explicitPublicUrl.replace(/\/mcp\/?$/, '')
+      : tsBaseUrl,
+    publicMcpUrl: effectiveMcpUrl,
+    gatewayPort,
+  };
+}
+
+export async function getTunnelStatusAsync({
+  gatewayPort,
+  env = process.env,
+  platform = process.platform,
+  existsSyncImpl = existsSync,
+  execFileImpl = execFile,
+} = {}) {
+  const explicitPublicUrl = normalizeExplicitPublicMcpUrl(env?.GEMINI_WEB_ACP_PUBLIC_MCP_URL);
+  const cliPath = await locateTailscaleCliAsync(env, { platform, existsSyncImpl, execFileImpl });
+
+  if (!cliPath) {
+    return {
+      installed: false,
+      cliPath: null,
+      backendState: explicitPublicUrl ? 'custom_url' : 'not_installed',
+      dnsName: null,
+      loginName: null,
+      funnelActive: Boolean(explicitPublicUrl),
+      provider: explicitPublicUrl ? 'custom' : 'none',
+      publicBaseUrl: explicitPublicUrl ? explicitPublicUrl.replace(/\/mcp\/?$/, '') : null,
+      publicMcpUrl: explicitPublicUrl,
+      gatewayPort,
+    };
+  }
+
+  const stRes = await execFileAsync(cliPath, ['status', '--json'], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    env,
+  }, execFileImpl);
+  const stJson = safeParseJson(stRes?.stdout);
+  const backendState = typeof stJson?.BackendState === 'string'
+    ? stJson.BackendState
+    : (stRes?.status === 0 ? 'Running' : 'Offline');
+  const dnsName = parseTailscaleDnsName(stJson);
+  const loginName = parseTailscaleLoginName(stJson);
+
+  let funnelActive = false;
+  if (backendState === 'Running') {
+    const fnRes = await execFileAsync(cliPath, ['funnel', 'status', '--json'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      env,
+    }, execFileImpl);
     const fnJson = safeParseJson(fnRes?.stdout);
     funnelActive = isFunnelForwardingToPort(fnJson, gatewayPort);
   }

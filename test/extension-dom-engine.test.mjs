@@ -2475,3 +2475,74 @@ test('explicit stop wait confirms Gemini two-option cancel dialog (ZH & EN) and 
   assert.equal(dom.hasPendingCancelDialog(), false);
 });
 
+test('cancel dialog handles "不要" / "是，取消" and "No" / "Yes, cancel" variants', async () => {
+  const { dom, body } = loadContentEngine();
+
+  // Explicit confirm on ZH "要取消生成回答吗？" with "不要" / "是，取消"
+  const stopZh = h('button', { 'aria-label': '停止回答', class: 'send-button' }, []);
+  body.appendChild(stopZh);
+  const keepZh = h('button', {}, ['不要']);
+  keepZh.onclick = () => { keepZh.clicked = true; };
+  const confirmZh = h('button', {}, ['是，取消']);
+  const dialogZh = h('div', { role: 'dialog' }, [
+    h('p', {}, ['要取消生成回答吗？']),
+    keepZh,
+    confirmZh,
+  ]);
+  confirmZh.onclick = () => {
+    confirmZh.clicked = true;
+    dialogZh.remove();
+    stopZh.remove();
+  };
+  body.appendChild(dialogZh);
+
+  const idleZh = await dom.waitForComposerIdle({ timeoutMs: 500, pollMs: 20, confirmCancel: true });
+  assert.equal(idleZh.ok, true);
+  assert.equal(confirmZh.clicked, true);
+  assert.equal(keepZh.clicked, undefined);
+
+  // Passive dismiss chooses "不要" instead of "是，取消"
+  const keepPassive = h('button', {}, ['不要']);
+  const confirmPassive = h('button', {}, ['是，取消']);
+  confirmPassive.onclick = () => { confirmPassive.clicked = true; };
+  const dialogPassive = h('div', { role: 'dialog' }, [
+    h('p', {}, ['要取消生成回答吗？']),
+    keepPassive,
+    confirmPassive,
+  ]);
+  keepPassive.onclick = () => {
+    keepPassive.clicked = true;
+    dialogPassive.remove();
+  };
+  body.appendChild(dialogPassive);
+
+  const dismissed = dom.dismissCancelDialog();
+  assert.equal(dismissed.dismissed, true);
+  assert.equal(keepPassive.clicked, true);
+  assert.equal(confirmPassive.clicked, undefined);
+
+  // Explicit confirm on EN "No" / "Yes, cancel"
+  const stopEn = h('button', { 'aria-label': 'Stop response', class: 'send-button' }, []);
+  body.appendChild(stopEn);
+  const keepEn = h('button', {}, ['No']);
+  keepEn.onclick = () => { keepEn.clicked = true; };
+  const confirmEn = h('button', {}, ['Yes, cancel']);
+  const dialogEn = h('div', { role: 'dialog' }, [
+    h('p', {}, ['Cancel generating a response?']),
+    keepEn,
+    confirmEn,
+  ]);
+  confirmEn.onclick = () => {
+    confirmEn.clicked = true;
+    dialogEn.remove();
+    stopEn.remove();
+  };
+  body.appendChild(dialogEn);
+
+  const idleEn = await dom.waitForComposerIdle({ timeoutMs: 500, pollMs: 20, confirmCancel: true });
+  assert.equal(idleEn.ok, true);
+  assert.equal(confirmEn.clicked, true);
+  assert.equal(keepEn.clicked, undefined);
+});
+
+

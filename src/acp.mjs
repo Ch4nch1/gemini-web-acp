@@ -237,14 +237,34 @@ export function createDaemonBackend({
   }
 
   async function* streamTaskEvents(taskId, signal) {
-    const response = await fetchImpl(`${url}/internal/task/${encodeURIComponent(taskId)}/events`, {
+    const streamUrl = `${url}/internal/task/${encodeURIComponent(taskId)}/events`;
+    const streamInit = {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'text/event-stream',
       },
       signal,
-    });
+    };
+    let response;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        response = await fetchImpl(streamUrl, streamInit);
+        break;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          continue;
+        }
+        const causeCode = error?.cause?.code || error?.code || '';
+        const causeDetail = error?.cause?.message || error?.message || String(error);
+        throw new AcpRpcError(
+          -32603,
+          `Failed to open event stream for task ${taskId}: ${causeDetail}${causeCode ? ` (${causeCode})` : ''}`,
+        );
+      }
+    }
     if (!response.ok || !response.body) {
       throw new AcpRpcError(-32603, `Failed to open event stream for task ${taskId} (HTTP ${response.status})`);
     }
@@ -1485,8 +1505,8 @@ export function createAcpHandler({
           }
           return respondResult({ stopReason: 'end_turn' });
         } catch (error) {
+          await backend.cancelTask(taskId).catch(() => {});
           if (signal.aborted) {
-            await backend.cancelTask(taskId).catch(() => {});
             return respondResult({ stopReason: 'cancelled' });
           }
           throw error;

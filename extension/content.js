@@ -236,9 +236,9 @@
   const CANCEL_DIALOG_TEXT_RE =
     /(cancel\s+(generating|the\s+response|response|task)|stop\s+(generating|responding|response|task)|取消生成|取消回答|停止生成|停止回答|中断生成|终止生成|要取消|是否取消|是否停止)/i;
   const CANCEL_DIALOG_KEEP_RE =
-    /(wait|keep\s+generating|continue|stay|don'?t\s+(cancel|stop)|\bno\b|继续|等待|稍后|保留|关闭|dismiss|d\s*'accord|不(?:要)?(?:取消|停止))/i;
+    /(wait|keep\s+generating|continue|stay|don'?t\s+(cancel|stop)|\bno\b|继续|等待|稍后|保留|关闭|dismiss|d\s*'accord|不(?:要)?(?:取消|停止)|^(?:不要|不用|不了|否|算了)$)/i;
   const CANCEL_DIALOG_CONFIRM_RE =
-    /(^(cancel|stop|confirm|yes|ok)$|\b(cancel\s+(generating|the\s+response|response|task)|stop\s+(generating|responding|response|task)|confirm|discard)\b|取消生成|停止生成|确认取消|确定取消|确定停止|确认停止|终止|中断|^(?:取消|停止|确定|确认)$)/i;
+    /(^(cancel|stop|confirm|yes|ok)$|\byes[,\s]+(?:cancel|stop)\b|\b(cancel\s+(generating|the\s+response|response|task)|stop\s+(generating|responding|response|task)|confirm|discard)\b|取消生成|停止生成|确认取消|确定取消|确定停止|确认停止|终止|中断|^(?:是的?|好的?)[，,\s]*(?:取消|停止|终止|中断)$|^(?:取消|停止|确定|确认)$)/i;
 
   function findCancelDialog() {
     const nodes = document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-dialog-container');
@@ -1321,7 +1321,7 @@
 
   function countAttachmentPreviews() {
     return document.querySelectorAll(
-      'uploader-file-preview, .file-preview, .image-preview, .attachment-preview, [data-test-id="file-preview"], [data-test-id*="attachment"], .input-area-container img[src^="blob:"], .input-area-container img[src^="data:"], rich-textarea img[src^="blob:"], rich-textarea img[src^="data:"]',
+      'uploader-file-preview, file-preview-chip, image-preview, .file-preview, .image-preview, .attachment-preview, [data-test-id="file-preview"], [data-test-id*="file-preview"], [data-test-id*="image-preview"], [data-test-id*="attachment"], input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"], .input-area-container img[src^="blob:"], .input-area-container img[src^="data:"], rich-textarea img[src^="blob:"], rich-textarea img[src^="data:"], input-area-v2 button[aria-label*="Remove" i], input-area-v2 button[aria-label*="移除"], input-area-v2 button[aria-label*="删除"], input-area-v2 button[aria-label*="刪除"]',
     ).length;
   }
 
@@ -1362,7 +1362,7 @@
   }
 
   async function attachImages(editor, images, {
-    previewWaitMs = 900,
+    previewWaitMs = 3000,
     previewPollMs = 45,
     uploadTimeoutMs = 15000,
     uploadPollMs = 80,
@@ -1402,11 +1402,28 @@
     }
 
     if (method === 'none') {
-      const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-      const fileInput = inputs.find((inp) => {
-        const accept = String(inp.getAttribute?.('accept') || '');
-        return !accept || /image|\*/i.test(accept);
-      }) || inputs[0] || null;
+      const findImageFileInput = () => {
+        const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        return inputs.find((inp) => {
+          const accept = String(inp.getAttribute?.('accept') || '');
+          return !accept || /image|\*/i.test(accept);
+        }) || inputs[0] || null;
+      };
+
+      let fileInput = findImageFileInput();
+      if (!fileInput) {
+        const composerScope = document.querySelector('input-area-v2, .input-area-container') || document;
+        const addBtn = Array.from(composerScope.querySelectorAll('button')).find((btn) => {
+          if (!isCssVisible(btn)) return false;
+          const label = String(btn.getAttribute?.('aria-label') || btn.getAttribute?.('mattooltip') || btn.textContent || '');
+          return /upload|add files|attach|上传|上傳|添加文件|加入檔案/i.test(label);
+        });
+        if (addBtn) {
+          try { addBtn.click(); } catch {}
+          await sleep(Math.min(200, Math.max(20, previewPollMs)));
+          fileInput = findImageFileInput();
+        }
+      }
 
       if (fileInput) {
         const dt2 = buildFileDataTransfer(files);
@@ -1421,7 +1438,7 @@
         try { fileInput.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
         try { fileInput.dispatchEvent(new Event('change', { bubbles: true })); } catch {}
 
-        const inputDeadline = Date.now() + Math.min(previewWaitMs, 600);
+        const inputDeadline = Date.now() + Math.min(previewWaitMs, 1500);
         while (Date.now() < inputDeadline) {
           if (countAttachmentPreviews() > beforeCount) {
             method = 'file_input';
@@ -1436,8 +1453,13 @@
     }
 
     if (method === 'none') {
+      const fileInputCount = document.querySelectorAll('input[type="file"]').length;
+      const afterCount = countAttachmentPreviews();
+      const hasInputArea = Boolean(document.querySelector('input-area-v2, .input-area-container'));
       throw Object.assign(
-        new Error('Gemini Web composer did not accept image attachment via paste or file input.'),
+        new Error(
+          `Gemini Web composer did not accept image attachment via paste or file input (previews=${beforeCount}->${afterCount}, fileInputs=${fileInputCount}, inputArea=${hasInputArea}).`,
+        ),
         { code: 'ERR_IMAGE_UPLOAD_FAILED' },
       );
     }
@@ -2202,7 +2224,8 @@
       newChat = false,
       conversationUrl = null,
       pasteWaitMs = 350,
-      imagePreviewWaitMs = 900,
+      editorWaitMs = 12000,
+      imagePreviewWaitMs = 3000,
       imageUploadTimeoutMs = 15000,
       resendAfterMs,
       maxUnclosedFenceWaitMs = 8000,
@@ -2259,6 +2282,14 @@
       }
 
       let editor = findEditor();
+      if (!editor && editorWaitMs > 0) {
+        const editorDeadline = Date.now() + editorWaitMs;
+        while (!editor && !state.cancelled && Date.now() < editorDeadline) {
+          await sleep(Math.min(150, Math.max(10, editorDeadline - Date.now())));
+          editor = findEditor();
+        }
+      }
+      if (state.cancelled) return;
       if (!editor) {
         emitTurnError(
           'ERR_NO_EDITOR',

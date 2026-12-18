@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
@@ -104,6 +104,18 @@ function dirnameFromExecPath() {
   }
 }
 
+function execGitAsync(args, { timeout = 3_000, signal } = {}) {
+  return new Promise((resolvePromise) => {
+    execFile('git', args, { encoding: 'utf8', timeout, signal }, (err, stdout) => {
+      if (err) {
+        resolvePromise({ ok: false, stdout: '' });
+        return;
+      }
+      resolvePromise({ ok: true, stdout: stdout || '' });
+    });
+  });
+}
+
 export function discoverGitToplevel(cwd) {
   if (!cwd || !existsSync(cwd)) return null;
   let canonical;
@@ -117,6 +129,23 @@ export function discoverGitToplevel(cwd) {
     timeout: 3_000,
   });
   if (res.status !== 0 || !res.stdout.trim()) return null;
+  try {
+    return realpathSync(res.stdout.trim());
+  } catch {
+    return null;
+  }
+}
+
+export async function discoverGitToplevelAsync(cwd, { signal } = {}) {
+  if (!cwd || !existsSync(cwd)) return null;
+  let canonical;
+  try {
+    canonical = realpathSync(resolve(cwd));
+  } catch {
+    return null;
+  }
+  const res = await execGitAsync(['-C', canonical, 'rev-parse', '--show-toplevel'], { timeout: 3_000, signal });
+  if (!res.ok || !res.stdout.trim()) return null;
   try {
     return realpathSync(res.stdout.trim());
   } catch {
@@ -150,16 +179,37 @@ export function discoverWebCodexProjectRoots(cwd, { maxEntries = 64 } = {}) {
   return [...found].sort();
 }
 
-// Extra checkouts of one repository. `git worktree list` reports every path, so a worktree
-// stored under .local/state is found even when the aggregator only contains its repository.
-export function listRepositoryWorktrees(gitRoot, { maxEntries = 32 } = {}) {
-  const res = spawnSync('git', ['-C', gitRoot, 'worktree', 'list', '--porcelain'], {
-    encoding: 'utf8',
-    timeout: 3_000,
-  });
-  if (res.status !== 0 || !res.stdout) return [];
+export async function discoverWebCodexProjectRootsAsync(cwd, { maxEntries = 64, signal } = {}) {
+  if (!cwd || !existsSync(cwd) || signal?.aborted) return [];
+  const own = await discoverGitToplevelAsync(cwd, { signal });
+  if (own) return [own];
+  let children;
+  try {
+    children = readdirSync(cwd, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dirs = [...children]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, maxEntries)
+    .filter((child) => child.isDirectory() && !child.name.startsWith('.'));
+  const roots = await Promise.all(
+    dirs.map((child) => discoverGitToplevelAsync(join(cwd, child.name), { signal })),
+  );
+  const uniqueRoots = [...new Set(roots.filter(Boolean))];
+  const worktreeLists = await Promise.all(
+    uniqueRoots.map((root) => listRepositoryWorktreesAsync(root, { signal })),
+  );
+  const found = new Set(uniqueRoots);
+  for (const list of worktreeLists) {
+    for (const worktree of list) found.add(worktree);
+  }
+  return [...found].sort();
+}
+
+function parseWorktreePorcelain(stdout, gitRoot, maxEntries) {
   const roots = [];
-  for (const line of res.stdout.split(/\r?\n/)) {
+  for (const line of stdout.split(/\r?\n/)) {
     if (!line.startsWith('worktree ')) continue;
     if (roots.length >= maxEntries) break;
     const path = line.slice('worktree '.length).trim();
@@ -171,10 +221,24 @@ export function listRepositoryWorktrees(gitRoot, { maxEntries = 32 } = {}) {
   return roots;
 }
 
-// Mirrors WebCodex v0.5.1 project_entry_setup.rs ProjectConfig::resolve deterministic state layout:
-// <XDG_STATE_HOME>/webcodex/projects/<profile>/<safe_slug>-<sha256(root)[0..10]>/
-export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = process.env } = {}) {
-  const gitRoot = discoverGitToplevel(cwd);
+// Extra checkouts of one repository. `git worktree list` reports every path, so a worktree
+// stored under .local/state is found even when the aggregator only contains its repository.
+export function listRepositoryWorktrees(gitRoot, { maxEntries = 32 } = {}) {
+  const res = spawnSync('git', ['-C', gitRoot, 'worktree', 'list', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 3_000,
+  });
+  if (res.status !== 0 || !res.stdout) return [];
+  return parseWorktreePorcelain(res.stdout, gitRoot, maxEntries);
+}
+
+export async function listRepositoryWorktreesAsync(gitRoot, { maxEntries = 32, signal } = {}) {
+  const res = await execGitAsync(['-C', gitRoot, 'worktree', 'list', '--porcelain'], { timeout: 3_000, signal });
+  if (!res.ok || !res.stdout) return [];
+  return parseWorktreePorcelain(res.stdout, gitRoot, maxEntries);
+}
+
+function resolveWebCodexTargetFromGitRoot(gitRoot, { profile = 'personal', env = process.env } = {}) {
   if (!gitRoot) return null;
   const identity = sha256(gitRoot);
   const slug = safeSlug(gitRoot);
@@ -221,11 +285,25 @@ export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = 
   };
 }
 
+// Mirrors WebCodex v0.5.1 project_entry_setup.rs ProjectConfig::resolve deterministic state layout:
+// <XDG_STATE_HOME>/webcodex/projects/<profile>/<safe_slug>-<sha256(root)[0..10]>/
+export function resolveWebCodexProjectTarget(cwd, { profile = 'personal', env = process.env } = {}) {
+  const gitRoot = discoverGitToplevel(cwd);
+  return resolveWebCodexTargetFromGitRoot(gitRoot, { profile, env });
+}
+
 // Every root is an independent target keyed by its own work tree path, so a repository and
 // each of its worktrees never share a project identity, credential, or session.
 export function resolveWebCodexTargets(cwd, { profile = 'personal', env = process.env, maxEntries = 64 } = {}) {
   return discoverWebCodexProjectRoots(cwd, { maxEntries })
-    .map((root) => resolveWebCodexProjectTarget(root, { profile, env }))
+    .map((root) => resolveWebCodexTargetFromGitRoot(root, { profile, env }))
+    .filter(Boolean);
+}
+
+export async function resolveWebCodexTargetsAsync(cwd, { profile = 'personal', env = process.env, maxEntries = 64, signal } = {}) {
+  const roots = await discoverWebCodexProjectRootsAsync(cwd, { maxEntries, signal });
+  return roots
+    .map((root) => resolveWebCodexTargetFromGitRoot(root, { profile, env }))
     .filter(Boolean);
 }
 
@@ -922,6 +1000,7 @@ export class LoopbackWebCodexClient {
     this.sessions = new Map(); // endpointKey -> { mcpSessionId, cachedTools, cachedAt }
     this.startingPromises = new Map(); // gitRoot -> Promise
     this.spawnedChildren = new Map(); // gitRoot -> ChildProcess
+    this.targetsCache = new Map(); // cacheKey -> { targets, cachedAt }
   }
 
   #sessionState(target) {
@@ -1125,11 +1204,18 @@ export class LoopbackWebCodexClient {
   // Catalog of worktrees this session may target under the given directory.
   async resolveTargets({ cwd = null, signal } = {}) {
     if (this.customFetch || this.explicitUrl) return [];
-    return resolveWebCodexTargets(cwd || repoRoot(), { profile: this.profile, env: this.env })
-      .filter((t) => {
-        if (signal?.aborted) return false;
-        return Boolean(t?.gitRoot);
-      });
+    const effectiveCwd = cwd || repoRoot();
+    const cacheKey = `${effectiveCwd}\0${this.profile}`;
+    const cached = this.targetsCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < 30_000) {
+      return signal?.aborted ? [] : cached.targets;
+    }
+    const targets = (await resolveWebCodexTargetsAsync(effectiveCwd, { profile: this.profile, env: this.env, signal }))
+      .filter((t) => Boolean(t?.gitRoot));
+    if (!signal?.aborted) {
+      this.targetsCache.set(cacheKey, { targets, cachedAt: Date.now() });
+    }
+    return signal?.aborted ? [] : targets;
   }
 
   async resolveContext({ cwd = null, force = false, allowAutoStart = true, signal } = {}) {
