@@ -24,11 +24,6 @@ import {
   stateDir,
   tokenPath,
 } from './constants.mjs';
-import {
-  T3_MAC_PROVIDER_ID,
-  axBinaryPath,
-  detectInstalledGeminiMacApp,
-} from './mac-app/config.mjs';
 
 export const REQUIRED_NODE_MAJOR = 24;
 export const CFT_LKG_ENDPOINT =
@@ -61,10 +56,6 @@ export function shellQuotePosix(value) {
 
 export function managedLauncherPath(env = process.env) {
   return join(stateDir(env), 'bin', PACKAGE_NAME);
-}
-
-export function formatMacMcpShimCommand(launcherOrCliPath) {
-  return `${resolve(launcherOrCliPath)} mcp-shim`;
 }
 
 export function copyTextToClipboard(text, {
@@ -355,7 +346,6 @@ export async function runDoctor({
   installDir = null,
   t3BaseDir = null,
   browserStatus = null,
-  macAppStatus = null,
   daemonHealth = null,
   daemonProbeError = null,
   queryDaemonHealth = null,
@@ -539,40 +529,6 @@ export async function runDoctor({
       summary: `Auto transport -> 127.0.0.1 loopback default (optional Cloud MCP gateway port ${nativeMcpPort(env)}${persistedOAuth ? ', OAuth client persisted' : ''})`,
       fix: null,
     });
-  }
-
-  // 7. Optional macOS Official Gemini.app status (surfaced when macAppStatus is provided or registered in T3)
-  const macEntry = parsedT3Providers?.[T3_MAC_PROVIDER_ID] || null;
-  const resolvedMac = macAppStatus || (macEntry ? {
-    ...detectInstalledGeminiMacApp(env, { platform }),
-    axBuilt: existsSync(axBinaryPath(env)),
-    launcherPath: managedLauncherPath(env),
-  } : null);
-  if (platform === 'darwin' && resolvedMac && (resolvedMac.installed || macEntry)) {
-    const shimCmd = formatMacMcpShimCommand(resolvedMac.launcherPath || managedLauncherPath(env));
-    const t3MacReady = !parsedT3Providers || Boolean(macEntry && macEntry.enabled !== false);
-    if (!resolvedMac.installed) {
-      checks.push({
-        id: 'mac_app',
-        status: 'warn',
-        summary: `${T3_MAC_PROVIDER_ID} is registered in T3 Code, but /Applications/Gemini.app was not found`,
-        fix: 'Install official macOS Gemini.app or remove the provider entry if unused.',
-      });
-    } else if (!t3MacReady) {
-      checks.push({
-        id: 'mac_app',
-        status: 'warn',
-        summary: `Official Gemini.app detected (${resolvedMac.appPath}), not yet registered in T3 Code`,
-        fix: `Run '${PACKAGE_NAME} setup --t3-dir ${resolvedT3Dir} --apply' and set Gemini.app Local MCP command to: ${shimCmd} (never use '~/').`,
-      });
-    } else {
-      checks.push({
-        id: 'mac_app',
-        status: 'pass',
-        summary: `Official Gemini.app ready (${resolvedMac.appPath}${resolvedMac.axBuilt ? ', AX helper built' : ', AX helper auto-builds on first turn'}) · Local MCP command: ${shimCmd}`,
-        fix: null,
-      });
-    }
   }
 
   const failed = checks.filter((c) => c.status === 'fail').length;

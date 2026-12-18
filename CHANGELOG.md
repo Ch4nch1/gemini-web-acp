@@ -1,5 +1,23 @@
 # Changelog / 版本发布说明
 
+## Unreleased
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本**移除 v0.4.0 吸收的 macOS 官方 `Gemini.app` AX 桥切片（`src/mac-app/*` + `swift/*`，约 6.9k 行）**，回归「标准接口、跨平台通用」的单桥定位。平台专属 GUI 自动化依赖 macOS TCC 授权与私有辅助功能指纹（随 `Gemini.app` 更新随时断裂），且复制了一整套与主栈平行的 daemon/acp/store 状态机；其通用价值已由标准接口等价物覆盖：给任意 MCP-capable 应用注入本地工具走 `host-mcp`（stdio）或 `native-mcp-gateway`（HTTP），`/pull` 保留 Web 端对话发现与续聊。
+
+- **移除 `mac-acp` / `mac-daemon` / `mcp-shim` / `build-ax` / `authorize-ax` / `install-cua` / `mac-status` / `stop-mac-daemon` / `restart-mac-daemon` 子命令与 `--with-mac-app` / `--without-mac-app` / `--copy-mcp-shim` 标志**；`setup` / `init` / `doctor` 不再探测 `Gemini.app`。
+- **遗留清理**：T3 Code 设置中遗留的 `gemini-mac-app` provider 由下一次 `setup --apply` 自动删除；`GEMINI_WEB_ACP_MAC_PORT`（18768）不再使用。
+- **保留不变**：Web 端全部能力（ACP v1、多页签并发、内置/WebCodex 双引擎、原生 Cloud MCP 网关、`/pull`、用量账本）与 `host-mcp` stdio 注入路径均不受影响。
+
+### English Release Notes (Unreleased)
+
+Removes the macOS official `Gemini.app` AX bridge slice absorbed in v0.4.0 (`src/mac-app/*` + `swift/*`, ~6.9k lines), returning to the standard-interface, platform-generic single-bridge positioning. Platform-specific GUI automation depends on macOS TCC grants and private accessibility fingerprints (fragile against `Gemini.app` updates) and duplicated a full daemon/acp/store state machine parallel to the main stack; its generic value is covered by standard-interface equivalents: `host-mcp` (stdio) or `native-mcp-gateway` (HTTP) inject local tools into any MCP-capable app, and `/pull` keeps Web-side conversation discovery and continuation.
+
+- **Removed** the `mac-acp` / `mac-daemon` / `mcp-shim` / `build-ax` / `authorize-ax` / `install-cua` / `mac-status` / `stop-mac-daemon` / `restart-mac-daemon` subcommands and the `--with-mac-app` / `--without-mac-app` / `--copy-mcp-shim` flags; `setup` / `init` / `doctor` no longer probe for `Gemini.app`.
+- **Legacy cleanup**: a leftover `gemini-mac-app` provider in T3 Code settings is deleted automatically by the next `setup --apply`; `GEMINI_WEB_ACP_MAC_PORT` (18768) is no longer used.
+- **Unchanged**: all Web-side capabilities (ACP v1, multi-tab concurrency, built-in/WebCodex dual engine, native Cloud MCP gateway, `/pull`, usage ledger) and the `host-mcp` stdio injection path.
+
 ## v0.4.0 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）

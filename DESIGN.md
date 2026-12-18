@@ -39,8 +39,7 @@
 | `scripts/journeys/{disconnect-journey,t3-journey}.mjs` | M | 显式 `--real` 门控端到端旅程，拆分「提交验收」与「完成验收」，单次尝试不盲重试 |
 | `src/auto-bootstrap.mjs`（首调 `AutoBootstrapTracker` + `slimInitialHostEnvelope` 首轮静态宿主大包装裁剪） | Z；O | 首轮不再塞入 ~7.5 KB 静态宿主模板，改在该会话首次调用本地工具时按 `(sessionId, cwd, generation)` 单次拼入 `<= 1,200` 字符工作区摘要与规则索引 |
 | `src/native-mcp-gateway.mjs` + `src/tailscale-funnel.mjs`（物理隔离端口 `18770`、OAuth 2.1 PKCE `S256` / RFC 7591 DCR、SHA-256 无明文令牌摘要落盘 `native-mcp-oauth.json`、Streamable HTTP `/mcp`、`tunnel [status\|up\|down] [--copy-secret]` 与默认 `/transport auto` 零开销自动发现） | A；W；Z | 未绑定 Cloud MCP 时 `auto` 0ms 直通 `127.0.0.1` 回环（不派发子进程探测）；单次绑定后跨重启保留 SHA-256 哈希状态，隧道在线自动切流 `@Gemini Web Acp Native Mcp`、离线无缝回退本地回环，且隧道端口物理不含 `/internal/*` 或 `/ws/extension` |
-| `/pull` 会话拉取与续聊（Web 端 `PULL_CONVERSATION` / `LIST_RECENT_CONVERSATIONS` + Mac 端 `pull-session` / `list-sessions`） | M；H | 支持直接发现并拉取网页已打开页签、侧边栏历史或 `Gemini.app` 已有对话导入 SQLite，支持 `session/load` 重放、无锚点增量 `/sync` 与在 T3 Code 内无缝续聊 |
-| `src/mac-app/*` + `swift/GeminiMacAppAX.swift`（单仓统一 macOS 官方 `Gemini.app` 自动发现、按需自动编译 `GeminiMacAppAX.app`、原生 Connected Folders 挂载、`cua_repl` 沙箱逃逸与自动拉起 `mac-daemon` 的串行化 `mcp-shim`） | M；H；A | 在装有 `/Applications/Gemini.app` 的 Mac 上由 `init`/`setup` 自动注册双后端并输出展开后的绝对路径 `mcp-shim` 命令，复用 `SessionMcpRegistry` 通过 SSE `notifications/tools/list_changed` 动态透传 T3 会话级 MCP 工具 |
+| `/pull` 会话拉取与续聊（Web 端 `PULL_CONVERSATION` / `LIST_RECENT_CONVERSATIONS`） | M；H | 支持直接发现并拉取网页已打开页签与侧边栏历史导入 SQLite，支持 `session/load` 重放、无锚点增量 `/sync` 与在 T3 Code 内无缝续聊 |
 
 ## 二、明确延后
 
@@ -55,6 +54,7 @@
 
 | 已删除项 | 删除原因 |
 |---|---|
+| `src/mac-app/*` + `swift/*`（v0.4.0 吸收的 macOS 官方 `Gemini.app` AX 桥：平行 `mac-daemon`/`mac-acp`/store、`GeminiMacAppAX.app` 自动编译、`cua_repl` 桌面控制、`mcp-shim`） | 平台专属 GUI 自动化与「标准接口、跨平台通用」的仓库定位冲突：AX 依赖 macOS TCC 授权与私有辅助功能指纹（随 `Gemini.app` 更新随时断裂），且复制了一整套与主栈平行的 daemon/acp/store 状态机（约 6.9k 行）。其通用价值已被标准接口等价物覆盖：给任意 MCP-capable 应用注入本地工具走 `host-mcp`（stdio）或 `native-mcp-gateway`（HTTP）；`/pull` 的 Web 端 `PULL_CONVERSATION` / `LIST_RECENT_CONVERSATIONS` 保留。T3 Code 中遗留的 `gemini-mac-app` provider 由 `setup --apply` 自动清理 |
 | `extension/keep-awake.js`（及 `manifest.json` / `background.js` 的 `world: "MAIN"` 注入） | 在页面 `MAIN` world 篡改 `Document.prototype.hidden` / `visibilityState` / `hasFocus` 会留下显式的 `Function.prototype.toString()` 非 `[native code]` 指纹（ZeroG 与 MCP-SuperAssistant 均不使用该手法）；已彻底移除并由引擎层 `--disable-features=MacWebContentsOcclusion,WebContentsOcclusion,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling` + `open -g -n` 无抢焦后台窗口 + 扩展 `ISOLATED` world `GWA_TICK_TURN` IPC 心跳干净替代 |
 | `extension/auto-allow.js` | 盲点网页原生授权弹窗违反宿主编排安全边界；原生卡片现默认切前台交由人工真实点击（`FOCUS_TAB` + `focusManagedWindow`），可选显式开启宿主 `session/request_permission` 代理 |
 | `extension/background.js` `AA_EVENT` 与 `src/daemon.mjs` `AA_APPROVED` | `auto-allow.js` 停用后彻底无调用方的死事件分支；`src/acp.mjs` 中宿主批准原生卡片的通知已正名为 `Gemini Web confirmation approved` |

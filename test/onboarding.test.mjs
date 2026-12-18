@@ -6,14 +6,13 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { buildReleaseBundle } from '../scripts/build-release.mjs';
 import { detectChromiumTarget } from '../src/browser.mjs';
-import { classifyCliInvocation, resolveIncludeMacApp } from '../src/cli.mjs';
+import { classifyCliInvocation } from '../src/cli.mjs';
 import {
   checkNodeVersion,
   copyTextToClipboard,
   findInstalledManagedCft,
   formatDaemonOfflineMessage,
   formatDoctorReport,
-  formatMacMcpShimCommand,
   installChromeForTesting,
   isInsideMacTccFolder,
   managedCftRootDir,
@@ -244,24 +243,7 @@ test('scripts/install.sh installs cleanly from a local release tarball with SHA-
   }
 });
 
-test('resolveIncludeMacApp, formatMacMcpShimCommand, copyTextToClipboard, and runDoctor cover macOS Gemini.app & Native MCP auto-discovery', async () => {
-  assert.equal(
-    resolveIncludeMacApp([], {}, { platform: 'darwin', detectMacApp: () => ({ installed: true, appPath: '/Applications/Gemini.app' }) }),
-    true,
-  );
-  assert.equal(
-    resolveIncludeMacApp(['--without-mac-app'], {}, { platform: 'darwin', detectMacApp: () => ({ installed: true, appPath: '/Applications/Gemini.app' }) }),
-    false,
-  );
-  assert.equal(
-    resolveIncludeMacApp([], {}, { platform: 'linux', detectMacApp: () => ({ installed: false, appPath: null }) }),
-    false,
-  );
-
-  const shimCmd = formatMacMcpShimCommand('/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp');
-  assert.equal(shimCmd, '/Users/example/.local/share/gemini-web-acp/bin/gemini-web-acp mcp-shim');
-  assert.equal(shimCmd.includes('~/'), false);
-
+test('copyTextToClipboard and runDoctor cover Native MCP auto-discovery (legacy gemini-mac-app provider ignored)', async () => {
   const clip = copyTextToClipboard('nmcp_secret_123', {
     platform: 'darwin',
     spawnSyncImpl: (cmd, _args, opts) => {
@@ -283,6 +265,7 @@ test('resolveIncludeMacApp, formatMacMcpShimCommand, copyTextToClipboard, and ru
         'gemini-mac-app': { enabled: true, config: { commandPath: launcherPath, commandArgs: ['mac-acp'] } },
       },
     }));
+    // Legacy gemini-mac-app entry must not crash doctor nor resurface any mac check.
 
     const tunnelUrl = `${['https:', '', 'devbox.tail9999.ts.net'].join('/')}/mcp`;
     const pendingBindReport = await runDoctor({
@@ -296,12 +279,6 @@ test('resolveIncludeMacApp, formatMacMcpShimCommand, copyTextToClipboard, and ru
         executable: '/Users/example/.local/share/gemini-web-acp/cft/chrome',
         appName: 'Chrome for Testing',
         supportsUnpackedExtension: true,
-      },
-      macAppStatus: {
-        installed: true,
-        appPath: '/Applications/Gemini.app',
-        axBuilt: true,
-        launcherPath,
       },
       daemonHealth: {
         service: 'gemini-web-acp',
@@ -319,8 +296,7 @@ test('resolveIncludeMacApp, formatMacMcpShimCommand, copyTextToClipboard, and ru
       },
     });
     const byId = Object.fromEntries(pendingBindReport.checks.map((c) => [c.id, c]));
-    assert.equal(byId.mac_app.status, 'pass');
-    assert.match(byId.mac_app.summary, /mcp-shim/);
+    assert.equal(byId.mac_app, undefined, 'mac_app doctor check must be gone after the macOS slice removal');
     assert.equal(byId.native_mcp.status, 'warn');
     assert.match(byId.native_mcp.fix, /--copy-secret/);
   } finally {

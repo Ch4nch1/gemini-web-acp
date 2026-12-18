@@ -7,7 +7,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#特性)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#平台支持矩阵)
 
-把 **Gemini Web**（浏览器网页版）和 **macOS 官方 `Gemini.app`** 变成任意 ACP v1 宿主（T3 Code / Orca / Zed 等）可调度的编码代理后端。零第三方 npm 依赖，纯 Node.js ≥ 24 + Chrome MV3 扩展。
+把 **Gemini Web**（浏览器网页版）变成任意 ACP v1 宿主（T3 Code / Orca / Zed 等）可调度的编码代理后端。零第三方 npm 依赖，纯 Node.js ≥ 24 + Chrome MV3 扩展；所有对外接口都是标准 ACP / MCP，不绑定任何单一平台或桌面应用。
 
 **它解决什么问题**：Gemini 网页版有免费额度，但没有 API。本项目用受管独立 Chromium 多页签并发驱动网页版，把它包装成标准 ACP v1 智能体——宿主编排器照常派发任务、调用工具、审批权限，网页版在后台页签里默默干活，不抢你的焦点，也不碰你日常浏览器的登录态。
 
@@ -34,9 +34,9 @@
 - **双引擎本地工具**：安装 [`webcodex`](https://github.com/yyjeqhc/webcodex) 后自动升级为 8 工具异步长任务引擎；未安装时自动回退到内置 Node 24 零依赖 4 工具集（读 / 搜 / 改 / 跑 Shell），解压即用。
 - **宿主 MCP 直通**：宿主下发的 stdio `mcpServers` 按会话挂载进同一工具循环，凭据不落盘。
 - **原生 Cloud MCP 网关**：物理隔离端口上的 OAuth 2.1 PKCE Streamable HTTP `/mcp`（零明文令牌落盘），配合 Tailscale Funnel 让 Gemini 网页版直接调用本机工具；`/transport auto` 在本机回环与云端原生之间零开销自动切换。
-- **macOS `Gemini.app` 双后端**：自动探测、按需编译 AX 辅助应用、`mcp-shim` 动态聚合工具，单仓同时驱动网页版与桌面版。
+- **标准接口注入本地工具**：`host-mcp`（stdio MCP）与原生网关（HTTP MCP）让任何支持 MCP 的应用（IDE、桌面助手、其他 agent）直接用上本机工具面，无需绑定特定宿主。
 - **长任务可靠性**：五段式无损压缩换页（零静默截断）、流式 DOM 重排防丢尾、分级 JSON 修复引擎（带精确 `line:col` 诊断回传）、回合静默看门狗。
-- **会话接力**：`/pull` 把网页已开页签、历史会话或 `Gemini.app` 对话导入当前会话继续协作；首调自动裁剪宿主静态模板并注入工作区摘要。
+- **会话接力**：`/pull` 把网页已开页签与历史会话导入当前会话继续协作；首调自动裁剪宿主静态模板并注入工作区摘要。
 - **零配额用量账本**：本地 SQLite 统计任务/步数/字符用量，无需任何 token API。
 
 ## 环境要求
@@ -132,7 +132,7 @@ gemini-web-acp status
 }
 ```
 
-在装有 `/Applications/Gemini.app` 的 Mac 上，`init` / `setup` 会自动同时注册 `Gemini Web`（`acp`）与 `Gemini App`（`mac-acp`，`--without-mac-app` 可关闭），并把 `mcp-shim` 的展开绝对路径直接输出给 `Gemini.app` 的本地 MCP 设置。
+让其他支持自定义 MCP 的应用（如桌面 AI 助手）使用本地工具：把命令设为 `<launcher> host-mcp`（只读观测面）即可，stdio MCP 标准接口，无需任何平台专属配置。
 
 ## 守护进程托管模式
 
@@ -203,7 +203,6 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `GEMINI_WEB_ACP_NATIVE_MCP_PORT` | `18770` | 物理隔离的 OAuth 2.1 Streamable HTTP `/mcp` 网关端口 |
 | `GEMINI_WEB_ACP_NATIVE_CHIP` | `Gemini Web Acp Native Mcp` | `native` 模式下首轮自动激活的 Cloud MCP `@` 应用名 |
 | `GEMINI_WEB_ACP_PUBLIC_MCP_URL` | 空（自动读 Funnel） | 自定义公网 HTTPS `/mcp` 端点（Cloudflare Tunnel 等反代） |
-| `GEMINI_WEB_ACP_MAC_PORT` | `18768` | macOS `Gemini.app` 守护进程与 `mcp-shim` 端口 |
 | `GEMINI_WEB_ACP_DIR` | `<install>/runtime-data` | SQLite 台账、令牌与受管浏览器 Profile 存储根目录 |
 | `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮最大本地工具往返步数（触顶自动执行无工具最终汇总步） |
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS` | `10` | 触发五段式压缩换页的步数阈值（`0` 表示仅按字符阈值换页） |
@@ -228,7 +227,7 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 
 ## 架构概览
 
-单核 Node 24 进程（`src/daemon.mjs`）通过 `/ws/extension` 持久 WebSocket 驱动 MV3 扩展（`extension/`），扩展在受管独立 Chromium Profile 的多个 Gemini Web 页签里完成提交、流式提取与图片粘贴；宿主（T3 Code 等）经标准 ACP v1 stdio（`src/acp.mjs`）接入，本地工具调用按 `/transport` 路由到回环 WebCodex / 内置工具集（`src/webcodex.mjs` / `src/builtin-tools.mjs`）或物理隔离端口上的原生 Cloud MCP 网关（`src/native-mcp-gateway.mjs`）。macOS 端另有 `src/mac-app/*` + `swift/` 驱动官方 `Gemini.app`。
+单核 Node 24 进程（`src/daemon.mjs`）通过 `/ws/extension` 持久 WebSocket 驱动 MV3 扩展（`extension/`），扩展在受管独立 Chromium Profile 的多个 Gemini Web 页签里完成提交、流式提取与图片粘贴；宿主（T3 Code 等）经标准 ACP v1 stdio（`src/acp.mjs`）接入，本地工具调用按 `/transport` 路由到回环 WebCodex / 内置工具集（`src/webcodex.mjs` / `src/builtin-tools.mjs`）或物理隔离端口上的原生 Cloud MCP 网关（`src/native-mcp-gateway.mjs`）。
 
 五个上游血统：`Krittof/gemini-web-bridge-cli`（MIT，浏览器底座）、`yyjeqhc/webcodex`（Apache-2.0，工具引擎）、ZeroG / `MCP-SuperAssistant-G`（纯状态机不变量，零 GPL 拷入）、OpenCode 五段式压缩与 gemini-cli 保留比例（MIT / Apache-2.0）、官方 ACP v1 规范。模块级出处矩阵、明确延后项与已删除项账本见 [`DESIGN.md`](DESIGN.md)。
 
@@ -242,7 +241,7 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| **macOS** | ✅ 完整支持 | Web 端 + 官方 `Gemini.app` 双后端；`launchd` 常驻；无抢焦后台并发 |
+| **macOS** | ✅ 完整支持 | 无抢焦后台并发；`launchd` 常驻 |
 | **Linux** | 🧪 实验性 | CI 全量通过；自动探测 PATH 中的 Chromium 系浏览器，或用 `GEMINI_WEB_ACP_BROWSER_BIN` 指定 |
 | **Windows** | ❌ 未适配 | `src/browser.mjs` 进程归属校验依赖 Unix `ps`，CI 未覆盖 |
 
@@ -265,10 +264,8 @@ src/
   webcodex.mjs      WebCodex 自动发现/拉起与工具信封恢复
   builtin-tools.mjs 内置零依赖 4 工具回退集
   store.mjs         node:sqlite 会话状态库
-  mac-app/          macOS Gemini.app 垂直切片（ax / mcp-shim / daemon）
   native-mcp-gateway.mjs  OAuth 2.1 PKCE 原生 MCP 网关（18770）
   ...               其余模块见 DESIGN.md 出处矩阵
-swift/              Gemini.app AX 辅助应用源码与构建脚本
 scripts/            install.sh / hygiene 门禁 / release 打包器 / 端到端旅程
 test/               node:test 零依赖测试套件 + 契约测试
 docs/               兼容性证据勘误与宿主编排线级契约

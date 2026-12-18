@@ -3,16 +3,13 @@
   "version": "0.4.0",
   "private": false,
   "license": "MIT",
-  "description": "Zero-dependency Node 24 Unified ACP v1 Bridge for Gemini Web and macOS Official Gemini.app — with Auto-Discovery, Isolated OAuth 2.1 Streamable HTTP MCP, Loopback WebCodex MCP, /pull Continuity, and Auto-Bootstrap for T3 Code, Orca, and Zed.",
+  "description": "Zero-dependency Node 24 Standard ACP v1 Bridge for Gemini Web — with Loopback WebCodex MCP, Isolated OAuth 2.1 Streamable HTTP MCP, /pull Continuity, and Auto-Bootstrap for T3 Code, Orca, and Zed.",
   "type": "module",
   "bin": {
     "gemini-web-acp": "./src/cli.mjs"
   },
   "files": [
     "src/",
-    "swift/GeminiMacAppAX.swift",
-    "swift/Info.plist",
-    "swift/build.sh",
     "extension/manifest.json",
     "extension/background.js",
     "extension/content.js",
@@ -36,7 +33,6 @@
     "test:contracts": "node --no-warnings --test test/contracts/*.test.mjs",
     "test:journeys": "node --no-warnings scripts/journeys/disconnect-journey.mjs --fixture close && node --no-warnings scripts/journeys/t3-journey.mjs --fixture && node --no-warnings scripts/journeys/large-tool-call-journey.mjs --fixture",
     "check:hygiene": "node scripts/check-open-source-hygiene.mjs --check-author",
-    "build:ax": "bash swift/build.sh",
     "build:release": "node scripts/build-release.mjs"
   }
 }
