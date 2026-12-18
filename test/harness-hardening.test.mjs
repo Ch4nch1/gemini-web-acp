@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import readline from 'node:readline';
 import test from 'node:test';
 import { createDaemonBackend, serveAcp } from '../src/acp.mjs';
+import { DEFAULT_MAX_REACT_STEPS, maxReactSteps } from '../src/constants.mjs';
 import { createDaemonServer, listenWithSandboxFallback, WebTaskCoordinator } from '../src/daemon.mjs';
 import {
   assembleToolBatchOutput,
@@ -1521,6 +1522,124 @@ test('narrow outer-envelope JSON repair recovers missing outer braces and traili
     const repairLogs = logs.filter((e) => e.event === 'repaired_tool_envelope');
     assert.equal(repairLogs.length, 1);
     assert.equal(repairLogs[0].repairs[0].appendedBraces, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('maxReactSteps=0 disables the per-turn tool step cap and proactiveRolloverSteps=0 rolls over only on char threshold', async () => {
+  assert.equal(maxReactSteps({}), DEFAULT_MAX_REACT_STEPS);
+  assert.equal(maxReactSteps({ GEMINI_WEB_ACP_MAX_REACT_STEPS: '0' }), 0);
+  assert.equal(maxReactSteps({ GEMINI_WEB_ACP_MAX_REACT_STEPS: '-1' }), DEFAULT_MAX_REACT_STEPS);
+  assert.equal(maxReactSteps({ GEMINI_WEB_ACP_MAX_REACT_STEPS: '101' }), DEFAULT_MAX_REACT_STEPS);
+  assert.equal(maxReactSteps({ GEMINI_WEB_ACP_MAX_REACT_STEPS: 'abc' }), DEFAULT_MAX_REACT_STEPS);
+
+  const store = new TaskStore({ dbPath: ':memory:' });
+  const wsHub = new EventEmitter();
+  wsHub.isOnline = () => true;
+  const sentTurns = [];
+  const toolCallsSeen = [];
+  const conv1 = ['https:', '', 'gemini.google.com', 'app', 'conv_unlimited_1'].join('/');
+  const conv2 = ['https:', '', 'gemini.google.com', 'app', 'conv_unlimited_2'].join('/');
+
+  const mockWebcodex = {
+    async resolveContext() {
+      return {
+        tools: [{ name: 'read_files', description: 'Read files', inputSchema: { type: 'object', properties: { items: { type: 'array' } } } }],
+        url: '',
+        projectRef: 'agent:local:unlimited-react',
+      };
+    },
+    async callTool(name, args) {
+      toolCallsSeen.push({ name, args });
+      const idx = toolCallsSeen.length;
+      if (idx === 4) {
+        return { isError: false, output: `large_payload_${'x'.repeat(12_000)}` };
+      }
+      return { isError: false, output: `ok_${idx}` };
+    },
+  };
+
+  wsHub.request = async (command, payload) => {
+    if (command !== 'SEND_TURN') return {};
+    sentTurns.push(payload);
+    const nonce = extractPromptNonce(payload.text);
+    const stepIndex = sentTurns.length;
+    queueMicrotask(() => {
+      if (stepIndex <= 4) {
+        const reply = [
+          '```json',
+          JSON.stringify({
+            gwa_mcp_call: {
+              nonce,
+              calls: [{ tool: 'read_files', arguments: { items: [{ path: `src/file-${stepIndex}.ts` }] } }],
+            },
+          }),
+          '```',
+        ].join('\n');
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: reply,
+          conversationUrl: conv1,
+        });
+      } else {
+        wsHub.emit('event', {
+          type: 'TURN_DONE',
+          turnId: payload.turnId,
+          finalText: 'Completed unlimited-step char-rollover task.',
+          conversationUrl: conv2,
+        });
+      }
+    });
+    return { accepted: true };
+  };
+
+  const coordinator = new WebTaskCoordinator({
+    store,
+    wsHub,
+    webcodex: mockWebcodex,
+    env: {
+      GEMINI_WEB_ACP_MAX_REACT_STEPS: '0',
+      GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS: '0',
+      GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS: '15000',
+    },
+    timeoutMs: 2000,
+  });
+  assert.equal(coordinator.maxReactSteps, 0);
+  assert.equal(coordinator.proactiveRolloverSteps, 0);
+  assert.equal(coordinator.proactiveRolloverChars, 15000);
+
+  const events = [];
+  coordinator.events.on('task:t_unlimited', (evt) => events.push(evt));
+
+  try {
+    coordinator.submit({
+      taskId: 't_unlimited',
+      sessionId: 's_unlimited',
+      prompt: 'Inspect 4 files sequentially without hitting a step cap.',
+      mode: 'task',
+      directory: process.cwd(),
+    });
+    await until(() => store.get('t_unlimited')?.status === 'completed');
+
+    const done = store.get('t_unlimited');
+    assert.equal(done.react_steps, 4);
+    assert.equal(toolCallsSeen.length, 4);
+    assert.equal(sentTurns.length, 5);
+    assert.equal(sentTurns.some((t) => /Tool Step Budget Reached/.test(t.text)), false);
+
+    assert.equal(sentTurns[0].newChat, true);
+    assert.equal(sentTurns[1].newChat, false);
+    assert.equal(sentTurns[2].newChat, false);
+    assert.equal(sentTurns[3].newChat, false);
+    assert.equal(sentTurns[4].newChat, true);
+    assert.equal(sentTurns[4].conversationUrl, null);
+
+    const rollovers = events.filter((e) => e.type === 'proactive_rollover');
+    assert.equal(rollovers.length, 1);
+    assert.match(rollovers[0].reason, /^tabApproxChars=\d+ >= 15000$/);
+    assert.ok(done.reply.includes('Completed unlimited-step char-rollover task.'));
   } finally {
     store.close();
   }

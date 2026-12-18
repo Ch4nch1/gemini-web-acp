@@ -481,7 +481,7 @@ export function parsePositiveIntEnv(raw, fallback, { min = 1, max = 10_000_000 }
 }
 
 export function maxReactSteps(env = process.env) {
-  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_MAX_REACT_STEPS, DEFAULT_MAX_REACT_STEPS, { min: 1, max: 100 });
+  return parsePositiveIntEnv(env.GEMINI_WEB_ACP_MAX_REACT_STEPS, DEFAULT_MAX_REACT_STEPS, { min: 0, max: 100 });
 }
 
 export function launchdLabel(env = process.env) {

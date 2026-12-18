@@ -266,7 +266,7 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `GEMINI_WEB_ACP_NATIVE_CHIP` | `Gemini Web Acp Native Mcp` | `native` 模式下首轮自动激活的 Cloud MCP `@` 应用名 |
 | `GEMINI_WEB_ACP_PUBLIC_MCP_URL` | 空（自动读 Funnel） | 自定义公网 HTTPS `/mcp` 端点（Cloudflare Tunnel 等反代） |
 | `GEMINI_WEB_ACP_DIR` | `<install>/runtime-data` | SQLite 台账、令牌与受管浏览器 Profile 存储根目录 |
-| `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮最大本地工具往返步数（触顶自动执行无工具最终汇总步） |
+| `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮最大本地工具往返步数（`0` 表示不限步数；触顶自动执行无工具最终汇总步） |
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_STEPS` | `10` | 触发五段式压缩换页的步数阈值（`0` 表示仅按字符阈值换页） |
 | `GEMINI_WEB_ACP_PROACTIVE_ROLLOVER_CHARS` | `90000` | 触发五段式压缩换页的累计字符阈值 |
 | `GEMINI_WEB_ACP_MAX_CONTEXT_ROLLOVERS` | `3` | 单轮任务内最大自动换页接力次数 |

@@ -1727,6 +1727,9 @@ export class WebTaskCoordinator {
       let stepNewChat = isFreshTabTurn;
       let accumulatedCleanReply = '';
       let reactStep = 0;
+      const hasReactStepLimit = this.maxReactSteps > 0;
+      const isUnderReactStepLimit = () => !hasReactStepLimit || reactStep < this.maxReactSteps;
+      const isAtReactStepLimit = () => hasReactStepLimit && reactStep >= this.maxReactSteps;
       let forcedFinalSynthesis = false;
       let invalidEnvelopeRetries = 0;
       let transientRetries = 0;
@@ -1956,7 +1959,7 @@ export class WebTaskCoordinator {
 
           if (isBadReply && isCompleteLongAnswerForRescue(stepResult.bestStreamedCleanText)) {
             cleanStepText = stepResult.bestStreamedCleanText;
-          } else if (isBadReply && transientRetries < 1 && reactStep < this.maxReactSteps) {
+          } else if (isBadReply && transientRetries < 1 && isUnderReactStepLimit()) {
             accumulatedCleanReply = replySnapshotBeforeStep;
             transientRetries += 1;
             reactStep += 1;
@@ -2015,7 +2018,7 @@ export class WebTaskCoordinator {
           const diagCodeFrame = String(invalidEnvelopeDetail?.codeFrame || '');
           const diagFixHint = String(invalidEnvelopeDetail?.fixHint || '');
           const maxInvalidRetries = jsonPolicy.maxDiagnosticPromptBacks;
-          if (invalidEnvelopeRetries < maxInvalidRetries && reactStep < this.maxReactSteps) {
+          if (invalidEnvelopeRetries < maxInvalidRetries && isUnderReactStepLimit()) {
             invalidEnvelopeRetries += 1;
             reactStep += 1;
             this.log({
@@ -2070,7 +2073,7 @@ ${diagCodeFrame}`] : []),
           throw new WebAcpError('ERR_INVALID_TOOL_CALL', invalidEnvelopeReason, 502);
         }
 
-        if (toolCalls.length > 0 && reactStep >= this.maxReactSteps && !forcedFinalSynthesis) {
+        if (toolCalls.length > 0 && isAtReactStepLimit() && !forcedFinalSynthesis) {
           forcedFinalSynthesis = true;
           toolNonce = null;
           stepNewChat = false;
@@ -2086,7 +2089,7 @@ ${diagCodeFrame}`] : []),
           continue;
         }
 
-        if (toolCalls.length === 0 || reactStep >= this.maxReactSteps || forcedFinalSynthesis) {
+        if (toolCalls.length === 0 || isAtReactStepLimit() || forcedFinalSynthesis) {
           const finalReply = accumulatedCleanReply.trim() || cleanStepText.trim();
           const completed = this.store.transition(taskId, 'completed', {
             reply: finalReply,
@@ -2304,7 +2307,7 @@ ${diagCodeFrame}`] : []),
         }
 
         toolNonce = generateToolNonce();
-        const proactive = (rolloverCount < this.maxRollovers && reactStep < this.maxReactSteps)
+        const proactive = (rolloverCount < this.maxRollovers && isUnderReactStepLimit())
           ? shouldProactiveRollover({
               tabSteps,
               tabApproxChars,
@@ -2371,7 +2374,7 @@ ${diagCodeFrame}`] : []),
           );
           activeConvUrl = null;
           stepNewChat = true;
-        } else if (reactStep >= this.maxReactSteps) {
+        } else if (isAtReactStepLimit()) {
           forcedFinalSynthesis = true;
           toolNonce = null;
           stepNewChat = false;
