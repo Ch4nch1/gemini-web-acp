@@ -207,6 +207,7 @@ test('getTunnelStatus and getTunnelStatusAsync strip launchd XPC env vars before
   assert.equal(cleaned.LAUNCH_JOB_LABEL, undefined);
   assert.equal(cleaned.__CFBundleIdentifier, undefined);
   assert.equal(cleaned.HOME, '/tmp/home');
+  assert.equal(cleaned.TERM, 'xterm-256color');
 
   const statusJson = JSON.stringify({
     BackendState: 'Running',
@@ -235,7 +236,10 @@ test('getTunnelStatus and getTunnelStatusAsync strip launchd XPC env vars before
   assert.equal(syncStatus.funnelActive, true);
   assert.equal(syncStatus.dnsName, 'macbook.tail1234.ts.net');
   assert.equal(syncEnvs.length, 2);
-  for (const e of syncEnvs) assert.equal(e.XPC_SERVICE_NAME, undefined);
+  for (const e of syncEnvs) {
+    assert.equal(e.XPC_SERVICE_NAME, undefined);
+    assert.equal(e.TERM, 'xterm-256color');
+  }
 
   const asyncEnvs = [];
   const asyncStatus = await getTunnelStatusAsync({
@@ -254,5 +258,8 @@ test('getTunnelStatus and getTunnelStatusAsync strip launchd XPC env vars before
   assert.equal(asyncStatus.funnelActive, true);
   assert.equal(asyncStatus.dnsName, 'macbook.tail1234.ts.net');
   assert.equal(asyncEnvs.length, 2);
-  for (const e of asyncEnvs) assert.equal(e.XPC_SERVICE_NAME, undefined);
+  for (const e of asyncEnvs) {
+    assert.equal(e.XPC_SERVICE_NAME, undefined);
+    assert.equal(e.TERM, 'xterm-256color');
+  }
 });

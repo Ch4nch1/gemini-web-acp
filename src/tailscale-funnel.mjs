@@ -6,13 +6,16 @@ import { DEFAULT_NATIVE_MCP_CHIP_NAME, isPlainObject } from './constants.mjs';
 const MAC_APP_TAILSCALE_BIN = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
 const LAUNCHD_XPC_ENV_KEYS = ['XPC_SERVICE_NAME', 'XPC_FLAGS', 'LAUNCH_JOB_LABEL', '__CFBundleIdentifier'];
 
-// macOS Tailscale.app is a combined GUI+CLI binary that crashes with SIGABRT when invoked
-// as a CLI subprocess under a launchd daemon that inherits XPC_SERVICE_NAME.
+// macOS Tailscale.app is a combined GUI+CLI binary:
+// 1. Inherited launchd XPC_SERVICE_NAME crashes it with SIGABRT.
+// 2. Without TERM (e.g. under launchd), it tries to launch the GUI app and exits 0 with no JSON.
 export function sanitizeTailscaleEnv(env = process.env) {
-  if (!env || typeof env !== 'object') return env;
-  const clean = { ...env };
+  const clean = env && typeof env === 'object' ? { ...env } : {};
   for (const key of LAUNCHD_XPC_ENV_KEYS) {
     delete clean[key];
+  }
+  if (!clean.TERM) {
+    clean.TERM = 'xterm-256color';
   }
   return clean;
 }
