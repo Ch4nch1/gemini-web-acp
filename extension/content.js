@@ -211,6 +211,7 @@
   // which is long enough that a re-render or a model switch cannot end a live answer.
   const DEFAULT_FINISHED_CHROME_GRACE_MS = 8000;
   const DEFAULT_CHROME_SETTLE_MS = 450;
+  const DEFAULT_SUBAGENT_HANDOFF_GRACE_MS = 30000;
   const FINISHED_CHROME_EXCLUDED_ANCESTORS =
     'message-content, .model-response-text, code-block, pre, table, .code-block-decoration, model-thoughts, thought-chip, remy-confirmation-card-v2';
   const FINISHED_CHROME_LABEL_RE =
@@ -457,6 +458,20 @@
       return true;
     }
     return false;
+  }
+
+  const SUBAGENT_TERMINAL_TEXT_RE =
+    /(所有子智能体均已完成|子智能体已完成|子智能体已取消|子智能体失败|all\s+subagents?\s+(?:are\s+)?(?:completed|finished|done|cancelled|canceled|failed)|subagents?\s+(?:completed|finished|done|cancelled|canceled|failed))/i;
+
+  function inspectSubagentStatus(container) {
+    if (!container) return { present: false, running: false, terminal: false, text: '' };
+    const row = container.querySelector('remy-subagents-status-row, .subagents-status-row');
+    if (!row || !isCssVisible(row)) {
+      return { present: false, running: false, terminal: false, text: '' };
+    }
+    const text = normText(row.innerText || row.textContent || '');
+    const terminal = Boolean(text) && SUBAGENT_TERMINAL_TEXT_RE.test(text);
+    return { present: true, running: !terminal, terminal, text };
   }
 
   function emitQuotaNoticeIfNew(text) {
@@ -2232,6 +2247,7 @@
       settleMs = 4000,
       chromeSettleMs = DEFAULT_CHROME_SETTLE_MS,
       finishedChromeGraceMs = DEFAULT_FINISHED_CHROME_GRACE_MS,
+      subagentHandoffGraceMs = DEFAULT_SUBAGENT_HANDOFF_GRACE_MS,
       ackTimeoutMs = 6000,
       sendWaitMs = 5000,
       idleWaitMs = 20000,
@@ -2479,6 +2495,8 @@
       let lastReportedCard = '';
       let lastChangeAt = Date.now();
       let seenActivity = false;
+      let committedPrefix = '';
+      let subagentTerminalAt = 0;
       const expandedThoughtBtns = new WeakSet();
 
       const finalText = await new Promise((resolveTurn, rejectTurn) => {
@@ -2523,10 +2541,18 @@
           if (!targetResp || !targetResp.isConnected) {
             if (latestNewResp) {
               targetResp = latestNewResp;
+              subagentTerminalAt = 0;
               seenActivity = true;
             }
           } else if (latestNewResp && latestNewResp !== targetResp) {
+            const priorText = (lastStreamed || lastRaw || '').trim();
+            if (priorText) {
+              committedPrefix = `${priorText}\n\n`;
+            }
             targetResp = latestNewResp;
+            lastThought = '';
+            subagentTerminalAt = 0;
+            lastChangeAt = Date.now();
             seenActivity = true;
           }
 
@@ -2534,7 +2560,13 @@
           const pendingCard = describeConfirmationCards();
           const pendingCards = Boolean(pendingCard);
           const spinning = hasActiveToolOrThinkingSpinner(targetResp);
-          if (stopVis || pendingCards || spinning) seenActivity = true;
+          const subagentStatus = inspectSubagentStatus(targetResp);
+          if (subagentStatus.present && subagentStatus.terminal) {
+            if (!subagentTerminalAt) subagentTerminalAt = Date.now();
+          } else {
+            subagentTerminalAt = 0;
+          }
+          if (stopVis || pendingCards || spinning || subagentStatus.present) seenActivity = true;
 
           // Report each card once. The daemon asks the ACP host; the click arrives as a command.
           if (pendingCard && pendingCard.fingerprint !== lastReportedCard) {
@@ -2584,13 +2616,15 @@
               }
             }
 
-            const raw = extractResponseMarkdown(targetResp);
+            const stageRaw = extractResponseMarkdown(targetResp);
+            const raw = stageRaw ? `${committedPrefix}${stageRaw}` : committedPrefix.trimEnd();
             if (raw && raw !== lastRaw) {
               lastRaw = raw;
               state.lastRaw = raw;
               lastChangeAt = Date.now();
             }
-            const safeMd = holdBackStreamingMarkdown(raw, stopVis);
+            const stageSafeMd = holdBackStreamingMarkdown(stageRaw, stopVis);
+            const safeMd = stageSafeMd ? `${committedPrefix}${stageSafeMd}` : '';
             if (safeMd && safeMd !== lastStreamed) {
               const delta = computeMarkdownDelta(lastStreamed, safeMd);
               lastStreamed = safeMd;
@@ -2606,14 +2640,20 @@
           const elapsed = Date.now() - startedAt;
           const fenceHold = hasUnclosedFence(lastRaw) && idleMs < Math.max(settleMs, maxUnclosedFenceWaitMs);
           const bodySpinning = hasActiveToolOrThinkingSpinner(targetResp, { ignoreThoughtShimmer: true });
-          const baseReady = !stopVis && !pendingCards && (seenActivity || elapsed > 4000) && Boolean(lastRaw) && !fenceHold;
+          const hasFooterChrome = hasFinishedAnswerChrome(targetResp);
+          const subagentHandoffHold = subagentStatus.present && subagentStatus.terminal && !hasFooterChrome &&
+            subagentTerminalAt > 0 && (Date.now() - subagentTerminalAt) < subagentHandoffGraceMs;
+          const subagentHold = subagentStatus.running || subagentHandoffHold;
+          const baseReady = !stopVis && !pendingCards && !subagentHold && (seenActivity || elapsed > 4000) && Boolean(lastRaw) && !fenceHold;
           // The evaluation chrome is the real evidence that the answer ended, paired with a brief
           // DOM-quiet flush window and no active body spinner (ignoring only collapsed thought shimmer).
-          const chromeSettled = baseReady && !bodySpinning && hasFinishedAnswerChrome(targetResp) && idleMs >= Math.min(settleMs, chromeSettleMs);
+          const chromeSettled = baseReady && !bodySpinning && hasFooterChrome && idleMs >= Math.min(settleMs, chromeSettleMs);
           const idleSettled = baseReady && !spinning && idleMs >= settleMs && idleMs >= finishedChromeGraceMs;
           const settled = chromeSettled || idleSettled;
           if (settled) {
-            finish(null, extractResponseMarkdown(targetResp) || lastRaw);
+            const finalStage = extractResponseMarkdown(targetResp);
+            const finalCombined = finalStage ? `${committedPrefix}${finalStage}` : (committedPrefix.trimEnd() || lastRaw);
+            finish(null, finalCombined);
           } else if (
             !stopVis &&
             !spinning &&

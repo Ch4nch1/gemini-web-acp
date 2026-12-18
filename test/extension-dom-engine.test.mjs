@@ -2545,4 +2545,105 @@ test('cancel dialog handles "不要" / "是，取消" and "No" / "Yes, cancel" v
   assert.equal(keepEn.clicked, undefined);
 });
 
+test('cloud subagent dispatch response holds past idle grace until synthesis model-response finishes, and falls back after handoff grace', async () => {
+  // 1) Two-stage subagent turn: Stage 1 has remy-subagents-status-row + no footer chrome;
+  //    Stage 2 mounts as a second <model-response> and merges cleanly with \n\n.
+  {
+    const { dom, body, events } = loadContentEngine();
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', { 'aria-label': 'Send message', class: 'send-button' }, []);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    const statusRow = h('remy-subagents-status-row', {}, ['正在运行子智能体']);
+    sendBtn.onclick = () => {
+      editor.textContent = '';
+      setTimeout(() => {
+        const resp1 = h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['正在从官方来源核查，稍后同步结果。'])]),
+          statusRow,
+        ]);
+        body.appendChild(resp1);
+      }, 20);
+      // Keep running longer than finishedChromeGraceMs (180ms), then flip to completed.
+      setTimeout(() => {
+        statusRow.textContent = '所有子智能体均已完成';
+      }, 260);
+      // Mount Stage 2 synthesis <model-response> during subagentHandoffGraceMs (350ms).
+      setTimeout(() => {
+        const resp2 = h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['是真的，官方已确认并发布补丁。'])]),
+          h('button', { 'aria-label': '答得好' }, []),
+        ]);
+        body.appendChild(resp2);
+      }, 360);
+    };
+
+    await dom.runTurn({
+      turnId: 'turn-subagent-two-stage',
+      text: '@deep-research 这是真的吗？',
+      pasteWaitMs: 10,
+      settleMs: 80,
+      chromeSettleMs: 40,
+      finishedChromeGraceMs: 180,
+      subagentHandoffGraceMs: 350,
+      ackTimeoutMs: 500,
+      sendWaitMs: 500,
+      timeoutMs: 3000,
+    });
+
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE');
+    assert.ok(doneEvt, 'two-stage subagent turn must complete');
+    assert.equal(
+      doneEvt.finalText,
+      '正在从官方来源核查，稍后同步结果。\n\n是真的，官方已确认并发布补丁。',
+    );
+    const deltas = events.filter((e) => e.type === 'STREAM_DELTA').map((e) => e.delta).join('');
+    assert.equal(deltas, doneEvt.finalText);
+  }
+
+  // 2) Graceful fallback when status row becomes terminal and no 2nd <model-response> or footer chrome appears.
+  {
+    const { dom, body, events } = loadContentEngine();
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    const sendBtn = h('button', { 'aria-label': 'Send message', class: 'send-button' }, []);
+    body.appendChild(editor);
+    body.appendChild(sendBtn);
+
+    const statusRow = h('remy-subagents-status-row', {}, ['Running subagents...']);
+    sendBtn.onclick = () => {
+      editor.textContent = '';
+      setTimeout(() => {
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['Single-stage subagent summary.'])]),
+          statusRow,
+        ]));
+      }, 20);
+      setTimeout(() => {
+        statusRow.textContent = 'All subagents completed';
+      }, 180);
+    };
+
+    const started = Date.now();
+    await dom.runTurn({
+      turnId: 'turn-subagent-fallback',
+      text: '@deep-research check',
+      pasteWaitMs: 10,
+      settleMs: 60,
+      chromeSettleMs: 40,
+      finishedChromeGraceMs: 120,
+      subagentHandoffGraceMs: 220,
+      ackTimeoutMs: 500,
+      sendWaitMs: 500,
+      timeoutMs: 3000,
+    });
+    const elapsed = Date.now() - started;
+    const doneEvt = events.find((e) => e.type === 'TURN_DONE');
+    assert.ok(doneEvt, 'single-stage fallback must settle cleanly instead of timing out');
+    assert.equal(doneEvt.finalText, 'Single-stage subagent summary.');
+    assert.ok(elapsed >= 380, `must wait through running + handoff grace (elapsed=${elapsed}ms)`);
+  }
+});
+
+
 
