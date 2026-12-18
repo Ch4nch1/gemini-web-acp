@@ -1,5 +1,37 @@
 # Changelog / 版本发布说明
 
+## v0.5.2 (2026-12-18)
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本为高价值运行时稳定性修复版，集中解决了守护进程主线程同步阻塞导致的 `fetch failed`、macOS `launchd` 下 Tailscale Funnel 无法自动识别、以及 Gemini Web 新版界面下的图片上传、中文打断弹窗与云端子智能体（`@deep-research`）提前截断问题。
+
+- **消除守护进程主线程同步阻塞与 `fetch failed` 断连**：`src/tailscale-funnel.mjs` 与 `src/webcodex.mjs` 新增非阻塞异步探测（并行扫描多仓库/worktree + 30s 缓存）；`src/daemon.mjs` 将任务派发改为 `setImmediate`（含数据库关闭态防护），`#executeTask` 改走异步 transport 解析，并调高 HTTP `keepAliveTimeout` / `headersTimeout` 至 65s/66s；`src/acp.mjs` 为 SSE 事件流打开增加 1 次快速重试并在异常退出时自动取消后台任务。
+- **修复 macOS `launchd` 下 Native MCP 无法自动切换**：`sanitizeTailscaleEnv()` 在调用 `Tailscale.app` 二进制前剔除 `XPC_SERVICE_NAME` / `XPC_FLAGS` / `LAUNCH_JOB_LABEL` / `__CFBundleIdentifier`（防止 `SIGABRT` 崩溃），并补齐默认 `TERM=xterm-256color`（防止 `Tailscale.app` 误走 GUI 模式退出 0 返回空 JSON），让 `/transport auto` 与 `readyForAuto` 在 `launchd` 托管下稳定生效。
+- **修复云端子智能体（`@deep-research`）两段回复提前截断**：`extension/content.js` 新增 `inspectSubagentStatus()`，识别 `remy-subagents-status-row` 运行态与终态，并在终态后保留有界交接窗口（默认 30s）等待第 2 个 `<model-response>` 最终报告挂载，随后用 `\n\n` 无缝合并两段流式输出。
+- **加固 Gemini Web 编辑器就绪、图片上传与中文打断弹窗**：`runTurn()` 新增 `editorWaitMs = 12000` 轮询等待输入框；扩展 `countAttachmentPreviews()` 覆盖 `input-area-v2` / `file-preview-chip` 并提高等待时间与点击上传按钮兜底；`CANCEL_DIALOG_KEEP_RE` 与 `CANCEL_DIALOG_CONFIRM_RE` 补充匹配「不要」「是，取消」「Yes, cancel」等文案。
+- **测试隔离修复**：`test/acp-standard-features.test.mjs` 在断言 `run_shell` 默认环境变量前临时隔离宿主继承的 `TERM` / `PAGER` 等变量，确保交互式终端下 `npm test` 稳定通过。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.2.tar.gz`：单仓运行包
+- `gemini-web-acp-extension-v0.5.2.zip`：MV3 扩展包（含子智能体守卫、图片上传与中文打断弹窗修复）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.2`)
+
+A focused runtime-stability patch release fixing daemon event-loop stalls (`fetch failed`), macOS `launchd` Tailscale Funnel auto-detection, and Gemini Web extension reliability for image attachments, Chinese interrupt dialogs, and two-stage cloud subagent (`@deep-research`) turns.
+
+- **Eliminated daemon event-loop freezes & `fetch failed` disconnects**: added async non-blocking probes (`locateTailscaleCliAsync`, `getTunnelStatusAsync`, `resolveWebCodexTargetsAsync` with 30s cache); switched `kick()` to `setImmediate` with SQLite open-state guards, raised HTTP `keepAliveTimeout`/`headersTimeout` to 65s/66s, added a fast SSE open retry in `src/acp.mjs`, and ensured leaked background tasks are cancelled on stream errors.
+- **Fixed macOS `launchd` Native MCP auto-activation**: `sanitizeTailscaleEnv()` strips inherited `XPC_SERVICE_NAME` / `XPC_FLAGS` / `LAUNCH_JOB_LABEL` / `__CFBundleIdentifier` (preventing `SIGABRT` in `Tailscale.app`) and sets a default `TERM=xterm-256color` (preventing `Tailscale.app` from launching in GUI mode with empty stdout), restoring `funnelActive: true` and `readyForAuto: true` under `launchd`.
+- **Fixed premature truncation on cloud subagent (`@deep-research`) turns**: `extension/content.js` now tracks `remy-subagents-status-row` running vs. terminal states with a bounded 30s handoff window for the second synthesis `<model-response>` and seamlessly merges both stages into monotonic `STREAM_DELTA` / `TURN_DONE` output.
+- **Hardened Gemini Web editor wait, image upload, and cancel dialogs**: added `editorWaitMs = 12000` polling before `ERR_NO_EDITOR`, expanded `input-area-v2` / `file-preview-chip` preview detection with upload-button fallback and DOM diagnostics, and added `不要` / `是，取消` / `Yes, cancel` dialog button patterns.
+- **Test environment isolation**: isolated inherited `TERM` / `PAGER` env vars in `test/acp-standard-features.test.mjs` so `npm test` passes reliably in interactive terminals.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.2.tar.gz`: standalone runtime bundle
+- `gemini-web-acp-extension-v0.5.2.zip`: MV3 extension bundle (with subagent guard, image upload, and cancel dialog fixes)
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
+
 ## v0.5.1 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）
