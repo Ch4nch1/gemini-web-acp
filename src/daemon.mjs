@@ -874,6 +874,8 @@ export class WebTaskCoordinator {
         ok: true,
         syncedCount: 0,
         turns: [],
+        inProgress: false,
+        pendingPrompt: null,
         windowTitle: session.window_title || null,
       };
     }
@@ -892,6 +894,8 @@ export class WebTaskCoordinator {
       ok: true,
       syncedCount: delta.length,
       turns: delta,
+      inProgress: Boolean(res?.inProgress),
+      pendingPrompt: typeof res?.pendingPrompt === 'string' && res.pendingPrompt.trim() ? res.pendingPrompt.trim() : null,
       windowTitle: updated?.window_title || res?.windowTitle || null,
     };
   }

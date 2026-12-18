@@ -885,9 +885,15 @@ export function createAcpHandler({
           callId: `slash-sync-${randomUUID().slice(0, 8)}`,
           windowTitle: synced?.windowTitle || null,
         });
-        return `已从 Gemini Web 增量同步 **${deltaTurns.length}** 轮手动对话（点击上方卡片可展开查看内容）。`;
+        const inProgressSuffix = synced?.inProgress
+          ? ' 另外检测到 Gemini Web 仍有 1 轮对话正在思考/生成中，待回答完成后可再次执行 `/sync` 同步。'
+          : '';
+        return `已从 Gemini Web 增量同步 **${deltaTurns.length}** 轮手动对话（点击上方卡片可展开查看内容）。${inProgressSuffix}`;
       }
       const cleanTitle = normalizeConversationTitle(synced?.windowTitle) || synced?.windowTitle || '当前会话';
+      if (synced?.inProgress) {
+        return `**${cleanTitle}** 在 Gemini Web 中仍有对话正在思考/生成中，正文尚未输出完成，请等网页回答结束后再执行 \`/sync\`。`;
+      }
       return `**${cleanTitle}** 与 Gemini Web 页签已保持最新，上一条锚点后没有新的手动对话轮次。`;
     }
 

@@ -353,54 +353,82 @@ export class TaskStore {
       const alreadySynced = Number.isInteger(session.synced_external_count) && session.synced_external_count > 0
         ? session.synced_external_count
         : 0;
-      const delta = normalized.slice(alreadySynced);
       const nextExternalCount = Math.max(alreadySynced, normalized.length);
       const meaningfulTitle = !isGenericWindowTitle(windowTitle) ? windowTitle.trim() : null;
       const effectiveTitle = meaningfulTitle || session.window_title || null;
+      const delta = [];
 
-      if (delta.length > 0) {
-        const beforeTask = beforeTaskId ? this.get(beforeTaskId) : null;
-        const maxRow = !beforeTask
-          ? this.db.prepare('SELECT MAX(created_at) AS max_ts FROM tasks WHERE session_id = ?').get(sessionId)
+      const beforeTask = beforeTaskId ? this.get(beforeTaskId) : null;
+      const maxRow = !beforeTask
+        ? this.db.prepare('SELECT MAX(created_at) AS max_ts FROM tasks WHERE session_id = ?').get(sessionId)
+        : null;
+      const baseTs = beforeTask
+        ? beforeTask.created_at
+        : Math.max(this.now(), Number(maxRow?.max_ts || 0));
+      const insertStmt = this.db.prepare(`
+        INSERT OR IGNORE INTO tasks (
+          task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
+          timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
+          reply, thought, error_code, error_detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, 0, 'web:manual', ?, ?, ?, 'completed', ?, NULL, NULL, NULL, ?, ?)
+      `);
+      const updateReplyStmt = this.db.prepare(`
+        UPDATE tasks
+        SET reply = ?, window_title = COALESCE(?, window_title), updated_at = ?
+        WHERE task_id = ?
+      `);
+
+      let insertedCount = 0;
+      let updatedCount = 0;
+      for (let i = 0; i < normalized.length; i += 1) {
+        const item = normalized[i];
+        const hashKey = `${session.last_marker || sessionId}:${i}:${item.prompt}`;
+        const manualTaskId = `web-${sessionId.slice(0, 8)}-${sha256(hashKey).slice(0, 12)}`;
+        const pulledTaskId = session.conversation_id
+          ? `pull-${sessionId.slice(0, 8)}-${i + 1}-${sha256(`${session.conversation_id}:${i}:${item.prompt}`).slice(0, 10)}`
           : null;
-        const baseTs = beforeTask
-          ? beforeTask.created_at
-          : Math.max(this.now(), Number(maxRow?.max_ts || 0));
-        const insertStmt = this.db.prepare(`
-          INSERT OR IGNORE INTO tasks (
-            task_id, session_id, mode, model, directory, continue_from_task_id, conversation_url, window_title,
-            timeout_ms, react_steps, released, marker, prompt, prompt_hash, roots_json, status,
-            reply, thought, error_code, error_detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, 0, 'web:manual', ?, ?, ?, 'completed', ?, NULL, NULL, NULL, ?, ?)
-        `);
+        const existing = this.get(manualTaskId) || (pulledTaskId ? this.get(pulledTaskId) : null);
 
-        let insertedCount = 0;
-        for (let i = 0; i < delta.length; i += 1) {
-          const item = delta[i];
-          const ordinal = alreadySynced + i;
-          const hashKey = `${session.last_marker || sessionId}:${ordinal}:${item.prompt}`;
-          const manualTaskId = `web-${sessionId.slice(0, 8)}-${sha256(hashKey).slice(0, 12)}`;
-          const promptHash = sha256(JSON.stringify(['web:manual', session.mode, ordinal, item.prompt]));
-          const ts = baseTs + i;
-          const res = insertStmt.run(
-            manualTaskId,
-            sessionId,
-            session.mode,
-            session.model && session.model !== 'default' ? session.model : null,
-            session.attach_directory || null,
-            session.conversation_url || null,
-            effectiveTitle,
-            item.prompt,
-            promptHash,
-            session.roots_json,
-            item.reply,
-            ts,
-            ts,
-          );
-          insertedCount += Number(res.changes || 0);
+        if (i < alreadySynced) {
+          if (existing) {
+            if (
+              (existing.marker === 'web:manual' || existing.marker === 'web:pulled')
+              && !String(existing.reply || '').trim()
+              && item.reply
+            ) {
+              updateReplyStmt.run(item.reply, meaningfulTitle, this.now(), existing.task_id);
+              updatedCount += 1;
+              delta.push(item);
+            }
+            continue;
+          }
+          // Missing ordinal below synced_external_count (e.g. after deduplicating previously inflated scrapes):
+          // fall through and insert cleanly instead of dropping the turn.
         }
 
-        if (beforeTask) {
+        const promptHash = sha256(JSON.stringify(['web:manual', session.mode, i, item.prompt]));
+        const ts = baseTs + delta.length;
+        const res = insertStmt.run(
+          manualTaskId,
+          sessionId,
+          session.mode,
+          session.model && session.model !== 'default' ? session.model : null,
+          session.attach_directory || null,
+          session.conversation_url || null,
+          effectiveTitle,
+          item.prompt,
+          promptHash,
+          session.roots_json,
+          item.reply,
+          ts,
+          ts,
+        );
+        insertedCount += Number(res.changes || 0);
+        delta.push(item);
+      }
+
+      if (delta.length > 0) {
+        if (beforeTask && insertedCount > 0) {
           const bumpedTs = Math.max(beforeTask.created_at, baseTs + delta.length);
           this.db.prepare('UPDATE tasks SET created_at = ?, updated_at = ? WHERE task_id = ?')
             .run(bumpedTs, Math.max(beforeTask.updated_at, bumpedTs), beforeTask.task_id);
@@ -411,7 +439,7 @@ export class TaskStore {
           SET turns = turns + ?, synced_external_count = ?, window_title = COALESCE(?, window_title), updated_at = ?
           WHERE session_id = ?
         `).run(insertedCount, nextExternalCount, meaningfulTitle, this.now(), sessionId);
-      } else if (meaningfulTitle && meaningfulTitle !== session.window_title) {
+      } else if (updatedCount === 0 && meaningfulTitle && meaningfulTitle !== session.window_title) {
         this.db.prepare('UPDATE sessions SET window_title = ?, updated_at = ? WHERE session_id = ?')
           .run(meaningfulTitle, this.now(), sessionId);
       }

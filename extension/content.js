@@ -435,14 +435,24 @@
     return { clicked: true, label: target.label, action: allow ? 'allow' : 'deny' };
   }
 
+  function dedupeOutermostNodes(nodes) {
+    const list = Array.from(nodes || []);
+    if (list.length <= 1) return list;
+    return list.filter(
+      (el) => !list.some((other) => other !== el && typeof other?.contains === 'function' && other.contains(el)),
+    );
+  }
+
   function getResponseContainers() {
     const primary = Array.from(document.querySelectorAll('model-response'));
-    if (primary.length) return primary;
-    return Array.from(document.querySelectorAll('.response-container, message-content'));
+    if (primary.length) return dedupeOutermostNodes(primary);
+    return dedupeOutermostNodes(document.querySelectorAll('.response-container, message-content'));
   }
 
   function getUserQueryNodes() {
-    return Array.from(document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]'));
+    const primary = Array.from(document.querySelectorAll('user-query'));
+    if (primary.length) return dedupeOutermostNodes(primary);
+    return dedupeOutermostNodes(document.querySelectorAll('.user-query-container, [data-test-id="user-query"]'));
   }
 
   function hasActiveToolOrThinkingSpinner(container, { ignoreThoughtShimmer = false } = {}) {
@@ -2735,38 +2745,146 @@
     );
   }
 
-  function scrapeManualTurns(afterMarker, options = {}) {
-    const cleanPulledHistory = Boolean(options && options.cleanPulledHistory);
-    const queries = getUserQueryNodes();
-    const resps = getResponseContainers();
-    const pairs = [];
-    const count = Math.max(queries.length, resps.length);
-    for (let i = 0; i < count; i += 1) {
-      const p = queries[i] ? extractCleanUserQueryText(queries[i]) : '';
-      const r = resps[i] ? extractResponseMarkdown(resps[i]) : '';
-      if (p) pairs.push({ prompt: p, reply: r });
+  function isNodeBeforeInDom(a, b) {
+    if (!a || !b || a === b) return null;
+    if (typeof a.compareDocumentPosition === 'function') {
+      const pos = a.compareDocumentPosition(b);
+      if (pos & 4) return true;
+      if (pos & 2) return false;
+      return null;
     }
-    if (!afterMarker) {
-      if (!cleanPulledHistory) return pairs;
-      return pairs
-        .filter((item) => !isIntermediateHarnessPrompt(item.prompt))
-        .map((item) => ({
-          prompt: cleanImportedPromptText(item.prompt),
-          reply: cleanImportedReplyText(item.reply),
-        }))
-        .filter((item) => Boolean(item.prompt));
-    }
-    let anchorIdx = -1;
-    for (let i = pairs.length - 1; i >= 0; i -= 1) {
-      if (pairs[i].prompt.includes(afterMarker)) {
-        anchorIdx = i;
+    if (!a.parentElement || !b.parentElement) return null;
+    const chainA = [];
+    for (let cur = a; cur; cur = cur.parentElement) chainA.push(cur);
+    const setA = new Set(chainA);
+    const chainB = [];
+    for (let cur = b; cur; cur = cur.parentElement) chainB.push(cur);
+    let lca = null;
+    for (const node of chainB) {
+      if (setA.has(node)) {
+        lca = node;
         break;
       }
     }
-    if (anchorIdx < 0) return [];
-    return pairs.slice(anchorIdx + 1).filter(
-      (item) => !isIntermediateHarnessPrompt(item.prompt) && !item.prompt.includes('[gwa:'),
-    );
+    if (!lca || !Array.isArray(lca.childNodes)) return null;
+    const idxA = chainA.indexOf(lca);
+    const idxB = chainB.indexOf(lca);
+    if (idxA === 0) return true;
+    if (idxB === 0) return false;
+    const childA = chainA[idxA - 1];
+    const childB = chainB[idxB - 1];
+    const posA = lca.childNodes.indexOf(childA);
+    const posB = lca.childNodes.indexOf(childB);
+    if (posA < 0 || posB < 0) return null;
+    return posA < posB;
+  }
+
+  function isManualTurnInProgress(entry) {
+    if (!entry) return false;
+    const stopVis = isStopButtonVisible();
+    const respNodes = Array.isArray(entry.respNodes) ? entry.respNodes : [];
+    const lastResp = respNodes.length ? respNodes[respNodes.length - 1] : null;
+    const subagentStatus = inspectSubagentStatus(lastResp);
+    const spinning = lastResp
+      ? hasActiveToolOrThinkingSpinner(lastResp)
+      : (stopVis || hasActiveToolOrThinkingSpinner(null));
+    const hasReply = Boolean(String(entry.reply || '').trim());
+    const hasFooter = lastResp ? hasFinishedAnswerChrome(lastResp) : false;
+
+    if (stopVis || subagentStatus.running) return true;
+    if (spinning && !hasFooter) return true;
+    if (!hasReply && !hasFooter) {
+      if (respNodes.length === 0) return true;
+      if (subagentStatus.present) return true;
+      if (lastResp && extractThinkingText(lastResp)) return true;
+    }
+    return false;
+  }
+
+  function scrapeManualTurnsWithStatus(afterMarker, options = {}) {
+    const cleanPulledHistory = Boolean(options && options.cleanPulledHistory);
+    const queries = getUserQueryNodes();
+    const resps = getResponseContainers();
+    const canOrderByDom = queries.length > 0 && resps.length > 0 && isNodeBeforeInDom(queries[0], resps[0]) !== null;
+    const pairs = [];
+
+    if (canOrderByDom) {
+      for (let i = 0; i < queries.length; i += 1) {
+        const q = queries[i];
+        const nextQ = queries[i + 1] || null;
+        const p = extractCleanUserQueryText(q);
+        if (!p) continue;
+        const matchedResps = resps.filter((r) => (
+          isNodeBeforeInDom(q, r) === true &&
+          (!nextQ || isNodeBeforeInDom(r, nextQ) === true)
+        ));
+        const r = matchedResps
+          .map((node) => extractResponseMarkdown(node))
+          .filter(Boolean)
+          .join('\n\n');
+        pairs.push({ prompt: p, reply: r, respNodes: matchedResps });
+      }
+    } else {
+      const count = Math.max(queries.length, resps.length);
+      for (let i = 0; i < count; i += 1) {
+        const p = queries[i] ? extractCleanUserQueryText(queries[i]) : '';
+        const respNode = resps[i] || null;
+        const r = respNode ? extractResponseMarkdown(respNode) : '';
+        if (p) pairs.push({ prompt: p, reply: r, respNodes: respNode ? [respNode] : [] });
+      }
+    }
+
+    const lastOverall = pairs.length > 0 ? pairs[pairs.length - 1] : null;
+    let candidates = [];
+    if (!afterMarker) {
+      if (!cleanPulledHistory) {
+        candidates = pairs;
+      } else {
+        candidates = pairs
+          .filter((item) => !isIntermediateHarnessPrompt(item.prompt))
+          .map((item) => ({
+            ...item,
+            prompt: cleanImportedPromptText(item.prompt),
+            reply: cleanImportedReplyText(item.reply),
+          }))
+          .filter((item) => Boolean(item.prompt));
+      }
+    } else {
+      let anchorIdx = -1;
+      for (let i = pairs.length - 1; i >= 0; i -= 1) {
+        if (pairs[i].prompt.includes(afterMarker)) {
+          anchorIdx = i;
+          break;
+        }
+      }
+      if (anchorIdx >= 0) {
+        candidates = pairs.slice(anchorIdx + 1).filter(
+          (item) => !isIntermediateHarnessPrompt(item.prompt) && !item.prompt.includes('[gwa:'),
+        );
+      }
+    }
+
+    let inProgress = false;
+    let pendingPrompt = null;
+    if (candidates.length > 0) {
+      const tail = candidates[candidates.length - 1];
+      const isTailOfConversation = tail === lastOverall || (lastOverall && tail.respNodes === lastOverall.respNodes);
+      if (isTailOfConversation && isManualTurnInProgress(tail)) {
+        inProgress = true;
+        pendingPrompt = tail.prompt;
+        candidates = candidates.slice(0, -1);
+      }
+    }
+
+    return {
+      turns: candidates.map(({ prompt, reply }) => ({ prompt, reply })),
+      inProgress,
+      pendingPrompt,
+    };
+  }
+
+  function scrapeManualTurns(afterMarker, options = {}) {
+    return scrapeManualTurnsWithStatus(afterMarker, options).turns;
   }
 
   function scrapeSidebarRecentConversations({ limit = 20 } = {}) {
@@ -2902,13 +3020,16 @@
       }
 
       if (msg.type === 'GWA_SYNC_TURNS') {
+        const scraped = scrapeManualTurnsWithStatus(msg.afterMarker || null, {
+          cleanPulledHistory: Boolean(msg.cleanPulledHistory),
+        });
         sendResponse({
           ok: true,
           windowTitle: document.title || null,
           conversationUrl: location.href || null,
-          turns: scrapeManualTurns(msg.afterMarker || null, {
-            cleanPulledHistory: Boolean(msg.cleanPulledHistory),
-          }),
+          turns: scraped.turns,
+          inProgress: scraped.inProgress,
+          pendingPrompt: scraped.pendingPrompt,
         });
         return false;
       }
@@ -2965,9 +3086,12 @@
     holdBackStreamingMarkdown,
     computeMarkdownDelta,
     detectComposerOrPageError,
+    getUserQueryNodes,
+    getResponseContainers,
     scrapeUsageFromText,
     openSettingsAndScrapeUsage,
     scrapeManualTurns,
+    scrapeManualTurnsWithStatus,
     scrapeSidebarRecentConversations,
     runTurn,
   };

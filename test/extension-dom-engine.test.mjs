@@ -2645,5 +2645,111 @@ test('cloud subagent dispatch response holds past idle grace until synthesis mod
   }
 });
 
+test('scrapeManualTurnsWithStatus deduplicates nested user-query DOM nodes, groups multi-block replies in DOM order, and holds back in-progress thinking tail turns', () => {
+  // 1) Nested .user-query-container + [data-test-id="user-query"] inside <user-query> must count as 1 turn, never 4
+  {
+    const { dom, body } = loadContentEngine();
+    const anchorQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-container' }, [
+        h('div', { 'data-test-id': 'user-query' }, [
+          h('div', { class: 'user-query-text' }, ['[gwa:1122aabb3344]\nAnchor turn']),
+        ]),
+      ]),
+    ]);
+    const anchorResp = h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['Anchor reply'])]),
+      h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy' }, [])]),
+    ]);
+
+    const manualNestedQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-container' }, [
+        h('div', { 'data-test-id': 'user-query' }, [
+          h('div', { class: 'user-query-container' }, [
+            h('div', { class: 'user-query-text' }, ['看看我们的电池充电部分应该怎么做，按相同甚至更高标准看']),
+          ]),
+        ]),
+      ]),
+    ]);
+    const manualResp1 = h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['第一阶段：先核对充电保护芯片与温控阈值。'])]),
+    ]);
+    const manualResp2 = h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['第二阶段：补充过流保护与低电量恢复逻辑。'])]),
+      h('div', { class: 'response-footer' }, [h('button', { 'aria-label': '答得好' }, [])]),
+    ]);
+
+    body.appendChild(anchorQuery);
+    body.appendChild(anchorResp);
+    body.appendChild(manualNestedQuery);
+    body.appendChild(manualResp1);
+    body.appendChild(manualResp2);
+
+    assert.equal(dom.getUserQueryNodes().length, 2, 'nested user-query wrappers must deduplicate to outermost nodes');
+    const result = dom.scrapeManualTurnsWithStatus('gwa:1122aabb3344');
+    assert.equal(result.inProgress, false);
+    assert.equal(result.pendingPrompt, null);
+    assert.deepEqual(
+      Array.from(result.turns, (t) => ({ ...t })),
+      [
+        {
+          prompt: '看看我们的电池充电部分应该怎么做，按相同甚至更高标准看',
+          reply: '第一阶段：先核对充电保护芯片与温控阈值。\n\n第二阶段：补充过流保护与低电量恢复逻辑。',
+        },
+      ],
+    );
+  }
+
+  // 2) Tail turn still thinking (empty reply + thoughts, or visible Stop button) is withheld with inProgress: true
+  {
+    const { dom, body, sendRuntimeMessage } = loadContentEngine();
+    body.appendChild(h('user-query', {}, ['[gwa:aa99bb88cc77]\nFirst ACP turn']));
+    body.appendChild(h('model-response', {}, [
+      h('message-content', {}, [h('p', {}, ['First ACP reply'])]),
+      h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy' }, [])]),
+    ]));
+
+    const thinkingQuery = h('user-query', {}, [
+      h('div', { class: 'user-query-container' }, [
+        h('div', { 'data-test-id': 'user-query' }, ['看看我们的电池充电部分应该怎么做']),
+      ]),
+    ]);
+    const thinkingResp = h('model-response', {}, [
+      h('model-thoughts', {}, [
+        h('div', { class: 'thoughts-content' }, [h('p', {}, ['正在检查 BMS 充电策略...'])]),
+      ]),
+      h('message-content', {}, []),
+    ]);
+    const stopBtn = h('button', { 'aria-label': '停止回答', class: 'send-button' }, []);
+    body.appendChild(thinkingQuery);
+    body.appendChild(thinkingResp);
+    body.appendChild(stopBtn);
+
+    const duringThinking = sendRuntimeMessage({ type: 'GWA_SYNC_TURNS', afterMarker: 'gwa:aa99bb88cc77' });
+    assert.equal(duringThinking.ok, true);
+    assert.equal(duringThinking.turns.length, 0, 'in-progress turn must not be synced as empty');
+    assert.equal(duringThinking.inProgress, true);
+    assert.equal(duringThinking.pendingPrompt, '看看我们的电池充电部分应该怎么做');
+
+    // Once Gemini finishes generating, Stop disappears and real reply + footer chrome appear
+    stopBtn.remove();
+    thinkingResp.querySelector('message-content').appendChild(h('p', {}, ['建议增加三级温控与独立硬件过压保护。']));
+    thinkingResp.appendChild(h('div', { class: 'response-footer' }, [h('button', { 'aria-label': '复制' }, [])]));
+
+    const afterDone = sendRuntimeMessage({ type: 'GWA_SYNC_TURNS', afterMarker: 'gwa:aa99bb88cc77' });
+    assert.equal(afterDone.ok, true);
+    assert.equal(afterDone.inProgress, false);
+    assert.deepEqual(
+      Array.from(afterDone.turns, (t) => ({ ...t })),
+      [
+        {
+          prompt: '看看我们的电池充电部分应该怎么做',
+          reply: '建议增加三级温控与独立硬件过压保护。',
+        },
+      ],
+    );
+  }
+});
+
+
 
 

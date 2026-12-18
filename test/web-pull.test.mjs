@@ -470,3 +470,152 @@ test('ACP E2E /pull lists, imports by title/ID/current, replays on session/load,
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('TaskStore.recordExternalTurns backfills empty manual replies even after inflated synced_external_count, and /sync surfaces inProgress thinking notice', async () => {
+  // 1) Store backfill + recovery from previously inflated synced_external_count (e.g. 4 duplicate empty rows)
+  {
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const convUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_backfill_1'].join('/');
+    try {
+      store.upsertSession({ sessionId: 'sess_backfill', cwd: '/tmp' });
+      store.recordSessionSubmission('sess_backfill', {
+        taskId: 'task_anchor',
+        marker: 'gwa:111122223333',
+        conversationUrl: convUrl,
+      });
+
+      // Simulate old buggy scrape: 4 duplicate empty-reply entries recorded, inflating synced_external_count to 4
+      const inflated = store.recordExternalTurns('sess_backfill', [
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '' },
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '' },
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '' },
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '' },
+      ]);
+      assert.equal(inflated.delta.length, 4);
+      assert.equal(inflated.session.synced_external_count, 4);
+      const turnsAfterInflated = inflated.session.turns;
+
+      // Now fixed scrape returns 1 deduplicated turn with the real completed reply:
+      // it must backfill index 0's reply and emit it in delta without incrementing sessions.turns!
+      const backfilled = store.recordExternalTurns('sess_backfill', [
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '完整的电池充电设计方案如下。' },
+      ]);
+      assert.deepEqual(backfilled.delta, [
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '完整的电池充电设计方案如下。' },
+      ]);
+      assert.equal(backfilled.session.turns, turnsAfterInflated);
+
+      // Re-syncing the same completed turn is now a no-op
+      const noOp = store.recordExternalTurns('sess_backfill', [
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '完整的电池充电设计方案如下。' },
+      ]);
+      assert.equal(noOp.delta.length, 0);
+
+      // A subsequent brand-new manual turn at index 1 (< inflated synced_external_count 4) is still picked up cleanly
+      const nextManual = store.recordExternalTurns('sess_backfill', [
+        { prompt: '看看我们的电池充电部分应该怎么做', reply: '完整的电池充电设计方案如下。' },
+        { prompt: '那 NTC 采样电阻选多大？', reply: '建议 10kΩ 1% 精度。' },
+      ]);
+      assert.deepEqual(nextManual.delta, [
+        { prompt: '那 NTC 采样电阻选多大？', reply: '建议 10kΩ 1% 精度。' },
+      ]);
+      assert.equal(nextManual.session.turns, turnsAfterInflated + 1);
+    } finally {
+      store.close();
+    }
+  }
+
+  // 2) ACP /sync returns a clear in-progress notice without emitting an empty card when Gemini Web is still thinking
+  {
+    const wsDir = mkdtempSync(join(tmpdir(), 'gwa-sync-inprog-'));
+    const store = new TaskStore({ dbPath: ':memory:' });
+    const token = 's'.repeat(64);
+    const targetUrl = ['https:', '', 'gemini.google.com', 'app', 'conv_sync_inprog'].join('/');
+
+    let syncResponse = {
+      ok: true,
+      windowTitle: 'Battery Charging Review',
+      turns: [],
+      inProgress: true,
+      pendingPrompt: '看看我们的电池充电部分应该怎么做',
+    };
+
+    const wsHub = new EventEmitter();
+    wsHub.attach = () => {};
+    wsHub.close = () => {};
+    wsHub.isOnline = () => true;
+    wsHub.status = () => ({ online: true });
+    wsHub.request = async (command) => {
+      if (command === 'SYNC_CONVERSATION') return syncResponse;
+      return {};
+    };
+
+    const daemon = createDaemonServer({ token, store, wsHub });
+    const endpoint = await listenWithSandboxFallback(daemon);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const servePromise = serveAcp({
+      input,
+      output,
+      backend: createDaemonBackend({ url: endpoint.url, token, fetchImpl: endpoint.fetchImpl }),
+    });
+    const peer = createAcpPeer(input, output);
+
+    try {
+      await peer.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      const created = await peer.call('session/new', { cwd: wsDir });
+      const sid = created.result.sessionId;
+      store.upsertSession({ sessionId: sid, cwd: wsDir });
+      store.recordSessionSubmission(sid, {
+        taskId: 'task_sync_anchor',
+        marker: 'gwa:556677889900',
+        conversationUrl: targetUrl,
+        windowTitle: 'Battery Charging Review',
+      });
+      await peer.call('session/load', { sessionId: sid, cwd: wsDir });
+
+      peer.notifications.length = 0;
+      const res1 = await peer.call('session/prompt', {
+        sessionId: sid,
+        prompt: [{ type: 'text', text: '/sync' }],
+      });
+      assert.equal(res1.result.stopReason, 'end_turn');
+      assert.equal(
+        peer.notifications.some((n) => n.update?.sessionUpdate === 'tool_call'),
+        false,
+        'must not emit an empty sync card while Gemini Web is still thinking',
+      );
+      const notice = peer.notifications
+        .filter((n) => n.update?.sessionUpdate === 'agent_message_chunk')
+        .map((n) => n.update.content.text)
+        .join('');
+      assert.match(notice, /思考\/生成中/);
+
+      // Once Gemini finishes, a follow-up /sync imports the real reply cleanly
+      syncResponse = {
+        ok: true,
+        windowTitle: 'Battery Charging Review',
+        turns: [{ prompt: '看看我们的电池充电部分应该怎么做', reply: '完整充电保护方案已生成。' }],
+        inProgress: false,
+        pendingPrompt: '',
+      };
+      peer.notifications.length = 0;
+      const res2 = await peer.call('session/prompt', {
+        sessionId: sid,
+        prompt: [{ type: 'text', text: '/sync' }],
+      });
+      assert.equal(res2.result.stopReason, 'end_turn');
+      const card = peer.notifications.find((n) => n.update?.sessionUpdate === 'tool_call');
+      assert.ok(card);
+      assert.match(card.update.title, /\(1 轮\)/);
+      assert.match(card.update.rawOutput, /完整充电保护方案已生成。/);
+    } finally {
+      peer.close();
+      await servePromise;
+      await endpoint.close();
+      store.close();
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  }
+});
+
