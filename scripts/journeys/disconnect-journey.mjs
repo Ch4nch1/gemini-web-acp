@@ -85,6 +85,20 @@ async function createFixtureEnvironment() {
         ok: true,
         result: { closed: true, tabId: 77 },
       }));
+    } else if (msg.command === 'LIST_MODELS') {
+      extWs.send(JSON.stringify({
+        type: 'RPC_RESULT',
+        id: msg.id,
+        ok: true,
+        result: {
+          ok: true,
+          selected: '日常帮助 — 氦',
+          models: [
+            { label: '日常帮助 — 氦', description: '日常帮助 氦 新', selected: true },
+            { label: '更深入的分析 — Neon', description: '更深入的分析 Neon', selected: false },
+          ],
+        },
+      }));
     }
   };
   await delay(25);

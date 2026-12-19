@@ -841,3 +841,165 @@ test('turnPhaseIdleMs=0 disables the phase watchdog entirely', async () => {
     store.close();
   }
 });
+
+test('Hydrogen request falls back to the live Helium label with a one-shot notice, and probe failures keep the static model', async () => {
+  // 1) Live menu has 氦 but no Hydrogen -> SEND_TURN receives the Helium label, notice emitted once.
+  {
+    let sentModel = null;
+    let turn = null;
+    const f = fixture(async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        sentModel = payload.model;
+        turn = payload;
+        return { accepted: true };
+      }
+      if (command === 'LIST_MODELS') {
+        return {
+          ok: true,
+          selected: 'Neon',
+          models: [
+            { label: '日常帮助 — 氦', description: '日常帮助 氦 新' },
+            { label: '更深入的分析 — Neon', description: '更深入的分析 Neon' },
+          ],
+        };
+      }
+      return {};
+    });
+    try {
+      f.submit('hyd-fallback', { model: 'Hydrogen' });
+      await until(() => Boolean(turn));
+      assert.equal(sentModel, '日常帮助 — 氦');
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turn.turnId, finalText: 'pong' });
+      await until(() => f.store.get('hyd-fallback')?.status === 'completed');
+
+      const notices = (f.coordinator.taskEventHistory.get('hyd-fallback') || [])
+        .filter((e) => e.type === 'thought_delta' && String(e.delta || '').includes('Hydrogen'));
+      assert.equal(notices.length, 1, 'exactly one fallback notice expected');
+      assert.match(String(notices[0].delta), /氦/);
+    } finally {
+      f.store.close();
+    }
+  }
+
+  // 2) Second turn on the same session pair: notice suppressed, fallback still applied.
+  {
+    const turns = [];
+    const f = fixture(async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        turns.push(payload);
+        return { accepted: true };
+      }
+      if (command === 'LIST_MODELS') {
+        return {
+          ok: true,
+          selected: 'Neon',
+          models: [{ label: '日常帮助 — 氦', description: '日常帮助 氦 新' }],
+        };
+      }
+      return {};
+    });
+    try {
+      f.submit('hyd-fb-a', { model: 'Hydrogen' });
+      await until(() => turns.length >= 1);
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turns[0].turnId, finalText: 'a' });
+      await until(() => f.store.get('hyd-fb-a')?.status === 'completed');
+
+      f.submit('hyd-fb-b', { model: 'Hydrogen', continueFromTaskId: 'hyd-fb-a' });
+      await until(() => turns.length >= 2);
+      assert.equal(turns[1].model, '日常帮助 — 氦');
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turns[1].turnId, finalText: 'b' });
+      await until(() => f.store.get('hyd-fb-b')?.status === 'completed');
+
+      const noticesB = (f.coordinator.taskEventHistory.get('hyd-fb-b') || [])
+        .filter((e) => e.type === 'thought_delta' && String(e.delta || '').includes('Hydrogen'));
+      assert.equal(noticesB.length, 0, 'repeat fallback on the same session pair must not re-notify');
+    } finally {
+      f.store.close();
+    }
+  }
+
+  // 3) LIST_MODELS fails (extension offline): the requested model passes through unchanged.
+  {
+    let sentModel = null;
+    let turn = null;
+    const f = fixture(async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        sentModel = payload.model;
+        turn = payload;
+        return { accepted: true };
+      }
+      if (command === 'LIST_MODELS') {
+        throw new Error('extension offline');
+      }
+      return {};
+    });
+    try {
+      f.submit('probe-fail', { model: 'Hydrogen' });
+      await until(() => Boolean(turn));
+      assert.equal(sentModel, 'Hydrogen');
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turn.turnId, finalText: 'ok' });
+      await until(() => f.store.get('probe-fail')?.status === 'completed');
+    } finally {
+      f.store.close();
+    }
+  }
+
+  // 4) Model exists in the live menu: no fallback, no notice.
+  {
+    let sentModel = null;
+    let turn = null;
+    const f = fixture(async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        sentModel = payload.model;
+        turn = payload;
+        return { accepted: true };
+      }
+      if (command === 'LIST_MODELS') {
+        return {
+          ok: true,
+          selected: 'Carbon',
+          models: [{ label: '代码和复杂工作 — Carbon', description: '代码和复杂工作 Carbon' }],
+        };
+      }
+      return {};
+    });
+    try {
+      f.submit('carbon-direct', { model: 'Carbon' });
+      await until(() => Boolean(turn));
+      assert.equal(sentModel, 'Carbon');
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turn.turnId, finalText: 'ok' });
+      await until(() => f.store.get('carbon-direct')?.status === 'completed');
+    } finally {
+      f.store.close();
+    }
+  }
+
+  // 5) TURN_WARNING events from the extension surface as thought deltas on the task.
+  {
+    let turn = null;
+    const f = fixture(async (command, payload) => {
+      if (command === 'SEND_TURN') {
+        turn = payload;
+        return { accepted: true };
+      }
+      return {};
+    });
+    try {
+      f.submit('warn-relay', { model: 'default' });
+      await until(() => Boolean(turn));
+      f.wsHub.emit('event', {
+        type: 'TURN_WARNING',
+        turnId: turn.turnId,
+        code: 'MODEL_NOT_SWITCHED',
+        detail: 'Model "X" could not be selected (model_not_found).',
+      });
+      f.wsHub.emit('event', { type: 'TURN_DONE', turnId: turn.turnId, finalText: 'ok' });
+      await until(() => f.store.get('warn-relay')?.status === 'completed');
+      const warns = (f.coordinator.taskEventHistory.get('warn-relay') || [])
+        .filter((e) => e.type === 'thought_delta' && String(e.delta || '').includes('model_not_found'));
+      assert.equal(warns.length, 1);
+    } finally {
+      f.store.close();
+    }
+  }
+});

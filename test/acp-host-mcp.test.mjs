@@ -1841,10 +1841,14 @@ test('/models slash command refreshes options without clobbering an explicitly c
     const cfgUpdates = peer.lines
       .filter((m) => m.method === 'session/update' && m.params.update.sessionUpdate === 'config_option_update')
       .map((m) => m.params.update.configOptions.find((o) => o.id === 'model'));
-    assert.equal(cfgUpdates.length, 1);
-    assert.equal(cfgUpdates[0].currentValue, 'Hydrogen');
-    assert.ok(cfgUpdates[0].options.some((o) => o.value === 'Hydrogen'));
-    assert.ok(cfgUpdates[0].options.some((o) => o.value === '日常帮助 — 4 Hydrogen'));
+    // First update: session/new async probe merge; second: the /models refresh.
+    assert.ok(cfgUpdates.length >= 1, 'at least one merged config_option_update expected');
+    const modelsRefresh = cfgUpdates[cfgUpdates.length - 1];
+    assert.equal(modelsRefresh.currentValue, 'Hydrogen');
+    // Merged catalog: the live Hydrogen label maps onto the static anchor, so
+    // the host-facing value stays 'Hydrogen' while the live label is the name.
+    assert.ok(modelsRefresh.options.some((o) => o.value === 'Hydrogen'));
+    assert.ok(modelsRefresh.options.some((o) => o.name === '日常帮助 — 4 Hydrogen'));
 
     peer.send({
       jsonrpc: '2.0',
@@ -1856,6 +1860,89 @@ test('/models slash command refreshes options without clobbering an explicitly c
     assert.equal(turn1Res.result.stopReason, 'end_turn');
     assert.equal(submittedTasks.length, 1);
     assert.equal(submittedTasks[0].model, 'Hydrogen');
+  } finally {
+    inRl.close();
+    peer.close();
+    input.end();
+  }
+});
+
+test('session/new probes the live model menu asynchronously, merges static anchors with live labels, and preserves anchor order around live-only interpolations', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+  let listModelsCalls = 0;
+  const backend = {
+    probeModelsOnNewSession: true,
+    async createSession() { return { ok: true }; },
+    async updateSession() {},
+    async closeSession() {},
+    async getSession() { return null; },
+    async listModels(_mode, probeSid) {
+      listModelsCalls += 1;
+      return {
+        ok: true,
+        probeSid,
+        selected: 'Neon',
+        models: [
+          { label: '日常帮助 — 氦', description: '日常帮助 氦 新', selected: false },
+          { label: '更深入的分析 — Neon', description: '更深入的分析 Neon', selected: true },
+          { label: '新上线 — 5 Ultra', description: 'Brand new tier', selected: false },
+          { label: '代码和复杂工作 — Carbon', description: '代码和复杂工作 Carbon', selected: false },
+        ],
+      };
+    },
+    async submitTask() { return { taskId: 'x' }; },
+    async cancelTask() {},
+    async answerToolPermission() { return { ok: true }; },
+    async *streamTaskEvents() {
+      yield { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'READY' } };
+    },
+  };
+
+  const handle = createAcpHandler({
+    backend,
+    write: (msg) => output.write(`${JSON.stringify(msg)}\n`),
+  });
+  const inRl = pump(handle, input);
+
+  try {
+    peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await peer.next((m) => m.id === 1);
+
+    peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp' } });
+    const created = await peer.next((m) => m.id === 2);
+    const sessionId = created.result.sessionId;
+    // Initial config options must arrive synchronously from the static skeleton.
+    const initialModelOpt = created.result.configOptions.find((o) => o.id === 'model');
+    assert.ok(initialModelOpt.options.some((o) => o.value === 'Helium'));
+    assert.ok(initialModelOpt.options.some((o) => o.value === 'Hydrogen'));
+
+    // The async probe pushes a merged config_option_update without any prompt.
+    const cfgUpdate = await peer.next((m) => (
+      m.method === 'session/update'
+      && m.params.update.sessionUpdate === 'config_option_update'
+    ));
+    const modelOpt = cfgUpdate.params.update.configOptions.find((o) => o.id === 'model');
+    const values = modelOpt.options.map((o) => o.value);
+    assert.equal(values[0], 'default');
+    // Live labels take over names while host-facing values stay static anchors.
+    const helium = modelOpt.options.find((o) => o.value === 'Helium');
+    assert.equal(helium.name, '日常帮助 — 氦');
+    const neon = modelOpt.options.find((o) => o.value === 'Neon');
+    assert.equal(neon.name, '更深入的分析 — Neon');
+    // Live-only '新上线 — 5 Ultra' interpolates between its live-menu neighbors Neon and Carbon.
+    assert.ok(values.indexOf('新上线 — 5 Ultra') > values.indexOf('Neon'));
+    assert.ok(values.indexOf('新上线 — 5 Ultra') < values.indexOf('Carbon'));
+    // Static anchors absent from the live menu (Hydrogen, Pro) are dropped.
+    assert.ok(!values.includes('Hydrogen'));
+    assert.ok(!values.includes('Pro'));
+    assert.equal(listModelsCalls, 1);
+
+    peer.send({ jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId, configId: 'model', value: 'Helium' } });
+    const configured = await peer.next((m) => m.id === 3);
+    const modelOptAfter = configured.result.configOptions.find((o) => o.id === 'model');
+    assert.equal(modelOptAfter.currentValue, 'Helium');
   } finally {
     inRl.close();
     peer.close();

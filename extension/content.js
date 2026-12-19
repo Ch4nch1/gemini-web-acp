@@ -700,7 +700,7 @@
     for (const btn of document.querySelectorAll('button')) {
       if (!isCssVisible(btn)) continue;
       const txt = normText(btn.textContent);
-      if (/^(Fast|Thinking|Pro|Flash|2\.5\s*(Pro|Flash)|3\.\d+|4\s*(Hydrogen|Neon|Carbon)|Gemini\s*\d|快速|思考|专业)/i.test(txt) && txt.length <= 48) {
+      if (/^(Fast|Thinking|Pro|Flash|2\.5\s*(Pro|Flash)|3\.\d+|4\s*(Hydrogen|Helium|Neon|Carbon)|Gemini\s*\d|快速|思考|专业|日常|氦|氢|碳|氖)/i.test(txt) && txt.length <= 48) {
         return btn;
       }
     }
@@ -1042,12 +1042,35 @@
       .trim();
   }
 
+  const MODEL_FAMILY_ALIASES = [
+    ['helium', ['helium', '氦']],
+    ['hydrogen', ['hydrogen', '氢']],
+    ['carbon', ['carbon', '碳']],
+    ['neon', ['neon', '氖']],
+    ['flash', ['flash', '闪电']],
+    ['pro', ['pro', '专业']],
+  ];
+  const FAMILY_ALIAS_RE_CACHE = new Map();
+
+  function familyAliasRegex(alias) {
+    let re = FAMILY_ALIAS_RE_CACHE.get(alias);
+    if (!re) {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(`(?:^|[\\s—–·,，、(-])(?:gemini\\s+)?(?:\\d+(?:\\.\\d+)*\\s+)?${escaped}(?:$|[\\s—–·,，、)-])`, 'i');
+      FAMILY_ALIAS_RE_CACHE.set(alias, re);
+    }
+    return re;
+  }
+
   function canonicalModelFamily(raw) {
     const cleaned = stripModelDecoration(raw);
     if (!cleaned) return '';
-    for (const family of ['carbon', 'neon', 'hydrogen', 'flash', 'pro']) {
-      const re = new RegExp(`(?:^|[\\s—–·,，、(-])(?:gemini\\s+)?(?:\\d+(?:\\.\\d+)*\\s+)?${family}(?:$|[\\s—–·,，、)-])`, 'i');
-      if (re.test(cleaned)) return family;
+    const lower = cleaned.toLowerCase();
+    for (const [family, aliases] of MODEL_FAMILY_ALIASES) {
+      for (const alias of aliases) {
+        const needle = alias.toLowerCase();
+        if (familyAliasRegex(alias).test(cleaned) || lower.includes(needle)) return family;
+      }
     }
     if (/(?:^|[\s—–·,，、(-])(?:auto|自动)(?:$|[\s—–·,，、)-])/i.test(cleaned)) return 'auto';
     return '';
@@ -2340,7 +2363,22 @@
       }
 
       if ((model && model !== 'default') || thinkingLevel) {
-        await switchModelIfNeeded(model, thinkingLevel);
+        // Model-switch outcome is surfaced to the user as a leading note in the
+        // prompt itself (daemon prepends it); a missing model no longer fails
+        // silently -- the requested model label travels with the turn.
+        const modelOutcome = await switchModelIfNeeded(model, thinkingLevel);
+        if (modelOutcome && modelOutcome.ok === false && !state.cancelled) {
+          const reason = modelOutcome.reason || 'model_switch_failed';
+          const available = Array.isArray(modelOutcome.availableModels) && modelOutcome.availableModels.length > 0
+            ? modelOutcome.availableModels.join(', ')
+            : 'unknown';
+          emitEvent({
+            type: 'TURN_WARNING',
+            turnId,
+            code: 'MODEL_NOT_SWITCHED',
+            detail: `Model "${model}" could not be selected (${reason}). Continuing with ${modelOutcome.activeModel || 'current model'}. Available: ${available}`,
+          });
+        }
       }
       if (state.cancelled) return;
 

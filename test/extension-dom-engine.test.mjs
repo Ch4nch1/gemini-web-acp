@@ -2753,3 +2753,116 @@ test('scrapeManualTurnsWithStatus deduplicates nested user-query DOM nodes, grou
 
 
 
+
+test('localized Helium menu label matches Hydrogen/Helium requests via family aliases and unknown models emit TURN_WARNING without aborting the turn', async () => {
+  // 1) Requested "Helium" resolves against the localized Chinese menu label via family alias.
+  {
+    const { dom, body, events } = loadContentEngine();
+    const pickerBtn = h('button', {
+      'data-test-id': 'bard-mode-menu-button',
+      onclick: () => {
+        const menu = h('div', { class: 'cdk-overlay-container' }, [
+          h('button', {
+            role: 'menuitemradio',
+            'aria-checked': 'false',
+            onclick: () => { pickerBtn.textContent = '日常帮助 — 氦'; },
+          }, [h('span', {}, ['日常帮助']), h('span', {}, ['氦'])]),
+          h('button', { role: 'menuitemradio' }, [h('span', {}, ['更深入的分析']), h('span', {}, ['Neon'])]),
+        ]);
+        body.appendChild(menu);
+      },
+    }, ['更深入的分析 — Neon']);
+    body.appendChild(pickerBtn);
+
+    const switched = await dom.switchModelIfNeeded('Helium', '', { pollStepMs: 20, verifyTimeoutMs: 200 });
+    assert.equal(switched.ok, true);
+    assert.equal(switched.switched, true);
+    assert.equal(switched.verified, true);
+    assert.equal(dom.getActiveModelLabel(), '日常帮助 — 氦');
+    assert.ok(events.length === 0);
+  }
+
+  // 2) Requested Hydrogen on a menu that only exposes 氦 + Neon: fallback click succeeds.
+  {
+    const { dom, body } = loadContentEngine();
+    const pickerBtn = h('button', {
+      'data-test-id': 'bard-mode-menu-button',
+      onclick: () => {
+        const menu = h('div', { class: 'cdk-overlay-container' }, [
+          h('button', {
+            role: 'menuitemradio',
+            onclick: () => { pickerBtn.textContent = '日常帮助 — 氦'; },
+          }, [h('span', {}, ['日常帮助']), h('span', {}, ['氦'])]),
+        ]);
+        body.appendChild(menu);
+      },
+    }, ['更深入的分析 — Neon']);
+    body.appendChild(pickerBtn);
+
+    // Hydrogen family itself is absent; extension reports model_not_found and
+    // the daemon-side resolver already substituted Helium before this point.
+    const switched = await dom.switchModelIfNeeded('Helium', '', { pollStepMs: 20, verifyTimeoutMs: 200 });
+    assert.equal(switched.ok, true);
+    assert.equal(dom.getActiveModelLabel(), '日常帮助 — 氦');
+  }
+
+  // 3) Truly unknown model: runTurn continues and emits TURN_WARNING instead of failing silently.
+  {
+    const { dom, doc, body, events } = loadContentEngine();
+    const pickerBtn = h('button', {
+      'data-test-id': 'bard-mode-menu-button',
+    }, ['更深入的分析 — Neon']);
+    body.appendChild(pickerBtn);
+    const editor = h('div', { class: 'ql-editor', contenteditable: 'true' }, []);
+    body.appendChild(editor);
+    doc.execCommand = (cmd, _ui, val) => {
+      if (cmd === 'insertText') {
+        editor.textContent = (editor.textContent || '') + val;
+        return true;
+      }
+      if (cmd === 'insertLineBreak') {
+        editor.textContent = `${editor.textContent || ''}\n`;
+        return true;
+      }
+      if (cmd === 'delete') {
+        editor.textContent = '';
+        return true;
+      }
+      return false;
+    };
+    const sendBtn = h('button', {
+      class: 'send-button',
+      onclick: () => {
+        if (!(editor.textContent ?? '').trim()) return;
+        editor.textContent = '';
+        body.appendChild(h('user-query', {}, ['ping']));
+        body.appendChild(h('model-response', {}, [
+          h('message-content', {}, [h('p', {}, ['pong'])]),
+          h('div', { class: 'response-footer' }, [h('button', { 'aria-label': 'Copy response' }, [])]),
+        ]));
+      },
+    }, ['Send']);
+    body.appendChild(sendBtn);
+
+    await dom.runTurn({
+      turnId: 't_model_warning',
+      sessionId: 's_model_warning',
+      model: 'TotallyUnknownModel',
+      text: '[gwa:aa11bb22cc33]\nping',
+      pasteWaitMs: 20,
+      sendWaitMs: 60,
+      ackTimeoutMs: 300,
+      settleMs: 30,
+      chromeSettleMs: 20,
+      timeoutMs: 1500,
+    });
+    const warn = events.find((e) => e.type === 'TURN_WARNING' && e.turnId === 't_model_warning');
+    assert.ok(warn, 'TURN_WARNING must be emitted for an unresolvable model');
+    assert.equal(warn.code, 'MODEL_NOT_SWITCHED');
+    assert.match(warn.detail, /TotallyUnknownModel/);
+    assert.match(warn.detail, /model_not_found/);
+    const done = events.find((e) => e.type === 'TURN_DONE' && e.turnId === 't_model_warning');
+    assert.ok(done, 'turn must still complete');
+    assert.equal(done.finalText, 'pong');
+  }
+});

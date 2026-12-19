@@ -10,6 +10,7 @@ import {
   computeSessionPermissionGrantKey,
   isAgenticMode,
 } from './harness.mjs';
+import { mergeModelCatalog } from './model-catalog.mjs';
 import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
@@ -32,7 +33,8 @@ export const SUPPORTED_MODELS = Object.freeze([
   { value: 'default', name: 'Current Gemini Web Model', description: 'Keep the model currently active in the session tab.' },
   { value: 'Carbon', name: 'Gemini 4 Carbon', description: 'Coding and complex reasoning.' },
   { value: 'Neon', name: 'Gemini 4 Neon', description: 'Deeper multi-step analysis.' },
-  { value: 'Hydrogen', name: 'Gemini 4 Hydrogen', description: 'Fast everyday tasks.' },
+  { value: 'Helium', name: 'Gemini 4 Helium', description: 'Fast everyday tasks.' },
+  { value: 'Hydrogen', name: 'Gemini 4 Hydrogen (legacy)', description: 'Fast everyday tasks. Retired by Gemini Web; requests fall back to Helium.' },
   { value: 'Pro', name: 'Gemini Pro', description: 'Pro reasoning tier.' },
 ]);
 
@@ -319,6 +321,8 @@ export function createDaemonBackend({
     answerUserElicitation: (taskId, payload) =>
       request('POST', `/internal/task/${encodeURIComponent(taskId)}/elicitation`, payload),
     streamTaskEvents,
+    // Real daemon backend: opt in to the session/new live model probe.
+    probeModelsOnNewSession: true,
   };
 }
 
@@ -910,14 +914,8 @@ export function createAcpHandler({
       const live = await backend.listModels?.(session.mode, probeSid, signal);
       const discovered = Array.isArray(live?.models) ? live.models : [];
       if (discovered.length > 0) {
-        const nextModels = [
-          SUPPORTED_MODELS[0],
-          ...discovered.map((m) => ({
-            value: m.label,
-            name: m.label,
-            description: m.selected ? 'Currently active in Gemini Web' : 'Unlocked in Gemini Web',
-          })),
-        ];
+        const merged = mergeModelCatalog(SUPPORTED_MODELS, discovered, { currentModel: session.model });
+        const nextModels = merged;
         if (
           (!session.model || session.model === 'default')
           && probeSid !== null
@@ -1070,6 +1068,28 @@ export function createAcpHandler({
           configOptions: buildConfigOptions(state),
         });
         announceCommandsAsync(sessionId);
+        // Best-effort live model menu refresh, gated on an explicit backend
+        // capability so side-effect-free hosts (discovery probes, contract
+        // tests) keep zero backend calls during session setup.
+        if (backend.probeModelsOnNewSession === true) {
+          queueMicrotask(() => {
+            void (async () => {
+              try {
+                const live = await backend.listModels?.(state.mode, undefined, undefined);
+                const discovered = Array.isArray(live?.models) ? live.models : [];
+                if (!sessions.has(sessionId) || discovered.length === 0) return;
+                const liveSession = sessions.get(sessionId);
+                liveSession.availableModels = mergeModelCatalog(SUPPORTED_MODELS, discovered, {
+                  currentModel: liveSession.model,
+                });
+                sendNotification(sessionId, {
+                  sessionUpdate: 'config_option_update',
+                  configOptions: buildConfigOptions(liveSession),
+                });
+              } catch {}
+            })();
+          });
+        }
         return;
       }
 

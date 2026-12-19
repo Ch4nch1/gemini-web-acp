@@ -97,6 +97,7 @@ import {
   slimInitialHostEnvelope,
   splitTasksForCompaction,
 } from './harness.mjs';
+import { resolveModelWithFallback } from './model-catalog.mjs';
 import { SessionMcpRegistry } from './mcp-stdio.mjs';
 import { TERMINAL_STATUSES, TaskStore } from './store.mjs';
 import {
@@ -268,6 +269,9 @@ export class WebTaskCoordinator {
     this.taskEventHistory = new Map();
     this.pumping = false;
     this.idleWaiters = [];
+    // Live model menu probe cache for Helium/Hydrogen fallback resolution.
+    this.modelProbeCache = { at: 0, models: null, inFlight: null };
+    this.modelFallbackNotices = new Map(); // `${sessionId}:${from}->${to}` -> true
 
     this.wsHub.getPreferences = () => this.getPreferences();
     this.wsHub.on('hello_preferences', (incoming) => {
@@ -497,6 +501,24 @@ export class WebTaskCoordinator {
 
   #onExtensionEvent(evt) {
     if (!isPlainObject(evt)) return;
+
+    if (evt.type === 'TURN_WARNING' && evt.turnId) {
+      const waiter = this.turnWaiters.get(evt.turnId);
+      if (waiter) {
+        this.emitTaskEvent(waiter.taskId, {
+          type: 'thought_delta',
+          delta: `\n[${String(evt.detail || 'Model switch warning').slice(0, 300)}]\n`,
+        });
+        this.log({
+          event: 'extension_turn_warning',
+          taskId: waiter.taskId,
+          sessionId: waiter.sessionId,
+          code: evt.code || null,
+          detail: String(evt.detail || '').slice(0, 300),
+        });
+      }
+      return;
+    }
 
     if (evt.type === 'TAB_URL_MIGRATED' && evt.sessionId && evt.conversationUrl) {
       const waiter = evt.turnId ? this.turnWaiters.get(evt.turnId) : null;
@@ -860,6 +882,63 @@ export class WebTaskCoordinator {
     });
   }
 
+  static MODEL_PROBE_TTL_MS = 5 * 60_000;
+  static MODEL_PROBE_TIMEOUT_MS = 6_000;
+
+  /**
+   * Best-effort cached probe of the live unlocked model menu. Never throws
+   * and never stalls the turn: bounded by a short timeout, and on failure
+   * returns null so callers keep the static model table behavior.
+   */
+  async #probeLiveModelsCached() {
+    const now = this.now();
+    if (this.modelProbeCache.models && now - this.modelProbeCache.at < WebTaskCoordinator.MODEL_PROBE_TTL_MS) {
+      return this.modelProbeCache.models;
+    }
+    if (!this.modelProbeCache.inFlight) {
+      this.modelProbeCache.inFlight = this.listModels({ sessionId: null, mode: 'task' })
+        .then((res) => {
+          const models = Array.isArray(res?.models) ? res.models : [];
+          this.modelProbeCache.models = models;
+          this.modelProbeCache.at = this.now();
+          return models;
+        })
+        .catch(() => null)
+        .finally(() => {
+          this.modelProbeCache.inFlight = null;
+        });
+    }
+    return Promise.race([
+      this.modelProbeCache.inFlight,
+      sleep(WebTaskCoordinator.MODEL_PROBE_TIMEOUT_MS).then(() => null),
+    ]);
+  }
+
+  /**
+   * Resolve a requested model against the live menu with Helium<->Hydrogen
+   * fallback. Returns `{ model, notice }` where notice is a user-facing
+   * fallback message (emitted at most once per session per pair) or null.
+   */
+  async #resolveModelForTurn({ sessionId, requestedModel }) {
+    const requested = String(requestedModel || 'default').trim() || 'default';
+    if (requested === 'default') return { model: requested, notice: null };
+    const liveModels = await this.#probeLiveModelsCached();
+    if (!Array.isArray(liveModels) || liveModels.length === 0) {
+      return { model: requested, notice: null };
+    }
+    const resolved = resolveModelWithFallback(requested, liveModels);
+    if (!resolved.note || !resolved.fallbackFrom) {
+      return { model: resolved.model, notice: null };
+    }
+    const noticeKey = `${sessionId || '__none__'}:${resolved.fallbackFrom}->${resolved.model}`;
+    let notice = null;
+    if (!this.modelFallbackNotices.has(noticeKey)) {
+      this.modelFallbackNotices.set(noticeKey, true);
+      notice = resolved.note;
+    }
+    return { model: resolved.model, notice };
+  }
+
   async readQuota() {
     await this.#ensureExtensionOnline();
     return this.wsHub.request('READ_QUOTA', {});
@@ -1039,7 +1118,9 @@ export class WebTaskCoordinator {
           conversationUrl: null,
           newChat: true,
           mode: 'chat',
-          model: 'Hydrogen',
+          model: await this.#resolveModelForTurn({ sessionId: null, requestedModel: 'Helium' })
+            .then((r) => r.model)
+            .catch(() => 'Helium'),
           stripToolBlocks: false,
           timeoutMs: Math.min(45_000, this.timeoutMs),
           onCleanDelta: () => {},
@@ -1555,6 +1636,33 @@ export class WebTaskCoordinator {
         ? `${seededTabContext}\n\n[Current User Prompt]\n${normalizedTurnPrompt}`
         : normalizedTurnPrompt;
       let outboundPrompt = promptWithMarker(effectiveUserPrompt, initialTask.marker);
+
+      // Helium/Hydrogen fallback: resolve the requested model against the live
+      // Gemini Web menu once per turn; emit a one-shot user notice on fallback.
+      let turnModel = initialTask.model || session?.model || 'default';
+      if (turnModel !== 'default') {
+        try {
+          const resolvedTurnModel = await this.#resolveModelForTurn({ sessionId, requestedModel: turnModel });
+          if (resolvedTurnModel.notice) {
+            outboundPrompt = promptWithMarker(
+              `[System] ${resolvedTurnModel.notice}\n\n${effectiveUserPrompt}`,
+              initialTask.marker,
+            );
+            this.emitTaskEvent(taskId, {
+              type: 'thought_delta',
+              delta: `\n[${resolvedTurnModel.notice}]\n`,
+            });
+            this.log({
+              event: 'model_fallback_applied',
+              taskId,
+              sessionId,
+              requested: initialTask.model || session?.model || 'default',
+              resolved: resolvedTurnModel.model,
+            });
+          }
+          turnModel = resolvedTurnModel.model;
+        } catch {}
+      }
       let loopbackToolsEnabled = false;
       let useBuiltinWorkspaceTools = false;
       let loopbackTools = [];
@@ -1796,7 +1904,7 @@ export class WebTaskCoordinator {
             conversationUrl: activeConvUrl,
             newChat: stepNewChat,
             mode: initialTask.mode,
-            model: initialTask.model || session?.model || 'default',
+            model: turnModel,
             chipAppName: (!isFollowUp && reactStep === 0 && transport === 'native') ? this.nativeChipAppName : '',
             stripToolBlocks: loopbackToolsEnabled,
             toolNonce,
