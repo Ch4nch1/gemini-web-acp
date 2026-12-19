@@ -272,8 +272,8 @@ launchctl bootout gui/$UID/com.local.gemini-web-acp.daemon     # 彻底停用并
 | `GEMINI_WEB_ACP_TOOL_TRANSPORT` | `auto` | 工具传输模式：`auto`（自动切换）/ `loopback` / `native` / `none` |
 | `GEMINI_WEB_ACP_NATIVE_MCP_PORT` | `18770` | 物理隔离的 OAuth 2.1 Streamable HTTP `/mcp` 网关端口 |
 | `GEMINI_WEB_ACP_NATIVE_CHIP` | `Gemini Web Acp Native Mcp` | `native` 模式下首轮自动激活的 Cloud MCP `@` 应用名 |
-| `GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS` | 空（关闭） | 设为 `yolo` 时无活跃 ACP turn 也放行工作区内改写类工具调用（Funnel 开启时仍一律拦截；等于放开提示注入执行面，仅建议纯本机使用） |
-| `GEMINI_WEB_ACP_STANDBY_GRANTS_FILE` | `<state>/native-mcp-standby-grants.json` | 网关待命授权存储：turn 内 "Allow for session" 批准的精确命令指纹落盘（0600，7 天 TTL），turn 外精确命中才放行 |
+| `GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS` | 空（关闭） | 设为 `yolo` 时无活跃 ACP turn 也放行工作区内改写类工具调用（仅 Funnel 关闭时生效；等于放开提示注入执行面，仅建议纯本机使用） |
+| `GEMINI_WEB_ACP_STANDBY_GRANTS_FILE` | `<state>/native-mcp-standby-grants.json` | 网关待命授权存储：turn 内 "Allow for session" 批准的精确命令指纹落盘（0600，7 天 TTL），turn 外精确命中即放行（Funnel 开启时同样有效——公网调用方就是 Gemini 服务器本身） |
 | `GEMINI_WEB_ACP_PUBLIC_MCP_URL` | 空（自动读 Funnel） | 自定义公网 HTTPS `/mcp` 端点（Cloudflare Tunnel 等反代） |
 | `GEMINI_WEB_ACP_DIR` | `<install>/runtime-data` | SQLite 台账、令牌与受管浏览器 Profile 存储根目录 |
 | `GEMINI_WEB_ACP_MAX_REACT_STEPS` | `16` | 单轮最大本地工具往返步数（`0` 表示不限步数；触顶自动执行无工具最终汇总步） |

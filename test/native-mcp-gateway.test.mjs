@@ -533,23 +533,36 @@ test('Native MCP Gateway turnless mutations: standby grant admits exact fingerpr
     assert.equal(unapproved.result.isError, true);
     assert.match(unapproved.result.content[0].text, /No standby authorization matches/);
 
-    // 4. Funnel active -> even the exact standby grant is refused (public-tunnel safety)
+    // 4. Funnel active -> exact standby grant STILL admitted (fingerprint whitelist is
+    //    funnel-exempt: the caller is the real Gemini server), but a non-fingerprintable
+    //    call is refused with the funnel wording.
     await gw.close();
     gw = makeGateway({ tunnelActive: () => true });
     const sid4 = await init(gw);
-    const funnelBlocked = await call(gw, sid4, 5, 'run_shell', { command: 'git status -sb' });
+    const funnelGrantHit = await call(gw, sid4, 5, 'run_shell', { command: 'git status -sb' });
+    assert.equal(funnelGrantHit.result.isError, false, `standby grant must stay funnel-exempt: ${JSON.stringify(funnelGrantHit).slice(0, 300)}`);
+    assert.match(funnelGrantHit.result.content[0].text, /Standby Grant admitted/);
+    const funnelBlocked = await call(gw, sid4, 9, 'run_shell', { command: 'echo not-fingerprintable && true' });
     assert.equal(funnelBlocked.result.isError, true);
     assert.match(funnelBlocked.result.content[0].text, /Tailscale funnel is active/);
 
-    // 5. Yolo killswitch: confined mutation admitted without any grant; sandbox escape via
-    //    args.cwd outside the daemon cwd is still refused by the builtin sandbox.
+    // 5. Yolo killswitch with funnel ON -> blocked (yolo over a public tunnel would hand
+    //    a stolen token arbitrary confined execution); sandbox escape also still refused.
+    await gw.close();
+    gw = makeGateway({ env: { GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS: 'yolo' }, tunnelActive: () => true });
+    const sid5 = await init(gw);
+    const yoloFunnelBlocked = await call(gw, sid5, 6, 'run_shell', { command: 'echo yolo-ok' });
+    assert.equal(yoloFunnelBlocked.result.isError, true);
+    assert.match(yoloFunnelBlocked.result.content[0].text, /Tailscale funnel is active/);
+
+    // 5b. Yolo killswitch with funnel OFF -> confined mutation admitted without any grant.
     await gw.close();
     gw = makeGateway({ env: { GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS: 'yolo' } });
-    const sid5 = await init(gw);
-    const yoloRun = await call(gw, sid5, 6, 'run_shell', { command: 'echo yolo-ok' });
+    const sid5b = await init(gw);
+    const yoloRun = await call(gw, sid5b, 6, 'run_shell', { command: 'echo yolo-ok' });
     assert.equal(yoloRun.result.isError, false, `yolo echo expected to run: ${JSON.stringify(yoloRun).slice(0, 300)}`);
     assert.match(yoloRun.result.content[0].text, /Standby Grant admitted/);
-    const yoloEscape = await call(gw, sid5, 7, 'run_shell', { command: 'cat /etc/hostname', cwd: '/etc' });
+    const yoloEscape = await call(gw, sid5b, 7, 'run_shell', { command: 'cat /etc/hostname', cwd: '/etc' });
     assert.equal(yoloEscape.result.isError, true, 'yolo must not widen the workspace sandbox');
 
     // 6. No grants file configured -> fail-closed even for a fingerprintable command

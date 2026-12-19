@@ -322,38 +322,17 @@ export function createNativeMcpGateway({
     ? resolve(standbyGrantsFile.trim())
     : '';
 
-  // Turnless mutation admission. Fail-closed order: (1) the explicit yolo killswitch,
-  // (2) an exact standby grant fingerprint persisted from an in-turn "Allow for session"
-  // choice. The funnel gate wraps both: while the Tailscale funnel is active, a stolen
-  // remote OAuth token must never mutate the machine, so standby admits nothing.
+  // Turnless mutation admission. Fail-closed order: (1) an exact standby grant fingerprint
+  // persisted from an in-turn "Allow for session" choice — funnel-exempt because the
+  // public-tunnel caller IS the real Gemini server and the fingerprint bounds it to
+  // commands a human pre-approved; (2) the explicit yolo killswitch — funnel-gated so a
+  // stolen remote token never gets arbitrary confined execution. Everything else fails
+  // closed with wording that names the active reason.
   async function admitTurnlessMutation({ name, args, cwd, roots, mcpMeta }) {
     const funnelOn = typeof tunnelActive === 'function'
       ? Boolean(await tunnelActive())
       : false;
     const yolo = standbyYoloMode(env);
-
-    // Yolo killswitch: confined mutation, no funnel. Compute the same descriptor the
-    // in-turn path uses so the caller's execution branch stays uniform.
-    if (yolo && !funnelOn) {
-      const desc = describeToolCall({
-        name,
-        args,
-        cwd,
-        mcpServer: mcpMeta?.server || null,
-        mcpTool: mcpMeta?.tool || null,
-        readOnly: false,
-        openWorldHint: mcpMeta?.openWorldHint === true,
-      });
-      return { allowed: true, reason: 'yolo', desc };
-    }
-
-    if (funnelOn) {
-      return {
-        allowed: false,
-        reason: 'funnel',
-        text: `[No Active ACP Turn] Mutating tool "${name}" is blocked while the Tailscale funnel is active (no standby authorization over a public tunnel). Start an ACP turn in your host, or use read-only inspection tools.`,
-      };
-    }
 
     const desc = describeToolCall({
       name,
@@ -372,6 +351,31 @@ export function createNativeMcpGateway({
       { source: mcpMeta ? 'host_mcp' : 'native_mcp', name, kind: desc.kind, args, _meta: desc._meta, locations: desc.locations },
       { cwd, roots, strict: strictPermissionGrants },
     );
+
+    if (grantKey && resolvedStandbyGrantsFile) {
+      const grants = loadStandbyGrants(resolvedStandbyGrantsFile, { nowMs: now() });
+      const callPath = Array.isArray(desc.locations) && desc.locations.length > 0 && typeof desc.locations[0]?.path === 'string'
+        ? desc.locations[0].path
+        : cwd;
+      const hit = findMatchingStandbyGrant(grants, grantKey, { callPath, nowMs: now() });
+      if (hit) {
+        log(`standby grant admitted ${name} (${grantKey})`);
+        return { allowed: true, reason: 'standby', desc, grantKey };
+      }
+    }
+
+    if (yolo && !funnelOn) {
+      return { allowed: true, reason: 'yolo', desc };
+    }
+
+    if (funnelOn) {
+      return {
+        allowed: false,
+        reason: 'funnel',
+        text: `[No Active ACP Turn] Mutating tool "${name}" is blocked while the Tailscale funnel is active (only exact pre-approved fingerprints run over the public tunnel). Start an ACP turn in your host, or use read-only inspection tools.`,
+      };
+    }
+
     if (!grantKey) {
       return {
         allowed: false,
@@ -388,20 +392,11 @@ export function createNativeMcpGateway({
       };
     }
 
-    const grants = loadStandbyGrants(resolvedStandbyGrantsFile, { nowMs: now() });
-    const callPath = Array.isArray(desc.locations) && desc.locations.length > 0 && typeof desc.locations[0]?.path === 'string'
-      ? desc.locations[0].path
-      : cwd;
-    const hit = findMatchingStandbyGrant(grants, grantKey, { callPath, nowMs: now() });
-    if (!hit) {
-      return {
-        allowed: false,
-        reason: 'no_match',
-        text: `[No Active ACP Turn] No standby authorization matches "${name}" (${grantKey}). Approve it once inside an ACP turn with "Allow for session" to store the fingerprint, or use read-only inspection tools.`,
-      };
-    }
-    log(`standby grant admitted ${name} (${grantKey})`);
-    return { allowed: true, reason: 'standby', desc, grantKey };
+    return {
+      allowed: false,
+      reason: 'no_match',
+      text: `[No Active ACP Turn] No standby authorization matches "${name}" (${grantKey}). Approve it once inside an ACP turn with "Allow for session" to store the fingerprint, or use read-only inspection tools.`,
+    };
   }
 
   async function buildAdmittedToolsForContext(turn) {
