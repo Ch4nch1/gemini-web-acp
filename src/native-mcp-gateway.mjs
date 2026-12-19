@@ -376,22 +376,22 @@ export function createNativeMcpGateway({
       : null;
     const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
 
+    if (!turn && !readOnly) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[No Active ACP Turn] Mutating tool "${name}" requires an active native-transport ACP turn (host approval unavailable). Start or resume the ACP session, or use read-only inspection tools.`,
+        }],
+      };
+    }
+
     if (mode === 'plan' && !readOnly) {
       return {
         isError: true,
         content: [{
           type: 'text',
           text: `[Plan Mode Read-Only Gate] Tool "${name}" is blocked in plan mode. Use read-only inspection tools only.`,
-        }],
-      };
-    }
-
-    if (!turn && !readOnly) {
-      return {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[Permission denied] Mutating tool "${name}" requires an active ACP session turn with host approval.`,
         }],
       };
     }

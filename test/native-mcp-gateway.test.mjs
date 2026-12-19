@@ -366,6 +366,100 @@ test('Native MCP Gateway Streamable HTTP /mcp shares Auto-Bootstrap, plan-mode g
   }
 });
 
+test('Native MCP Gateway distinguishes no-active-turn from plan mode and lets read-only tools pass turnless', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'gwa-nmcp-no-turn-'));
+  writeFileSync(join(wsDir, 'hello.txt'), 'hello turnless\n');
+
+  const secret = 'test_native_mcp_secret_0fedcba9876543210';
+  const permissionPrompts = [];
+  let allowMutations = false;
+
+  const gw = createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    requestToolPermission: async (_taskId, req) => {
+      permissionPrompts.push({ name: req.name, kind: req.kind });
+      return allowMutations;
+    },
+  });
+
+  const initRes = await gw.fetch(gwUrl('/mcp'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: NATIVE_MCP_PROTOCOL_VERSION, capabilities: {} },
+    }),
+  });
+  assert.equal(initRes.status, 200);
+  const mcpSid = initRes.headers.get('mcp-session-id');
+
+  try {
+    // 1. Zero active turns + mutating tool -> explicit No Active Turn message (never claims plan mode)
+    const turnlessBlocked = await (await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}`, 'Mcp-Session-Id': mcpSid, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'edit_project_files', arguments: { operations: [{ op: 'create', path: 'x.txt', content: 'y' }] } },
+      }),
+    })).json();
+    assert.equal(turnlessBlocked.result.isError, true);
+    assert.match(turnlessBlocked.result.content[0].text, /No [Aa]ctive (ACP )?[Tt]urn/);
+    assert.doesNotMatch(turnlessBlocked.result.content[0].text, /Plan Mode/);
+    assert.equal(permissionPrompts.length, 0);
+
+    // 2. Zero active turns + read-only tool -> still allowed (fail-closed only for mutations)
+    // (turnless cwd defaults to process.cwd(), so read a repo-relative fixture instead of the tmp workspace)
+    const turnlessRead = await (await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}`, 'Mcp-Session-Id': mcpSid, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'read_files', arguments: { items: [{ path: 'package.json' }] } },
+      }),
+    })).json();
+    assert.equal(turnlessRead.result.isError, false);
+    assert.match(turnlessRead.result.content[0].text, /"name"/);
+
+    // 3. Active task-mode turn -> no plan-gate wording anywhere; mutation goes through HITL
+    gw.registerActiveTurn({
+      taskId: 'task-live-1',
+      sessionId: 'sess-live-1',
+      cwd: wsDir,
+      roots: [wsDir],
+      mode: 'task',
+      approvalMode: 'default',
+      clientCapabilities: { planUpdates: true },
+      generation: '0:r0',
+    });
+    allowMutations = true;
+    const liveEdit = await (await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}`, 'Mcp-Session-Id': mcpSid, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'edit_project_files', arguments: { operations: [{ op: 'create', path: 'live.txt', content: 'ok' }] } },
+      }),
+    })).json();
+    assert.equal(liveEdit.result.isError, false);
+    assert.doesNotMatch(liveEdit.result.content[0].text, /Plan Mode Read-Only Gate/);
+    assert.equal(permissionPrompts.length, 1);
+  } finally {
+    gw.unregisterActiveTurn('task-live-1');
+    await gw.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
 test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTaskCoordinator switches dynamically', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gwa-auto-mode-'));
   const sqliteFile = join(dir, 'tasks.sqlite');
