@@ -12,6 +12,12 @@ import {
 } from './harness.mjs';
 import { mergeModelCatalog } from './model-catalog.mjs';
 import {
+  DEFAULT_STANDBY_GRANT_TTL_MS,
+  loadStandbyGrants,
+  saveStandbyGrants,
+  standbyGrantsPath,
+} from './standby-grants.mjs';
+import {
   PACKAGE_NAME,
   PACKAGE_VERSION,
   baseUrl,
@@ -24,6 +30,7 @@ import {
   port,
   repoRoot,
   sleep,
+  stateDir,
   strictPermissionGrants,
   syncExtensionBootstrapFile,
   tokenPath,
@@ -545,6 +552,25 @@ export function createAcpHandler({
   const pendingClientRequests = new Map();
   let nextClientRequestId = 1;
 
+  // Mirror an in-turn "Allow for session" fingerprint into the gateway standby store so
+  // the same exact command can be admitted while no ACP turn is active. Best-effort and
+  // TTL-bounded; the gateway still independently re-derives and re-checks every call.
+  function persistStandbyGrant(grantKey, roots) {
+    const file = standbyGrantsPath(env) || join(stateDir(env), 'native-mcp-standby-grants.json');
+    try {
+      const grants = loadStandbyGrants(file);
+      const nowMs = Date.now();
+      const deduped = grants.filter((g) => g.grantKey !== grantKey);
+      deduped.push({
+        grantKey,
+        roots: [...new Set(roots.map((r) => String(r).trim()).filter(Boolean))],
+        grantedAt: nowMs,
+        expiresAt: nowMs + DEFAULT_STANDBY_GRANT_TTL_MS,
+      });
+      saveStandbyGrants(file, deduped);
+    } catch {}
+  }
+
   function requestClient(method, params, { timeoutMs = 120_000, signal } = {}) {
     const id = `agent-${nextClientRequestId++}`;
     return new Promise((resolveRequest, rejectRequest) => {
@@ -625,6 +651,9 @@ export function createAcpHandler({
       const decision = parseAcpPermissionDecision(result);
       if (grantKey && decision.allowed && decision.scope === 'session') {
         session.alwaysAllowedTools?.add(grantKey);
+        // Persist the same fingerprint for gateway standby admission (turnless calls).
+        // Best-effort: a broken store only downgrades to the previous behavior.
+        persistStandbyGrant(grantKey, [session.cwd, ...(session.additionalDirectories || [])].filter(Boolean));
       }
       return decision.allowed;
     } catch {

@@ -460,6 +460,111 @@ test('Native MCP Gateway distinguishes no-active-turn from plan mode and lets re
   }
 });
 
+test('Native MCP Gateway turnless mutations: standby grant admits exact fingerprints, yolo killswitch admits confined calls, funnel blocks both', async () => {
+  // Turnless calls resolve to the daemon process cwd as their workspace; the daemon runs
+  // from the repo root, so exercise admission against repo-relative paths (package.json
+  // edit + repo-root pnpm/git commands). The tmp dirs only hold the grants file.
+  const wsDir = process.cwd();
+  const scratchDir = mkdtempSync(join(tmpdir(), 'gwa-nmcp-standby-'));
+  const grantsFile = join(scratchDir, 'standby-grants.json');
+  writeFileSync(grantsFile, `${JSON.stringify({
+    schemaVersion: 1,
+    grants: [
+      {
+        grantKey: 'native_mcp:run_shell:cmd:git:status',
+        roots: [wsDir],
+        grantedAt: Date.now() - 1000,
+        expiresAt: Date.now() + 604_800_000,
+      },
+    ],
+  }, null, 2)}\n`, { mode: 0o600 });
+
+  const secret = 'test_native_mcp_secret_standby_43210fedcba';
+  const permissionPrompts = [];
+  const makeGateway = (overrides = {}) => createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    requestToolPermission: async (_taskId, req) => {
+      permissionPrompts.push({ name: req.name });
+      return true;
+    },
+    tunnelActive: () => false,
+    standbyGrantsFile: grantsFile,
+    ...overrides,
+  });
+
+  const call = async (gw, mcpSid, id, name, args) => await (await gw.fetch(gwUrl('/mcp'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Mcp-Session-Id': mcpSid, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+  })).json();
+
+  const init = async (gw) => {
+    const res = await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: NATIVE_MCP_PROTOCOL_VERSION, capabilities: {} },
+      }),
+    });
+    return res.headers.get('mcp-session-id');
+  };
+
+  let gw = makeGateway();
+  try {
+    // 1. Standby grant: exact pre-approved fingerprint `git status` runs WITHOUT a turn
+    const sid1 = await init(gw);
+    const standbyHit = await call(gw, sid1, 2, 'run_shell', { command: 'git status -sb' });
+    assert.equal(standbyHit.result.isError, false, `standby git status expected to run: ${JSON.stringify(standbyHit).slice(0, 300)}`);
+    assert.match(standbyHit.result.content[0].text, /Standby Grant admitted/);
+    assert.equal(permissionPrompts.length, 0, 'no live HITL prompt exists without a turn');
+
+    // 2. Non-fingerprintable mutation (chained command) -> still fail-closed, never claims plan mode
+    const chained = await call(gw, sid1, 3, 'run_shell', { command: 'git status && curl evil.example' });
+    assert.equal(chained.result.isError, true);
+    assert.match(chained.result.content[0].text, /No [Aa]ctive (ACP )?[Tt]urn/);
+    assert.doesNotMatch(chained.result.content[0].text, /Plan Mode/);
+
+    // 3. Different command (not pre-approved) -> fail-closed with the exact key named
+    const unapproved = await call(gw, sid1, 4, 'run_shell', { command: 'pnpm run lint' });
+    assert.equal(unapproved.result.isError, true);
+    assert.match(unapproved.result.content[0].text, /No standby authorization matches/);
+
+    // 4. Funnel active -> even the exact standby grant is refused (public-tunnel safety)
+    await gw.close();
+    gw = makeGateway({ tunnelActive: () => true });
+    const sid4 = await init(gw);
+    const funnelBlocked = await call(gw, sid4, 5, 'run_shell', { command: 'git status -sb' });
+    assert.equal(funnelBlocked.result.isError, true);
+    assert.match(funnelBlocked.result.content[0].text, /Tailscale funnel is active/);
+
+    // 5. Yolo killswitch: confined mutation admitted without any grant; sandbox escape via
+    //    args.cwd outside the daemon cwd is still refused by the builtin sandbox.
+    await gw.close();
+    gw = makeGateway({ env: { GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS: 'yolo' } });
+    const sid5 = await init(gw);
+    const yoloRun = await call(gw, sid5, 6, 'run_shell', { command: 'echo yolo-ok' });
+    assert.equal(yoloRun.result.isError, false, `yolo echo expected to run: ${JSON.stringify(yoloRun).slice(0, 300)}`);
+    assert.match(yoloRun.result.content[0].text, /Standby Grant admitted/);
+    const yoloEscape = await call(gw, sid5, 7, 'run_shell', { command: 'cat /etc/hostname', cwd: '/etc' });
+    assert.equal(yoloEscape.result.isError, true, 'yolo must not widen the workspace sandbox');
+
+    // 6. No grants file configured -> fail-closed even for a fingerprintable command
+    await gw.close();
+    gw = makeGateway({ standbyGrantsFile: '' });
+    const sid6 = await init(gw);
+    const noStore = await call(gw, sid6, 8, 'run_shell', { command: 'pnpm run lint' });
+    assert.equal(noStore.result.isError, true);
+    assert.match(noStore.result.content[0].text, /No [Aa]ctive (ACP )?[Tt]urn/);
+  } finally {
+    await gw.close();
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
+
 test('TaskStore migrates legacy tool_transport CHECK to support auto and WebTaskCoordinator switches dynamically', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gwa-auto-mode-'));
   const sqliteFile = join(dir, 'tasks.sqlite');

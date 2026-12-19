@@ -12,6 +12,12 @@ import {
 } from './constants.mjs';
 import { prependAutoBootstrapIfClaimed } from './auto-bootstrap.mjs';
 import {
+  DEFAULT_STANDBY_GRANT_TTL_MS,
+  findMatchingStandbyGrant,
+  loadStandbyGrants,
+  standbyYoloMode,
+} from './standby-grants.mjs';
+import {
   ASK_USER_TOOL_SCHEMA,
   BUILTIN_WORKSPACE_TOOL_NAMES,
   BUILTIN_WORKSPACE_TOOL_SCHEMAS,
@@ -25,6 +31,8 @@ import {
   hasNonEditMutationOp,
   isReadOnlyWebCodexTool,
 } from './harness.mjs';
+import { computeStandbyGrantKey } from './standby-grants.mjs';
+
 import { selectWebCodexTarget } from './webcodex.mjs';
 
 export const NATIVE_MCP_PROTOCOL_VERSION = '2025-11-25';
@@ -143,6 +151,10 @@ export function createNativeMcpGateway({
   onToolEvent = () => {},
   requestToolPermission = null,
   requestUserElicitation = null,
+  tunnelActive = null,
+  standbyGrantsFile = '',
+  standbyGrantTtlMs = DEFAULT_STANDBY_GRANT_TTL_MS,
+  env = process.env,
   now = () => Date.now(),
   log = () => {},
 } = {}) {
@@ -306,6 +318,92 @@ export function createNativeMcpGateway({
     return { turn: null, reason: 'ambiguous_concurrent_turns' };
   }
 
+  const resolvedStandbyGrantsFile = typeof standbyGrantsFile === 'string' && standbyGrantsFile.trim()
+    ? resolve(standbyGrantsFile.trim())
+    : '';
+
+  // Turnless mutation admission. Fail-closed order: (1) the explicit yolo killswitch,
+  // (2) an exact standby grant fingerprint persisted from an in-turn "Allow for session"
+  // choice. The funnel gate wraps both: while the Tailscale funnel is active, a stolen
+  // remote OAuth token must never mutate the machine, so standby admits nothing.
+  async function admitTurnlessMutation({ name, args, cwd, roots, mcpMeta }) {
+    const funnelOn = typeof tunnelActive === 'function'
+      ? Boolean(await tunnelActive())
+      : false;
+    const yolo = standbyYoloMode(env);
+
+    // Yolo killswitch: confined mutation, no funnel. Compute the same descriptor the
+    // in-turn path uses so the caller's execution branch stays uniform.
+    if (yolo && !funnelOn) {
+      const desc = describeToolCall({
+        name,
+        args,
+        cwd,
+        mcpServer: mcpMeta?.server || null,
+        mcpTool: mcpMeta?.tool || null,
+        readOnly: false,
+        openWorldHint: mcpMeta?.openWorldHint === true,
+      });
+      return { allowed: true, reason: 'yolo', desc };
+    }
+
+    if (funnelOn) {
+      return {
+        allowed: false,
+        reason: 'funnel',
+        text: `[No Active ACP Turn] Mutating tool "${name}" is blocked while the Tailscale funnel is active (no standby authorization over a public tunnel). Start an ACP turn in your host, or use read-only inspection tools.`,
+      };
+    }
+
+    const desc = describeToolCall({
+      name,
+      args,
+      cwd,
+      mcpServer: mcpMeta?.server || null,
+      mcpTool: mcpMeta?.tool || null,
+      readOnly: false,
+      openWorldHint: mcpMeta?.openWorldHint === true,
+    });
+
+    // Only fingerprintable safe mutations may be pre-authorized; the shared grant-key
+    // derivation already rejects chained shell text, dangerous binaries, open-world
+    // tools, and deletes.
+    const grantKey = computeStandbyGrantKey(
+      { source: mcpMeta ? 'host_mcp' : 'native_mcp', name, kind: desc.kind, args, _meta: desc._meta, locations: desc.locations },
+      { cwd, roots, strict: strictPermissionGrants },
+    );
+    if (!grantKey) {
+      return {
+        allowed: false,
+        reason: 'no_fingerprint',
+        text: `[No Active ACP Turn] Mutating tool "${name}" has no standby authorization (only exact command fingerprints pre-approved in-turn are admitted without a turn). Start an ACP turn and choose "Allow for session" while it runs, or use read-only inspection tools.`,
+      };
+    }
+
+    if (!resolvedStandbyGrantsFile) {
+      return {
+        allowed: false,
+        reason: 'no_store',
+        text: `[No Active ACP Turn] Mutating tool "${name}" has no standby grant store configured; turnless mutations stay blocked. Start an ACP turn in your host for live approval.`,
+      };
+    }
+
+    const grants = loadStandbyGrants(resolvedStandbyGrantsFile, { nowMs: now() });
+    const callPath = Array.isArray(desc.locations) && desc.locations.length > 0 && typeof desc.locations[0]?.path === 'string'
+      ? desc.locations[0].path
+      : cwd;
+    const hit = findMatchingStandbyGrant(grants, grantKey, { callPath, nowMs: now() });
+    if (!hit) {
+      return {
+        allowed: false,
+        reason: 'no_match',
+        text: `[No Active ACP Turn] No standby authorization matches "${name}" (${grantKey}). Approve it once inside an ACP turn with "Allow for session" to store the fingerprint, or use read-only inspection tools.`,
+      };
+    }
+    log(`standby grant admitted ${name} (${grantKey})`);
+    return { allowed: true, reason: 'standby', desc, grantKey };
+  }
+
   async function buildAdmittedToolsForContext(turn) {
     const cwd = turn?.cwd || process.cwd();
     const signal = turn?.signal;
@@ -376,17 +474,32 @@ export function createNativeMcpGateway({
       : null;
     const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
 
+    // Turnless mutating calls: admit only via standby authorization (pre-approved exact
+    // command fingerprints persisted from in-turn "Allow for session" choices, honored
+    // while the funnel is OFF) or the explicit env killswitch. Everything else fails
+    // closed exactly as before.
+    let turnlessStandby = false;
     if (!turn && !readOnly) {
-      return {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[No Active ACP Turn] Mutating tool "${name}" requires an active native-transport ACP turn (host approval unavailable). Start or resume the ACP session, or use read-only inspection tools.`,
-        }],
-      };
+      const admission = await admitTurnlessMutation({
+        name,
+        args: callArgs,
+        cwd: taskCwd,
+        roots: taskRoots,
+        mcpMeta,
+      });
+      if (!admission.allowed) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: admission.text,
+          }],
+        };
+      }
+      turnlessStandby = true;
     }
 
-    if (mode === 'plan' && !readOnly) {
+    if (mode === 'plan' && !readOnly && !turnlessStandby) {
       return {
         isError: true,
         content: [{
@@ -456,7 +569,7 @@ export function createNativeMcpGateway({
             : { isError: false, output: `User ${ans.action}ed the input form.` };
         }
       } else {
-        if (!readOnly) {
+        if (!readOnly && !turnlessStandby) {
           if (!approvalMode || !taskId || typeof requestToolPermission !== 'function') {
             execRes = {
               isError: true,
@@ -539,7 +652,7 @@ export function createNativeMcpGateway({
       finalOutput = boot.output;
     }
 
-    const content = [{ type: 'text', text: finalOutput }];
+    const content = [{ type: 'text', text: turnlessStandby ? `[Standby Grant admitted, no live ACP turn]\n${finalOutput}` : finalOutput }];
     if (Array.isArray(execRes?.images)) {
       for (const img of execRes.images.slice(0, 4)) {
         if (img?.dataBase64 && img?.mimeType) {

@@ -49,6 +49,7 @@ import {
   writeDaemonPreferences,
   wsExtensionUrl,
 } from './constants.mjs';
+import { DEFAULT_STANDBY_GRANT_TTL_MS, standbyGrantsPath } from './standby-grants.mjs';
 import { createNativeMcpGateway } from './native-mcp-gateway.mjs';
 import { getTunnelStatus, getTunnelStatusAsync } from './tailscale-funnel.mjs';
 import {
@@ -3292,6 +3293,10 @@ export async function startDaemon(env = process.env) {
       onToolEvent: (taskId, evt) => coordinator.emitTaskEvent(taskId, evt),
       requestToolPermission: (taskId, opts) => coordinator.requestToolPermission(taskId, opts),
       requestUserElicitation: (taskId, opts) => coordinator.requestUserElicitation(taskId, opts),
+      tunnelActive: () => Boolean(coordinator.getTunnelStatus?.()?.funnelActive),
+      standbyGrantsFile: standbyGrantsPath(env) || join(stateDir(env), 'native-mcp-standby-grants.json'),
+      standbyGrantTtlMs: DEFAULT_STANDBY_GRANT_TTL_MS,
+      env,
       log,
     });
     coordinator.nativeMcpGateway = nativeGateway;

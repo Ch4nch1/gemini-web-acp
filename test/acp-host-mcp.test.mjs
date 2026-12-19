@@ -279,6 +279,93 @@ test('ACP session/request_permission supports allow-once, session-cached allow-a
   }
 });
 
+test('allow-always decisions persist a standby grant for gateway turnless admission', async () => {
+  const { chmodSync, existsSync, mkdirSync, readFileSync } = await import('node:fs');
+  const envDir = mkdtempSync(join(tmpdir(), 'gwa-acp-standby-'));
+  const stateStoreDir = join(envDir, 'state');
+  const grantsFile = join(stateStoreDir, 'native-mcp-standby-grants.json');
+  mkdirSync(stateStoreDir, { recursive: true, mode: 0o700 });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const peer = collectPeer(output, input);
+
+  let currentEvents = [];
+  const backend = {
+    async createSession() { return { ok: true }; },
+    async updateSession() {},
+    async closeSession() {},
+    async getSession() { return null; },
+    async submitTask() {},
+    async cancelTask() {},
+    async answerToolPermission() { return { ok: true }; },
+    async *streamTaskEvents() {
+      for (const evt of currentEvents) yield evt;
+    },
+  };
+
+  const env = {
+    ...process.env,
+    GEMINI_WEB_ACP_STATE_DIR: stateStoreDir,
+    GEMINI_WEB_ACP_STANDBY_GRANTS_FILE: grantsFile,
+  };
+
+  const handle = createAcpHandler({
+    backend,
+    write: (msg) => output.write(`${JSON.stringify(msg)}\n`),
+    env,
+  });
+  const inRl = pump(handle, input);
+
+  try {
+    peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await peer.next((m) => m.id === 1);
+    peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: envDir } });
+    const created = await peer.next((m) => m.id === 2);
+    const sessionId = created.result.sessionId;
+
+    currentEvents = [
+      {
+        type: 'permission_request',
+        source: 'native_mcp',
+        callId: 'call-standby-1',
+        name: 'run_shell',
+        kind: 'execute',
+        title: 'Run `git status -sb`',
+        args: { command: 'git status -sb' },
+      },
+      { type: 'terminal', status: 'completed', task: { status: 'completed', reply: 'turn1' } },
+    ];
+    peer.send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/prompt',
+      params: { sessionId, prompt: [{ type: 'text', text: 'turn' }] },
+    });
+    const req = await peer.next((m) => m.method === 'session/request_permission');
+    peer.send({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: { outcome: { outcome: 'selected', optionId: 'allow-always' } },
+    });
+    const res = await peer.next((m) => m.id === 3);
+    assert.equal(res.result.stopReason, 'end_turn');
+
+    assert.ok(existsSync(grantsFile), 'standby grants file must be written on allow-always');
+    assert.equal(chmodSync ? (await import('node:fs')).statSync(grantsFile).mode & 0o777 : 0, 0o600);
+    const stored = JSON.parse(readFileSync(grantsFile, 'utf8'));
+    assert.equal(stored.schemaVersion, 1);
+    assert.ok(
+      stored.grants.some((g) => g.grantKey === 'native_mcp:run_shell:cmd:git:status' && Array.isArray(g.roots) && g.roots.includes(envDir)),
+      `expected git status fingerprint bound to session cwd, got: ${JSON.stringify(stored)}`,
+    );
+  } finally {
+    inRl.close();
+    peer.close();
+    rmSync(envDir, { recursive: true, force: true });
+  }
+});
+
 test('host MCP tools are injected even when WebCodex has no project for the cwd', async () => {
   const store = new TaskStore({ dbPath: ':memory:' });
   const wsHub = new EventEmitter();
