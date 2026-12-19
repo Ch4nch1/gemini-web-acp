@@ -1,5 +1,33 @@
 # Changelog / 版本发布说明
 
+## v0.5.4 (2026-12-19)
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本专项处理 Gemini Web 线上模型菜单换代：氢（Hydrogen）已被氦（Helium，中文标签「日常帮助 — 氦」）取代，旧版在选不到模型时会静默跑在标签页当前模型上。
+
+- **氢→氦自动回落与一次性提示**：每回合发送前对照线上菜单探测（5 分钟缓存、6 秒超时上限），请求 `Hydrogen` 而线上不可用时自动改发线上氦条目，并向用户流式输出一条提示（同一会话同一对回落只提示一次）；探测失败则保持静态模型表行为，反向 `Helium`→`Hydrogen` 也做对称兜底以防灰度回滚。
+- **动态模型目录合并**：新增 `src/model-catalog.mjs` 纯函数模块，写死模型表作为性能排序骨架与线上已解锁菜单合并——匹配到锚点的条目保留宿主侧 value（既有选择不失效）但采用线上新标签，线上独有模型按菜单位置插值（两锚点之间插中间、顶锚之上排最前、底锚之下排最后、零锚点时全按线上序），消失锚点剔除（会话当前模型别名感知保留并标注不可用）；`/models` 斜杠命令与 session/new（经 `probeModelsOnNewSession` 能力开关，副作用零的宿主不受影响）均接入合并逻辑。
+- **扩展端不再静默失败**：模型家族识别加入 `helium`/`氢`/`氦` 等双语别名，两个关键字都能选中同一线上条目；选不到模型时通过 `TURN_WARNING` 事件透出为任务流提示而非无声吞掉；会话压缩的硬编码 `Hydrogen` 改为动态解析。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.4.tar.gz`：单仓运行包
+- `gemini-web-acp-extension-v0.5.4.zip`：MV3 扩展包（含氦/氢别名与模型切换警告透传）
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.4`)
+
+A focused release handling the live Gemini Web model menu generation change: Hydrogen has been replaced by Helium (localized label "日常帮助 — 氦"); previous builds silently ran on whatever model the tab already had when the requested model was missing.
+
+- **Hydrogen -> Helium automatic fallback with a one-shot notice**: each turn now resolves the requested model against a cached live-menu probe (5 min TTL, 6 s bounded timeout); when Hydrogen is unavailable the live Helium entry is sent instead and a notice streams to the user (at most once per session per fallback pair). Probe failures keep the static model table behavior, and the reverse Helium -> Hydrogen fallback guards against gray-rollout rollbacks.
+- **Merged dynamic model catalog**: new `src/model-catalog.mjs` pure-function module merges the static performance-order skeleton with the live unlocked menu — matched anchors keep host-facing values (existing selections keep working) but adopt live labels, live-only models interpolate by menu position (between anchors, above the top anchor, below the bottom anchor, live order alone with zero anchors), and vanished anchors are dropped unless they are the session's current model (alias-aware, marked unavailable). The `/models` slash command and session/new (gated by the `probeModelsOnNewSession` backend capability so side-effect-free hosts stay untouched) both use the merged catalog.
+- **The extension no longer fails silently**: model family matching now understands helium plus localized aliases (氦/氢/碳/氖/闪电/专业) so both keywords select the same live entry; an unresolvable model emits `TURN_WARNING` surfaced as a task thought delta; session compaction resolves Helium dynamically instead of hardcoding Hydrogen.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.4.tar.gz`: standalone runtime bundle
+- `gemini-web-acp-extension-v0.5.4.zip`: MV3 extension bundle (with helium/hydrogen aliases and model-switch warning relay)
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
+
 ## v0.5.3 (2026-12-18)
 
 ### 中文发布说明（Release Notes — zh-CN）

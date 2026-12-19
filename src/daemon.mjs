@@ -1645,7 +1645,7 @@ export class WebTaskCoordinator {
           const resolvedTurnModel = await this.#resolveModelForTurn({ sessionId, requestedModel: turnModel });
           if (resolvedTurnModel.notice) {
             outboundPrompt = promptWithMarker(
-              `[System] ${resolvedTurnModel.notice}\n\n${effectiveUserPrompt}`,
+              `[Model Availability Note for the assistant] ${resolvedTurnModel.notice}\n\n${effectiveUserPrompt}`,
               initialTask.marker,
             );
             this.emitTaskEvent(taskId, {
