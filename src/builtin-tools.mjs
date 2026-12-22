@@ -79,6 +79,7 @@ export const BUILTIN_WORKSPACE_TOOL_SCHEMAS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
+        project: { type: 'string', description: 'Exact worktree path or project name when multiple Git worktrees are reachable.' },
         items: {
           type: 'array',
           items: {
@@ -101,6 +102,7 @@ export const BUILTIN_WORKSPACE_TOOL_SCHEMAS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
+        project: { type: 'string', description: 'Exact worktree path or project name when multiple Git worktrees are reachable.' },
         query: { type: 'string' },
         path: { type: 'string' },
         is_regex: { type: 'boolean' },
@@ -116,6 +118,7 @@ export const BUILTIN_WORKSPACE_TOOL_SCHEMAS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
+        project: { type: 'string', description: 'Exact worktree path or project name when multiple Git worktrees are reachable.' },
         operations: {
           type: 'array',
           items: {
@@ -142,6 +145,7 @@ export const BUILTIN_WORKSPACE_TOOL_SCHEMAS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
+        project: { type: 'string', description: 'Exact worktree path or project name when multiple Git worktrees are reachable.' },
         command: { type: 'string' },
         cwd: { type: 'string' },
         timeout_ms: { type: 'integer' },

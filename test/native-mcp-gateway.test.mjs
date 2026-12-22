@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AutoBootstrapTracker } from '../src/auto-bootstrap.mjs';
+import { BUILTIN_WORKSPACE_TOOL_SCHEMAS } from '../src/builtin-tools.mjs';
 import { DEFAULT_NATIVE_MCP_CHIP_NAME, defaultToolTransport, nativeMcpChipName } from '../src/constants.mjs';
 import { WebTaskCoordinator } from '../src/daemon.mjs';
 import { createNativeMcpGateway, NATIVE_MCP_PROTOCOL_VERSION } from '../src/native-mcp-gateway.mjs';
@@ -824,6 +825,168 @@ test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) o
   } finally {
     await gw2.close();
     rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test('Builtin workspace tool schemas declare an optional project selector for multi-worktree calls', () => {
+  const names = ['read_files', 'search_project_texts', 'edit_project_files', 'run_shell'];
+  for (const name of names) {
+    const tool = BUILTIN_WORKSPACE_TOOL_SCHEMAS.find((entry) => entry.name === name);
+    assert.ok(tool, `missing builtin schema for ${name}`);
+    const project = tool.inputSchema?.properties?.project;
+    assert.equal(project?.type, 'string', `${name} schema project must be a string`);
+    assert.match(project?.description || '', /worktree/i);
+    assert.ok(!(tool.inputSchema?.required || []).includes('project'), `${name} project must stay optional`);
+  }
+});
+
+test('Native MCP Gateway infers one worktree from call paths and refuses ambiguous or unmatched paths', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gwa-nmcp-worktrees-'));
+  const alpha = join(root, 'alpha');
+  const alphaFeature = join(root, 'alpha-feature');
+  const alphaPrefixSibling = join(root, 'alpha2');
+  mkdirSync(alpha);
+  mkdirSync(alphaFeature);
+  mkdirSync(alphaPrefixSibling);
+  writeFileSync(join(alpha, 'src.txt'), 'alpha content\n');
+  writeFileSync(join(alphaFeature, 'src.txt'), 'feature content\n');
+  writeFileSync(join(alphaPrefixSibling, 'src.txt'), 'sibling content\n');
+  writeFileSync(join(root, 'loose.txt'), 'loose file\n');
+
+  const targets = [
+    { gitRoot: realpathSync(alpha), projectName: 'alpha', projectStateDir: join(root, 'state-alpha') },
+    { gitRoot: realpathSync(alphaFeature), projectName: 'alpha-feature', projectStateDir: join(root, 'state-alpha-feature') },
+  ];
+  const secret = 'test_native_mcp_secret_multitarget_2468013579';
+  const gw = createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    webcodex: {
+      resolveTargets: async () => targets,
+      resolveContext: async () => {
+        throw new Error('resolveContext must not run while several worktrees are reachable');
+      },
+      callTool: async () => ({ isError: true, output: 'unexpected webcodex call' }),
+    },
+    requestToolPermission: async () => true,
+  });
+
+  gw.registerActiveTurn({
+    taskId: 'task-multi-1',
+    sessionId: 'sess-multi-1',
+    cwd: root,
+    roots: [root],
+    mode: 'task',
+    approvalMode: 'yolo',
+    clientCapabilities: { planUpdates: true },
+    generation: '0:r0',
+  });
+
+  const initRes = await gw.fetch(gwUrl('/mcp'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: NATIVE_MCP_PROTOCOL_VERSION, capabilities: {} },
+    }),
+  });
+  assert.equal(initRes.status, 200);
+  const mcpSid = initRes.headers.get('mcp-session-id');
+  const rpc = async (id, method, params) => (await gw.fetch(gwUrl('/mcp'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Mcp-Session-Id': mcpSid, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+  })).json();
+
+  try {
+    // tools/list exposes the optional project selector on builtin schemas
+    const listed = await rpc(2, 'tools/list', {});
+    const runShellSchema = listed.result.tools.find((t) => t.name === 'run_shell');
+    assert.equal(runShellSchema?.inputSchema?.properties?.project?.type, 'string');
+
+    // read_files: infer worktree from an absolute items[].path
+    const readFeature = await rpc(3, 'tools/call', {
+      name: 'read_files',
+      arguments: { items: [{ path: join(alphaFeature, 'src.txt') }] },
+    });
+    assert.equal(readFeature.result.isError, false, JSON.stringify(readFeature).slice(0, 300));
+    assert.match(readFeature.result.content[0].text, /feature content/);
+
+    // search_project_texts: infer worktree from path
+    const searchAlpha = await rpc(4, 'tools/call', {
+      name: 'search_project_texts',
+      arguments: { query: 'alpha content', path: alpha },
+    });
+    assert.equal(searchAlpha.result.isError, false, JSON.stringify(searchAlpha).slice(0, 300));
+    assert.match(searchAlpha.result.content[0].text, /alpha content/);
+
+    // run_shell: infer worktree from cwd
+    const shellAlpha = await rpc(5, 'tools/call', {
+      name: 'run_shell',
+      arguments: { command: 'cat src.txt', cwd: alpha },
+    });
+    assert.equal(shellAlpha.result.isError, false, JSON.stringify(shellAlpha).slice(0, 300));
+    assert.match(shellAlpha.result.content[0].text, /alpha content/);
+
+    // Explicit project keeps the existing strict selection and wins over paths
+    const explicit = await rpc(6, 'tools/call', {
+      name: 'read_files',
+      arguments: { project: 'alpha-feature', items: [{ path: 'src.txt' }] },
+    });
+    assert.equal(explicit.result.isError, false, JSON.stringify(explicit).slice(0, 300));
+    assert.match(explicit.result.content[0].text, /feature content/);
+
+    // Two different worktrees in one call -> refuse as ambiguous_project and list targets
+    const mixed = await rpc(7, 'tools/call', {
+      name: 'read_files',
+      arguments: {
+        items: [
+          { path: join(alpha, 'src.txt') },
+          { path: join(alphaFeature, 'src.txt') },
+        ],
+      },
+    });
+    assert.equal(mixed.result.isError, true);
+    assert.match(mixed.result.content[0].text, /Project target ambiguous_project/);
+    assert.ok(mixed.result.content[0].text.includes(realpathSync(alpha)));
+    assert.ok(mixed.result.content[0].text.includes(realpathSync(alphaFeature)));
+
+    // Unmatched paths (including a sibling whose name shares the root prefix) -> ambiguous_project
+    for (const unmatchedPath of [join(root, 'loose.txt'), join(alphaPrefixSibling, 'src.txt')]) {
+      const unmatched = await rpc(8, 'tools/call', {
+        name: 'read_files',
+        arguments: { items: [{ path: unmatchedPath }] },
+      });
+      assert.equal(unmatched.result.isError, true, `expected refusal for ${unmatchedPath}`);
+      assert.match(unmatched.result.content[0].text, /Project target ambiguous_project/);
+    }
+
+    // Concurrent turns without a hint list every active workspace
+    gw.registerActiveTurn({
+      taskId: 'task-multi-2',
+      sessionId: 'sess-multi-2',
+      cwd: alpha,
+      roots: [alpha],
+      mode: 'task',
+      approvalMode: 'yolo',
+      clientCapabilities: { planUpdates: true },
+      generation: '0:r0',
+    });
+    const concurrent = await rpc(9, 'tools/call', {
+      name: 'read_files',
+      arguments: { items: [{ path: join(alpha, 'src.txt') }] },
+    });
+    assert.equal(concurrent.result.isError, true);
+    assert.match(concurrent.result.content[0].text, /Ambiguous concurrent sessions/);
+    assert.ok(concurrent.result.content[0].text.includes(root));
+    assert.ok(concurrent.result.content[0].text.includes(alpha));
+  } finally {
+    gw.unregisterActiveTurn('task-multi-1');
+    gw.unregisterActiveTurn('task-multi-2');
+    await gw.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

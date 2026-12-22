@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import {
   PACKAGE_NAME,
@@ -104,6 +104,60 @@ function parseFormOrJsonBody(rawBody, contentType = '') {
     return Object.fromEntries(new URLSearchParams(trimmed).entries());
   }
   return JSON.parse(trimmed);
+}
+
+function normalizeProjectCandidatePath(raw, baseCwd) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || value.includes('\0')) return null;
+  const absolute = isAbsolute(value) ? resolve(value) : resolve(baseCwd, value);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+function isInsideProjectRoot(candidatePath, gitRoot) {
+  if (candidatePath === gitRoot) return true;
+  const prefix = gitRoot.endsWith(sep) ? gitRoot : `${gitRoot}${sep}`;
+  return candidatePath.startsWith(prefix);
+}
+
+// Deterministic worktree inference for multi-worktree calls without an explicit `project`.
+// Returns a target only when every path-bearing argument points into the same worktree;
+// otherwise it fails closed as ambiguous_project.
+export function selectProjectTargetFromCallArgs(callArgs, taskCwd, projectTargets) {
+  const targets = Array.isArray(projectTargets)
+    ? projectTargets.filter((t) => t && typeof t.gitRoot === 'string' && t.gitRoot.trim())
+    : [];
+  const rawCandidates = [];
+  const push = (value) => {
+    if (typeof value === 'string' && value.trim()) rawCandidates.push(value);
+  };
+  push(callArgs?.cwd);
+  push(callArgs?.path);
+  if (Array.isArray(callArgs?.items)) {
+    for (const item of callArgs.items) push(isPlainObject(item) ? item.path : null);
+  }
+  if (Array.isArray(callArgs?.operations)) {
+    for (const op of callArgs.operations) push(isPlainObject(op) ? op.path : null);
+  }
+  const roots = targets.map((target) => ({
+    target,
+    realRoot: normalizeProjectCandidatePath(target.gitRoot, taskCwd) || target.gitRoot,
+  }));
+  const matched = [];
+  for (const raw of rawCandidates) {
+    const candidate = normalizeProjectCandidatePath(raw, taskCwd);
+    if (!candidate) continue;
+    for (const entry of roots) {
+      if (isInsideProjectRoot(candidate, entry.realRoot) && !matched.includes(entry.target)) {
+        matched.push(entry.target);
+      }
+    }
+  }
+  if (matched.length === 1) return { target: matched[0], reason: '' };
+  return { target: null, reason: 'ambiguous_project' };
 }
 
 function resolvePublicIssuer(req, url, explicitBaseUrl = '') {
@@ -480,11 +534,18 @@ export function createNativeMcpGateway({
     const callArgs = isPlainObject(rawArgs) ? rawArgs : {};
     const { turn, reason } = selectActiveTurn(callArgs);
     if (!turn && reason === 'ambiguous_concurrent_turns') {
+      const availableWorkspaces = [...new Set([...activeTurns.values()].flatMap((t) => [
+        ...(typeof t.cwd === 'string' ? [t.cwd] : []),
+        ...(Array.isArray(t.roots) ? t.roots : []),
+      ]).filter((workspace) => typeof workspace === 'string' && workspace.trim()))];
+      const availableNote = availableWorkspaces.length > 0
+        ? ` Active workspaces: ${availableWorkspaces.join(', ')}.`
+        : '';
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: '[Ambiguous concurrent sessions] Multiple ACP turns are active concurrently; pass `"project":"<workspace cwd>"` to disambiguate.',
+          text: `[Ambiguous concurrent sessions] Multiple ACP turns are active concurrently; pass \`"project":"<workspace cwd>"\` to disambiguate.${availableNote}`,
         }],
       };
     }
@@ -544,7 +605,10 @@ export function createNativeMcpGateway({
     const { useBuiltin, projectTargets } = await buildAdmittedToolsForContext(turn);
     let callCwd = taskCwd;
     if (!mcpMeta && projectTargets.length > 1) {
-      const picked = selectWebCodexTarget(projectTargets, callArgs.project || '');
+      const explicitProject = typeof callArgs.project === 'string' ? callArgs.project.trim() : '';
+      const picked = explicitProject
+        ? selectWebCodexTarget(projectTargets, explicitProject)
+        : selectProjectTargetFromCallArgs(callArgs, taskCwd, projectTargets);
       if (!picked.target) {
         return {
           isError: true,
