@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_NAME = 'gemini-web-acp';
-export const PACKAGE_VERSION = '0.5.4';
+export const PACKAGE_VERSION = '0.5.5';
 export const ORCA_COMPAT_CLI_VERSION = '0.68.0';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 

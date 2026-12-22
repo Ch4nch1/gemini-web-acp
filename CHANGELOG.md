@@ -1,5 +1,35 @@
 # Changelog / 版本发布说明
 
+## v0.5.5 (2026-12-22)
+
+### 中文发布说明（Release Notes — zh-CN）
+
+本版本专项改进本地 MCP 工具面在「无活跃 ACP 回合」与「多 worktree 父目录」两类场景下的可用性，同时保持原有 fail-closed 安全边界。
+
+- **无活跃 ACP 回合时不再误报 plan mode**：无活跃回合的改写类调用此前会被误报为 `[Plan Mode Read-Only Gate]`，现在改为明确的 `[No Active ACP Turn]` 提示，plan gate 文案只在真实 plan 模式回合下出现。
+- **待命授权与显式逃生舱**：回合内选择 “Allow for session” 时把精确命令指纹落盘（0600、7 天 TTL、绑定会话 workspace 根），无回合调用精确命中即放行并标注 `[Standby Grant]`；另提供 `GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS=yolo`（仅 Funnel 关闭时生效）用于纯本机场景。Funnel 开启时精确指纹仍可放行，yolo 一律受拦。
+- **受信任本地 loopback `mcp-bridge` 豁免**：直连回环、携带本地 gatewaySecret 与 `X-Gwa-Local-Bridge: 1`、无转发头的 stdio 桥请求（如 Gemini.app 本地 MCP 配置）经本地宿主的确认 UI 负责审批，不再被 ACP 回合门禁拦截；带转发头或非回环 Host 的伪造请求仍被拒绝。
+- **多 worktree 显式 `project` 与确定性路径推断**：内置 4 个工具 schema 新增可选 `project` 字段；未显式传 `project` 时从 `cwd`/`path`/`items[].path`/`operations[].path` 按固定顺序提取路径，仅当全部唯一落入同一 worktree 时自动选中；命中多个或匹配不到继续返回 `ambiguous_project` 并列出可用 worktree；并发回合歧义报错附带当前活跃工作区列表。
+
+#### 构建产物（Release Assets）
+- `gemini-web-acp-v0.5.5.tar.gz`：单仓运行包
+- `gemini-web-acp-extension-v0.5.5.zip`：MV3 扩展包
+- `SHA256SUMS.txt`：产物 SHA-256 校验清单
+
+### English Release Notes (`v0.5.5`)
+
+A focused release improving the local MCP tool surface for two situations — no active ACP turn and multi-worktree parent directories — while keeping the existing fail-closed security boundary.
+
+- **No active ACP turn is reported as its own gate**: turnless mutating calls previously surfaced a misleading `[Plan Mode Read-Only Gate]` error; they now return an explicit `[No Active ACP Turn]` message, and the plan-gate wording appears only during a real plan-mode turn.
+- **Standby grants and an explicit killswitch**: choosing "Allow for session" inside a turn persists the exact command fingerprint (0600, 7-day TTL, bound to session workspace roots); turnless calls matching it are admitted and marked `[Standby Grant]`. `GEMINI_WEB_ACP_GATEWAY_STANDBY_MUTATIONS=yolo` (honored only while the funnel is off) covers purely local setups. Exact fingerprints stay admitted with the funnel active; yolo stays funnel-gated.
+- **Trusted local loopback `mcp-bridge` exemption**: stdio bridge requests over loopback with the local gatewaySecret, `X-Gwa-Local-Bridge: 1`, and no proxy headers (for example Gemini.app's local MCP entry) are owned by the local host's own confirmation UI and bypass the ACP-turn gate. Proxied or non-loopback-Host spoofed requests remain rejected.
+- **Explicit `project` selector and deterministic worktree inference**: the four builtin tool schemas now declare an optional `project` field. Without an explicit `project`, the gateway extracts paths from `cwd`, `path`, `items[].path`, and `operations[].path` in a fixed order and auto-selects a worktree only when every path falls inside the same one; multiple matches or no match still return `ambiguous_project` with the available worktrees listed. Ambiguous concurrent-session errors now include the active workspace list.
+
+#### Release Assets
+- `gemini-web-acp-v0.5.5.tar.gz`: standalone runtime bundle
+- `gemini-web-acp-extension-v0.5.5.zip`: MV3 extension bundle
+- `SHA256SUMS.txt`: SHA-256 checksum manifest
+
 ## v0.5.4 (2026-12-19)
 
 ### 中文发布说明（Release Notes — zh-CN）
