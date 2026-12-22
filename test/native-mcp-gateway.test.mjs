@@ -826,3 +826,58 @@ test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) o
     rmSync(stateRoot, { recursive: true, force: true });
   }
 });
+
+test('Native MCP Gateway admits trusted local loopback mcp-bridge mutations even when funnel is active, while blocking proxied/spoofed headers', async () => {
+  const secret = 'test_native_mcp_secret_local_bridge_9876543210';
+  const gw = createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    tunnelActive: () => true,
+  });
+
+  const post = async (headers, id, command) => {
+    const res = await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'run_shell', arguments: { command } },
+      }),
+    });
+    return res.json();
+  };
+
+  try {
+    // 1. Trusted local loopback mcp-bridge request -> admitted despite active funnel & no ACP turn
+    const ok = await post({ 'X-Gwa-Local-Bridge': '1' }, 1, 'echo local-bridge-ok');
+    assert.equal(ok.result.isError, false, `expected local bridge call to succeed: ${JSON.stringify(ok).slice(0, 300)}`);
+    assert.match(ok.result.content[0].text, /local-bridge-ok/);
+    assert.doesNotMatch(ok.result.content[0].text, /Standby Grant admitted/);
+
+    // 2. Proxied via Tailscale Funnel (X-Forwarded-For present) -> blocked
+    const proxied = await post(
+      { 'X-Gwa-Local-Bridge': '1', 'X-Forwarded-For': '203.0.113.10' },
+      2,
+      'echo spoofed-xff',
+    );
+    assert.equal(proxied.result.isError, true);
+    assert.match(proxied.result.content[0].text, /Tailscale funnel is active/);
+
+    // 3. Non-loopback public Host header -> blocked
+    const publicHost = await post(
+      { 'X-Gwa-Local-Bridge': '1', Host: 'mac.tailnet.ts.net' },
+      3,
+      'echo spoofed-host',
+    );
+    assert.equal(publicHost.result.isError, true);
+    assert.match(publicHost.result.content[0].text, /Tailscale funnel is active/);
+  } finally {
+    await gw.close();
+  }
+});

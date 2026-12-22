@@ -262,17 +262,51 @@ export function createNativeMcpGateway({
 
   loadPersistedOAuthState();
 
-  function isBearerAuthorized(req) {
+  function authorizeBearer(req) {
     pruneExpiredAuth();
     const header = String(req.headers.authorization || '').trim();
     const m = header.match(/^Bearer\s+(.+)$/i);
-    if (!m) return false;
+    if (!m) return null;
     const candidate = m[1].trim();
-    if (!candidate) return false;
-    if (safeTimingEqual(candidate, secret)) return true;
+    if (!candidate) return null;
+    if (safeTimingEqual(candidate, secret)) return 'secret';
     const tokenRec = accessTokens.get(hashToken(candidate));
-    if (tokenRec && now() < tokenRec.expiresAt) return true;
-    return false;
+    if (tokenRec && now() < tokenRec.expiresAt) return 'oauth';
+    return null;
+  }
+
+  // Local stdio mcp-bridge requests come directly over loopback with the local
+  // 0600 gatewaySecret (never an OAuth token) and zero reverse-proxy headers.
+  // Tailscale Funnel always injects forwarding headers and uses public Host.
+  function isTrustedLocalBridgeRequest(req, authKind) {
+    if (authKind !== 'secret') return false;
+    if (String(req.headers['x-gwa-local-bridge'] || '').trim() !== '1') return false;
+    if (
+      req.headers['x-forwarded-for'] ||
+      req.headers['x-forwarded-host'] ||
+      req.headers['x-forwarded-proto'] ||
+      req.headers.forwarded ||
+      req.headers['tailscale-user-login']
+    ) {
+      return false;
+    }
+    const hostHeader = String(req.headers.host || '').trim().toLowerCase();
+    if (hostHeader) {
+      let hostname = hostHeader;
+      try {
+        hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase();
+      } catch {
+        return false;
+      }
+      if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1' && hostname !== '[::1]') {
+        return false;
+      }
+    }
+    const remote = String(req.socket?.remoteAddress || '').trim();
+    if (remote && remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
+      return false;
+    }
+    return true;
   }
 
   function broadcastToolsChanged() {
@@ -442,7 +476,7 @@ export function createNativeMcpGateway({
     };
   }
 
-  async function executeMcpToolCall(name, rawArgs) {
+  async function executeMcpToolCall(name, rawArgs, { localBridge = false } = {}) {
     const callArgs = isPlainObject(rawArgs) ? rawArgs : {};
     const { turn, reason } = selectActiveTurn(callArgs);
     if (!turn && reason === 'ambiguous_concurrent_turns') {
@@ -469,12 +503,13 @@ export function createNativeMcpGateway({
       : null;
     const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
 
-    // Turnless mutating calls: admit only via standby authorization (pre-approved exact
-    // command fingerprints persisted from in-turn "Allow for session" choices, honored
-    // while the funnel is OFF) or the explicit env killswitch. Everything else fails
-    // closed exactly as before.
+    // Turnless mutating calls: local stdio mcp-bridge requests (direct loopback +
+    // local gatewaySecret + no proxy headers) are owned by the local MCP host's
+    // own confirmation UI and bypass the public-tunnel / ACP-turn gate. All other
+    // turnless calls still require standby authorization or the funnel-gated yolo
+    // killswitch.
     let turnlessStandby = false;
-    if (!turn && !readOnly) {
+    if (!turn && !readOnly && !localBridge) {
       const admission = await admitTurnlessMutation({
         name,
         args: callArgs,
@@ -494,7 +529,9 @@ export function createNativeMcpGateway({
       turnlessStandby = true;
     }
 
-    if (mode === 'plan' && !readOnly && !turnlessStandby) {
+    const turnlessAdmitted = localBridge || turnlessStandby;
+
+    if (mode === 'plan' && !readOnly && !turnlessAdmitted) {
       return {
         isError: true,
         content: [{
@@ -564,7 +601,7 @@ export function createNativeMcpGateway({
             : { isError: false, output: `User ${ans.action}ed the input form.` };
         }
       } else {
-        if (!readOnly && !turnlessStandby) {
+        if (!readOnly && !turnlessAdmitted) {
           if (!approvalMode || !taskId || typeof requestToolPermission !== 'function') {
             execRes = {
               isError: true,
@@ -661,7 +698,7 @@ export function createNativeMcpGateway({
     };
   }
 
-  async function handleMcpRpcMessage(msg, mcpSessionId) {
+  async function handleMcpRpcMessage(msg, mcpSessionId, { localBridge = false } = {}) {
     if (!isPlainObject(msg) || msg.jsonrpc !== '2.0') {
       return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 message' } };
     }
@@ -713,7 +750,7 @@ export function createNativeMcpGateway({
       if (mcpSessionId && mcpSessions.has(mcpSessionId)) {
         mcpSessions.get(mcpSessionId).lastSeenAt = now();
       }
-      const result = await executeMcpToolCall(toolName, params?.arguments);
+      const result = await executeMcpToolCall(toolName, params?.arguments, { localBridge });
       return { jsonrpc: '2.0', id, result };
     }
 
@@ -931,7 +968,8 @@ export function createNativeMcpGateway({
       }
 
       if (pathname === '/mcp') {
-        if (!isBearerAuthorized(req)) {
+        const authKind = authorizeBearer(req);
+        if (!authKind) {
           sendJson(
             res,
             401,
@@ -940,6 +978,7 @@ export function createNativeMcpGateway({
           );
           return;
         }
+        const localBridge = isTrustedLocalBridgeRequest(req, authKind);
 
         const headerSid = String(req.headers['mcp-session-id'] || '').trim();
 
@@ -992,7 +1031,7 @@ export function createNativeMcpGateway({
           }
           const responses = [];
           for (const msg of messages) {
-            const out = await handleMcpRpcMessage(msg, sid);
+            const out = await handleMcpRpcMessage(msg, sid, { localBridge });
             if (out !== null) responses.push(out);
           }
           const extraHeaders = sid ? { 'Mcp-Session-Id': sid } : {};

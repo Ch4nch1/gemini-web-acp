@@ -22,6 +22,15 @@ function readBearerToken(env) {
   );
 }
 
+function isLoopbackUrl(rawUrl) {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export function resolveMcpBridgeUrl(env = process.env) {
   const explicit = String(env.GEMINI_WEB_ACP_BRIDGE_URL || '').trim();
   if (explicit) return explicit;
@@ -42,6 +51,7 @@ export function startMcpBridge({
   healthUrl = url.replace(/\/mcp\/?$/, '/internal/health'),
 } = {}) {
   const token = bearerToken || readBearerToken(env);
+  const localBridgeHeader = isLoopbackUrl(url) ? { 'X-Gwa-Local-Bridge': '1' } : {};
   let sessionId = null;
   let sseController = null;
   let closed = false;
@@ -121,6 +131,7 @@ export function startMcpBridge({
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         Authorization: `Bearer ${token}`,
+        ...localBridgeHeader,
       };
       if (sessionId) headers['Mcp-Session-Id'] = sessionId;
       return headers;
