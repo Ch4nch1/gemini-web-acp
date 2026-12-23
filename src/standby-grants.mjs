@@ -1,17 +1,20 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 import { isPlainObject } from './constants.mjs';
-import { computeSessionPermissionGrantKey } from './harness.mjs';
+import { canonicalPathForContainment, computeSessionPermissionGrantKey } from './harness.mjs';
 
 // Turnless (standby) mutation authorization for the native MCP gateway.
 //
 // Threat model: with no active ACP turn there is no live host approval channel, so a
 // mutating tool call can only be admitted by prior, explicit human consent. Grants are
 // derived from the exact session-scope fingerprints a human already approved in-turn
-// ("Allow for session"), persisted with an expiry, and honored only while the Tailscale
-// funnel is OFF (a leaked remote OAuth token must never replay mutating commands).
-// A separate explicit env killswitch (standbyYoloMode) admits any confined mutation for
-// purely local setups; it is documented as trading the prompt-injection surface for UX.
+// ("Allow for session") and persisted with an expiry. In `native-mcp-gateway.mjs`,
+// exact pre-approved standby grant fingerprints remain funnel-exempt (bounded strictly
+// to commands a human pre-approved), while the separate opt-in env killswitch
+// (`standbyYoloMode`) is funnel-gated and only admits confined mutations when the
+// Tailscale funnel is OFF (preventing a leaked remote OAuth token from gaining arbitrary
+// confined execution).
 
 export const STANDBY_GRANTS_SCHEMA_VERSION = 1;
 export const DEFAULT_STANDBY_GRANT_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -35,8 +38,8 @@ function normalizeRootList(rawRoots) {
   const out = [];
   for (const root of rawRoots) {
     if (typeof root !== 'string' || !root.trim() || !isAbsolute(root.trim())) continue;
-    const real = resolve(root.trim());
-    if (!out.includes(real)) out.push(real);
+    const real = canonicalPathForContainment(root.trim());
+    if (real && !out.includes(real)) out.push(real);
   }
   return out;
 }
@@ -47,9 +50,15 @@ function rootCoversPath(root, targetPath) {
 }
 
 export function isPathWithinStandbyRoots(roots, targetPath) {
-  if (!Array.isArray(roots) || roots.length === 0 || typeof targetPath !== 'string' || !targetPath) return false;
-  const target = resolve(targetPath);
-  return roots.some((root) => rootCoversPath(root, target));
+  if (!Array.isArray(roots) || roots.length === 0 || typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  const target = canonicalPathForContainment(targetPath);
+  if (!target) return false;
+  for (const root of roots) {
+    if (typeof root !== 'string' || !root.trim() || !isAbsolute(root.trim())) continue;
+    const canonicalRoot = canonicalPathForContainment(root.trim());
+    if (canonicalRoot && rootCoversPath(canonicalRoot, target)) return true;
+  }
+  return false;
 }
 
 // Persistence format (0600 file inside the runtime state dir):
@@ -72,7 +81,7 @@ export function loadStandbyGrants(file, { nowMs = Date.now() } = {}) {
   }
 }
 
-export function saveStandbyGrants(file, grants, { nowMs = Date.now() } = {}) {
+export function saveStandbyGrants(file, grants, { nowMs = Date.now(), log = null } = {}) {
   if (typeof file !== 'string' || !file.trim()) return false;
   const live = Array.isArray(grants) ? grants : [];
   const payload = {
@@ -84,14 +93,21 @@ export function saveStandbyGrants(file, grants, { nowMs = Date.now() } = {}) {
         && Number.isFinite(g.expiresAt) && g.expiresAt > nowMs)
       .slice(-MAX_STANDBY_GRANTS),
   };
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, file);
     try { chmodSync(file, 0o600); } catch {}
     return true;
-  } catch {
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    const detail = String(err?.message || err);
+    if (typeof log === 'function') {
+      log({ event: 'standby_grants_save_failed', file, detail });
+    } else {
+      console.error(`[gemini-web-acp] Failed to save standby grants to ${file}: ${detail}`);
+    }
     return false;
   }
 }
@@ -107,12 +123,15 @@ export function computeStandbyGrantKey(evt, { cwd = null, roots = [], strict = t
   return computeSessionPermissionGrantKey(evt, { cwd, roots, strict });
 }
 
-export function findMatchingStandbyGrant(grants, grantKey, { callPath = null, nowMs = Date.now() } = {}) {
+export function findMatchingStandbyGrant(grants, grantKey, { callPath = null, callPaths = null, nowMs = Date.now() } = {}) {
   if (typeof grantKey !== 'string' || !grantKey.trim()) return null;
   const live = pruneExpiredStandbyGrants(grants, { nowMs });
+  const pathsToCheck = Array.isArray(callPaths)
+    ? callPaths
+    : (callPath ? [callPath] : []);
   for (const grant of live) {
     if (grant.grantKey !== grantKey) continue;
-    if (callPath && !isPathWithinStandbyRoots(grant.roots, callPath)) continue;
+    if (pathsToCheck.length > 0 && !pathsToCheck.every((p) => isPathWithinStandbyRoots(grant.roots, p))) continue;
     return grant;
   }
   return null;

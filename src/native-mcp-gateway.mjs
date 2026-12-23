@@ -27,9 +27,11 @@ import {
 } from './builtin-tools.mjs';
 import {
   areLocationsWithinRoots,
+  canonicalPathForContainment,
   describeToolCall,
   hasNonEditMutationOp,
   isReadOnlyWebCodexTool,
+  resolvePermissionLocationPath,
 } from './harness.mjs';
 import { computeStandbyGrantKey } from './standby-grants.mjs';
 
@@ -40,6 +42,17 @@ const LEGACY_MCP_PROTOCOL_VERSION = '2025-06-18';
 const BODY_LIMIT_BYTES = 4 * 1024 * 1024;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
+const REFRESH_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000;
+const AUTHORIZE_NONCE_TTL_MS = 10 * 60 * 1000;
+const MAX_AUTHORIZE_NONCES = 256;
+const MAX_DCR_CLIENTS = 16;
+const DCR_RATE_WINDOW_MS = 60 * 1000;
+const DCR_RATE_MAX_REQUESTS = 10;
+const AUTH_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_FAIL_MAX_ATTEMPTS = 5;
+const AUTH_FAIL_LOCKOUT_MS = 15 * 60 * 1000;
+const MCP_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+const MAX_MCP_SESSIONS = 64;
 
 function base64UrlSha256(verifier) {
   return createHash('sha256').update(String(verifier || ''), 'utf8').digest('base64url');
@@ -222,8 +235,11 @@ export function createNativeMcpGateway({
 
   const dcrClients = new Map(); // clientId -> { clientId, clientSecretHash, redirectUris, clientName }
   const authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, expiresAt }
+  const authorizeNonces = new Map(); // csrfToken -> { clientId, redirectUri, codeChallenge, expiresAt }
+  const dcrRegisterTimestamps = new Map(); // rateKey -> number[]
+  const authFailures = new Map(); // rateKey -> { count, windowStart, lockedUntil }
   const accessTokens = new Map(); // sha256(token) -> { clientId, expiresAt }
-  const refreshTokens = new Map(); // sha256(token) -> { clientId, createdAt }
+  const refreshTokens = new Map(); // sha256(token) -> { clientId, createdAt, expiresAt }
   let bearerClientBound = false;
   const mcpSessions = new Map(); // mcpSessionId -> { createdAt, sseClients: Set<res>, lastSeenAt }
   // taskId -> { taskId, sessionId, sid, cwd, roots, mode, approvalMode, clientCapabilities, generation, signal }
@@ -261,10 +277,17 @@ export function createNativeMcpGateway({
       if (Array.isArray(parsed.refreshTokens)) {
         for (const rt of parsed.refreshTokens) {
           if (typeof rt?.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(rt.tokenHash)) {
-            refreshTokens.set(rt.tokenHash, {
-              clientId: String(rt.clientId || ''),
-              createdAt: Number(rt.createdAt || ts),
-            });
+            const createdAt = Number(rt.createdAt || ts);
+            const expiresAt = Number.isFinite(Number(rt.expiresAt))
+              ? Number(rt.expiresAt)
+              : createdAt + REFRESH_TOKEN_TTL_MS;
+            if (expiresAt > ts) {
+              refreshTokens.set(rt.tokenHash, {
+                clientId: String(rt.clientId || ''),
+                createdAt,
+                expiresAt,
+              });
+            }
           }
         }
       }
@@ -292,6 +315,7 @@ export function createNativeMcpGateway({
           tokenHash,
           clientId: rec.clientId,
           createdAt: rec.createdAt || now(),
+          expiresAt: rec.expiresAt || ((rec.createdAt || now()) + REFRESH_TOKEN_TTL_MS),
         })),
       };
       const tmpFile = `${resolvedStateFile}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
@@ -309,9 +333,90 @@ export function createNativeMcpGateway({
     for (const [code, rec] of authCodes.entries()) {
       if (ts >= rec.expiresAt) authCodes.delete(code);
     }
+    for (const [nonce, rec] of authorizeNonces.entries()) {
+      if (ts >= rec.expiresAt) authorizeNonces.delete(nonce);
+    }
     for (const [tokHash, rec] of accessTokens.entries()) {
       if (ts >= rec.expiresAt) accessTokens.delete(tokHash);
     }
+    for (const [rtHash, rec] of refreshTokens.entries()) {
+      if (!Number.isFinite(rec.expiresAt) || ts >= rec.expiresAt) refreshTokens.delete(rtHash);
+    }
+    for (const [key, failRec] of authFailures.entries()) {
+      const windowExpired = ts - failRec.windowStart >= AUTH_FAIL_WINDOW_MS;
+      const lockExpired = !failRec.lockedUntil || ts >= failRec.lockedUntil;
+      if (windowExpired && lockExpired) authFailures.delete(key);
+    }
+    for (const [key, timestamps] of dcrRegisterTimestamps.entries()) {
+      const fresh = timestamps.filter((t) => ts - t < DCR_RATE_WINDOW_MS);
+      if (fresh.length === 0) dcrRegisterTimestamps.delete(key);
+      else dcrRegisterTimestamps.set(key, fresh);
+    }
+  }
+
+  function pruneMcpSessions({ reserveSlots = 0 } = {}) {
+    const ts = now();
+    for (const [sid, sess] of mcpSessions.entries()) {
+      if (sess.sseClients.size === 0 && ts - (sess.lastSeenAt || sess.createdAt || 0) >= MCP_SESSION_IDLE_TTL_MS) {
+        mcpSessions.delete(sid);
+      }
+    }
+    const maxAllowed = Math.max(0, MAX_MCP_SESSIONS - reserveSlots);
+    if (mcpSessions.size > maxAllowed) {
+      const entries = [...mcpSessions.entries()].sort((a, b) => {
+        const idleDiff = Number(a[1].sseClients.size > 0) - Number(b[1].sseClients.size > 0);
+        if (idleDiff !== 0) return idleDiff;
+        return (a[1].lastSeenAt || a[1].createdAt || 0) - (b[1].lastSeenAt || b[1].createdAt || 0);
+      });
+      for (const [sid, sess] of entries) {
+        if (mcpSessions.size <= maxAllowed) break;
+        for (const sseRes of sess.sseClients) {
+          try { sseRes.end(); } catch {}
+        }
+        mcpSessions.delete(sid);
+      }
+    }
+  }
+
+  function rateLimitKey(req) {
+    return String(req.socket?.remoteAddress || 'unknown').trim() || 'unknown';
+  }
+
+  function extractClientCredentials(req, params) {
+    const auth = String(req.headers.authorization || '').trim();
+    if (/^Basic\s+/i.test(auth)) {
+      try {
+        const decoded = Buffer.from(auth.replace(/^Basic\s+/i, '').trim(), 'base64').toString('utf8');
+        const idx = decoded.indexOf(':');
+        if (idx > 0) {
+          return {
+            clientId: decodeURIComponent(decoded.slice(0, idx)).trim(),
+            clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+          };
+        }
+      } catch {}
+    }
+    return {
+      clientId: String(params.client_id || '').trim(),
+      clientSecret: typeof params.client_secret === 'string' ? params.client_secret : '',
+    };
+  }
+
+  function verifyTokenClient(req, params, expectedClientId) {
+    const { clientId, clientSecret } = extractClientCredentials(req, params);
+    if (!clientId || clientId !== expectedClientId) {
+      return { ok: false, error: 'invalid_client', error_description: 'client_id is required and must match the grant.' };
+    }
+    const registered = dcrClients.get(clientId);
+    if (!registered) {
+      return { ok: false, error: 'invalid_client', error_description: 'client_id is not registered.' };
+    }
+    if (registered.clientSecretHash) {
+      if (!clientSecret || !safeTimingEqual(hashToken(clientSecret), registered.clientSecretHash)) {
+        return { ok: false, error: 'invalid_client', error_description: 'Valid client_secret is required.' };
+      }
+    }
+    return { ok: true, client: registered };
   }
 
   loadPersistedOAuthState();
@@ -345,19 +450,18 @@ export function createNativeMcpGateway({
       return false;
     }
     const hostHeader = String(req.headers.host || '').trim().toLowerCase();
-    if (hostHeader) {
-      let hostname = hostHeader;
-      try {
-        hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase();
-      } catch {
-        return false;
-      }
-      if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1' && hostname !== '[::1]') {
-        return false;
-      }
+    if (!hostHeader) return false;
+    let hostname = hostHeader;
+    try {
+      hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1' && hostname !== '[::1]') {
+      return false;
     }
     const remote = String(req.socket?.remoteAddress || '').trim();
-    if (remote && remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
+    if (remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
       return false;
     }
     return true;
@@ -416,13 +520,13 @@ export function createNativeMcpGateway({
   // commands a human pre-approved; (2) the explicit yolo killswitch — funnel-gated so a
   // stolen remote token never gets arbitrary confined execution. Everything else fails
   // closed with wording that names the active reason.
-  async function admitTurnlessMutation({ name, args, cwd, roots, mcpMeta }) {
+  async function admitTurnlessMutation({ name, args, cwd, roots, mcpMeta, desc: precomputedDesc = null }) {
     const funnelOn = typeof tunnelActive === 'function'
       ? Boolean(await tunnelActive())
       : false;
     const yolo = standbyYoloMode(env);
 
-    const desc = describeToolCall({
+    const desc = precomputedDesc || describeToolCall({
       name,
       args,
       cwd,
@@ -442,13 +546,19 @@ export function createNativeMcpGateway({
 
     if (grantKey && resolvedStandbyGrantsFile) {
       const grants = loadStandbyGrants(resolvedStandbyGrantsFile, { nowMs: now() });
-      const callPath = Array.isArray(desc.locations) && desc.locations.length > 0 && typeof desc.locations[0]?.path === 'string'
-        ? desc.locations[0].path
-        : cwd;
-      const hit = findMatchingStandbyGrant(grants, grantKey, { callPath, nowMs: now() });
-      if (hit) {
-        log(`standby grant admitted ${name} (${grantKey})`);
-        return { allowed: true, reason: 'standby', desc, grantKey };
+      const rawLocationPaths = Array.isArray(desc.locations) && desc.locations.length > 0
+        ? desc.locations.map((loc) => (typeof loc === 'string' ? loc : loc?.path))
+        : [cwd];
+      const canonicalLocationPaths = rawLocationPaths.map((p) => {
+        const joined = resolvePermissionLocationPath(p, cwd);
+        return joined ? canonicalPathForContainment(joined) : null;
+      });
+      if (canonicalLocationPaths.length > 0 && canonicalLocationPaths.every(Boolean)) {
+        const hit = findMatchingStandbyGrant(grants, grantKey, { callPaths: canonicalLocationPaths, nowMs: now() });
+        if (hit) {
+          log(`standby grant admitted ${name} (${grantKey})`);
+          return { allowed: true, reason: 'standby', desc, grantKey };
+        }
       }
     }
 
@@ -564,35 +674,7 @@ export function createNativeMcpGateway({
       : null;
     const readOnly = mcpMeta ? mcpMeta.readOnlyHint === true : isReadOnlyWebCodexTool(name);
 
-    // Turnless mutating calls: local stdio mcp-bridge requests (direct loopback +
-    // local gatewaySecret + no proxy headers) are owned by the local MCP host's
-    // own confirmation UI and bypass the public-tunnel / ACP-turn gate. All other
-    // turnless calls still require standby authorization or the funnel-gated yolo
-    // killswitch.
-    let turnlessStandby = false;
-    if (!turn && !readOnly && !localBridge) {
-      const admission = await admitTurnlessMutation({
-        name,
-        args: callArgs,
-        cwd: taskCwd,
-        roots: taskRoots,
-        mcpMeta,
-      });
-      if (!admission.allowed) {
-        return {
-          isError: true,
-          content: [{
-            type: 'text',
-            text: admission.text,
-          }],
-        };
-      }
-      turnlessStandby = true;
-    }
-
-    const turnlessAdmitted = localBridge || turnlessStandby;
-
-    if (mode === 'plan' && !readOnly && !turnlessAdmitted) {
+    if (turn && mode === 'plan' && !readOnly) {
       return {
         isError: true,
         content: [{
@@ -630,6 +712,35 @@ export function createNativeMcpGateway({
       readOnly,
       openWorldHint: mcpMeta?.openWorldHint === true,
     });
+
+    // Turnless mutating calls: local stdio mcp-bridge requests (direct loopback +
+    // local gatewaySecret + no proxy headers) are owned by the local MCP host's
+    // own confirmation UI and bypass the public-tunnel / ACP-turn gate ONLY when
+    // no ACP turn is active. All other turnless calls still require standby
+    // authorization or the funnel-gated yolo killswitch.
+    let turnlessStandby = false;
+    if (!turn && !readOnly && !localBridge) {
+      const admission = await admitTurnlessMutation({
+        name,
+        args: callArgs,
+        cwd: callCwd,
+        roots: taskRoots,
+        mcpMeta,
+        desc,
+      });
+      if (!admission.allowed) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: admission.text,
+          }],
+        };
+      }
+      turnlessStandby = true;
+    }
+
+    const turnlessAdmitted = (!turn && localBridge) || turnlessStandby;
 
     if (taskId) {
       onToolEvent(taskId, {
@@ -835,6 +946,7 @@ export function createNativeMcpGateway({
 
       if (pathname === '/healthz' && req.method === 'GET') {
         pruneExpiredAuth();
+        pruneMcpSessions();
         sendJson(res, 200, {
           ok: true,
           service: `${PACKAGE_NAME}-native-mcp`,
@@ -875,6 +987,28 @@ export function createNativeMcpGateway({
       }
 
       if (pathname === '/oauth/register' && req.method === 'POST') {
+        pruneExpiredAuth();
+        const ts = now();
+        const rlKey = rateLimitKey(req);
+        const recent = (dcrRegisterTimestamps.get(rlKey) || []).filter((t) => ts - t < DCR_RATE_WINDOW_MS);
+        if (recent.length >= DCR_RATE_MAX_REQUESTS) {
+          const retryAfterSec = Math.max(1, Math.ceil((recent[0] + DCR_RATE_WINDOW_MS - ts) / 1000));
+          sendJson(
+            res,
+            429,
+            { error: 'too_many_requests', error_description: 'Too many client registration requests. Try again later.' },
+            { 'Retry-After': String(retryAfterSec) },
+          );
+          return;
+        }
+        recent.push(ts);
+        dcrRegisterTimestamps.set(rlKey, recent);
+
+        if (dcrClients.size >= MAX_DCR_CLIENTS) {
+          sendJson(res, 429, { error: 'too_many_clients', error_description: `Maximum of ${MAX_DCR_CLIENTS} registered OAuth clients reached.` });
+          return;
+        }
+
         const input = JSON.parse((await readRawBody(req)) || '{}');
         const redirectUris = Array.isArray(input?.redirect_uris)
           ? input.redirect_uris.filter((u) => isAllowedRedirectUri(u))
@@ -907,6 +1041,7 @@ export function createNativeMcpGateway({
       }
 
       if (pathname === '/oauth/authorize' && (req.method === 'GET' || req.method === 'POST')) {
+        pruneExpiredAuth();
         const params = req.method === 'POST'
           ? parseFormOrJsonBody(await readRawBody(req), req.headers['content-type'] || '')
           : Object.fromEntries(searchParams.entries());
@@ -924,18 +1059,35 @@ export function createNativeMcpGateway({
           return;
         }
         const registered = dcrClients.get(clientId);
-        if (registered && !registered.redirectUris.includes(redirectUri)) {
+        if (!registered) {
+          sendJson(res, 400, { error: 'invalid_client', error_description: 'client_id is not registered.' });
+          return;
+        }
+        if (!registered.redirectUris.includes(redirectUri)) {
           sendJson(res, 400, { error: 'invalid_redirect_uri', error_description: 'redirect_uri does not match registered client.' });
           return;
         }
 
         if (req.method === 'GET') {
+          while (authorizeNonces.size >= MAX_AUTHORIZE_NONCES) {
+            const oldestKey = authorizeNonces.keys().next().value;
+            if (oldestKey === undefined) break;
+            authorizeNonces.delete(oldestKey);
+          }
+          const csrfToken = randomBytes(24).toString('base64url');
+          authorizeNonces.set(csrfToken, {
+            clientId,
+            redirectUri,
+            codeChallenge,
+            expiresAt: now() + AUTHORIZE_NONCE_TTL_MS,
+          });
           const html = [
             '<!doctype html><html><head><meta charset="utf-8"><title>Authorize Gemini Web ACP</title></head>',
             '<body style="font-family:system-ui,sans-serif;max-width:460px;margin:48px auto;padding:0 16px">',
             `<h2>Authorize ${escapeHtml(PACKAGE_NAME)} Native MCP</h2>`,
             '<p>Enter your local Native MCP passcode (stored in <code>native-mcp-secret.txt</code>) to authorize this Custom App:</p>',
             '<form method="POST" action="/oauth/authorize">',
+            `<input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">`,
             `<input type="hidden" name="client_id" value="${escapeHtml(clientId)}">`,
             `<input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">`,
             `<input type="hidden" name="state" value="${escapeHtml(state)}">`,
@@ -949,17 +1101,66 @@ export function createNativeMcpGateway({
           return;
         }
 
+        const ts = now();
+        const rlKey = rateLimitKey(req);
+        const failRec = authFailures.get(rlKey);
+        if (failRec?.lockedUntil && ts < failRec.lockedUntil) {
+          const retryAfterSec = Math.max(1, Math.ceil((failRec.lockedUntil - ts) / 1000));
+          res.writeHead(429, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Frame-Options': 'DENY',
+            'Retry-After': String(retryAfterSec),
+          });
+          res.end('<!doctype html><html><body><h3>Too many failed attempts. Try again later.</h3></body></html>');
+          return;
+        }
+
+        const csrfToken = String(params.csrf_token || '').trim();
+        const nonceRec = csrfToken ? authorizeNonces.get(csrfToken) : null;
+        if (csrfToken) authorizeNonces.delete(csrfToken);
+        if (
+          !nonceRec
+          || ts >= nonceRec.expiresAt
+          || nonceRec.clientId !== clientId
+          || nonceRec.redirectUri !== redirectUri
+          || nonceRec.codeChallenge !== codeChallenge
+        ) {
+          sendHtml(res, 403, '<!doctype html><html><body><h3>Invalid or expired authorization session.</h3></body></html>');
+          return;
+        }
+
         const passcode = String(params.passcode || '').trim();
         if (!safeTimingEqual(passcode, secret)) {
+          const current = (!failRec || ts - failRec.windowStart >= AUTH_FAIL_WINDOW_MS)
+            ? { count: 0, windowStart: ts, lockedUntil: 0 }
+            : failRec;
+          current.count += 1;
+          if (current.count >= AUTH_FAIL_MAX_ATTEMPTS) {
+            current.lockedUntil = ts + AUTH_FAIL_LOCKOUT_MS;
+            authFailures.set(rlKey, current);
+            const retryAfterSec = Math.max(1, Math.ceil(AUTH_FAIL_LOCKOUT_MS / 1000));
+            res.writeHead(429, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Frame-Options': 'DENY',
+              'Retry-After': String(retryAfterSec),
+            });
+            res.end('<!doctype html><html><body><h3>Too many failed attempts. Try again later.</h3></body></html>');
+            return;
+          }
+          authFailures.set(rlKey, current);
           sendHtml(res, 403, '<!doctype html><html><body><h3>Invalid passcode.</h3></body></html>');
           return;
         }
+        authFailures.delete(rlKey);
+
         const code = randomBytes(32).toString('base64url');
         authCodes.set(code, {
           clientId,
           redirectUri,
           codeChallenge,
-          expiresAt: now() + AUTH_CODE_TTL_MS,
+          expiresAt: ts + AUTH_CODE_TTL_MS,
         });
         const target = new URL(redirectUri);
         target.searchParams.set('code', code);
@@ -984,7 +1185,12 @@ export function createNativeMcpGateway({
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'Authorization code is invalid or expired.' });
             return;
           }
-          if (redirectUri && redirectUri !== record.redirectUri) {
+          const clientCheck = verifyTokenClient(req, params, record.clientId);
+          if (!clientCheck.ok) {
+            sendJson(res, 401, { error: clientCheck.error, error_description: clientCheck.error_description });
+            return;
+          }
+          if (!redirectUri || redirectUri !== record.redirectUri) {
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'redirect_uri mismatch.' });
             return;
           }
@@ -992,10 +1198,15 @@ export function createNativeMcpGateway({
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE code_verifier verification failed.' });
             return;
           }
+          const ts = now();
           const accessToken = `gwa_at_${randomBytes(32).toString('base64url')}`;
           const refreshToken = `gwa_rt_${randomBytes(32).toString('base64url')}`;
-          accessTokens.set(hashToken(accessToken), { clientId: record.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
-          refreshTokens.set(hashToken(refreshToken), { clientId: record.clientId, createdAt: now() });
+          accessTokens.set(hashToken(accessToken), { clientId: record.clientId, expiresAt: ts + ACCESS_TOKEN_TTL_MS });
+          refreshTokens.set(hashToken(refreshToken), {
+            clientId: record.clientId,
+            createdAt: ts,
+            expiresAt: ts + REFRESH_TOKEN_TTL_MS,
+          });
           savePersistedOAuthState();
           sendJson(res, 200, {
             access_token: accessToken,
@@ -1008,20 +1219,36 @@ export function createNativeMcpGateway({
         }
 
         if (grantType === 'refresh_token') {
+          const ts = now();
           const rt = String(params.refresh_token || '').trim();
-          const rec = refreshTokens.get(hashToken(rt));
-          if (!rec) {
-            sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token.' });
+          const oldHash = hashToken(rt);
+          const rec = rt ? refreshTokens.get(oldHash) : null;
+          if (!rec || !Number.isFinite(rec.expiresAt) || ts >= rec.expiresAt) {
+            if (rt) refreshTokens.delete(oldHash);
+            sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown or expired refresh_token.' });
             return;
           }
+          const clientCheck = verifyTokenClient(req, params, rec.clientId);
+          if (!clientCheck.ok) {
+            sendJson(res, 401, { error: clientCheck.error, error_description: clientCheck.error_description });
+            return;
+          }
+          // Rotate refresh_token and revoke the previous one
+          refreshTokens.delete(oldHash);
           const accessToken = `gwa_at_${randomBytes(32).toString('base64url')}`;
-          accessTokens.set(hashToken(accessToken), { clientId: rec.clientId, expiresAt: now() + ACCESS_TOKEN_TTL_MS });
+          const nextRefreshToken = `gwa_rt_${randomBytes(32).toString('base64url')}`;
+          accessTokens.set(hashToken(accessToken), { clientId: rec.clientId, expiresAt: ts + ACCESS_TOKEN_TTL_MS });
+          refreshTokens.set(hashToken(nextRefreshToken), {
+            clientId: rec.clientId,
+            createdAt: ts,
+            expiresAt: ts + REFRESH_TOKEN_TTL_MS,
+          });
           savePersistedOAuthState();
           sendJson(res, 200, {
             access_token: accessToken,
             token_type: 'Bearer',
             expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
-            refresh_token: rt,
+            refresh_token: nextRefreshToken,
             scope: 'mcp:tools',
           });
           return;
@@ -1062,7 +1289,10 @@ export function createNativeMcpGateway({
         if (req.method === 'GET') {
           const sid = headerSid || randomUUID();
           if (!mcpSessions.has(sid)) {
+            pruneMcpSessions({ reserveSlots: 1 });
             mcpSessions.set(sid, { createdAt: now(), lastSeenAt: now(), sseClients: new Set() });
+          } else {
+            mcpSessions.get(sid).lastSeenAt = now();
           }
           const sess = mcpSessions.get(sid);
           res.writeHead(200, {
@@ -1089,9 +1319,13 @@ export function createNativeMcpGateway({
           let sid = headerSid;
           if (isInit && !sid) {
             sid = randomUUID();
+            pruneMcpSessions({ reserveSlots: 1 });
             mcpSessions.set(sid, { createdAt: now(), lastSeenAt: now(), sseClients: new Set() });
           } else if (sid && !mcpSessions.has(sid)) {
+            pruneMcpSessions({ reserveSlots: 1 });
             mcpSessions.set(sid, { createdAt: now(), lastSeenAt: now(), sseClients: new Set() });
+          } else if (sid && mcpSessions.has(sid)) {
+            mcpSessions.get(sid).lastSeenAt = now();
           }
           const responses = [];
           for (const msg of messages) {
@@ -1137,6 +1371,7 @@ export function createNativeMcpGateway({
     reqStream.method = method;
     reqStream.url = `${parsed.pathname}${parsed.search}`;
     reqStream.headers = rawHeaders;
+    reqStream.socket = init.socket ?? { remoteAddress: '127.0.0.1' };
 
     const resBody = new PassThrough();
     let statusCode = 200;
@@ -1205,10 +1440,12 @@ export function createNativeMcpGateway({
     broadcastToolsChanged,
     hasAuthorizedClients() {
       pruneExpiredAuth();
+      pruneMcpSessions();
       return accessTokens.size > 0 || refreshTokens.size > 0 || mcpSessions.size > 0 || bearerClientBound;
     },
     status() {
       pruneExpiredAuth();
+      pruneMcpSessions();
       const addr = server.listening ? server.address() : null;
       return {
         listening: Boolean(server.listening),

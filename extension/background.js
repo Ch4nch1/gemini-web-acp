@@ -394,7 +394,7 @@
 
   function releaseSendMutex(turnId) {
     if (!sendLockHolder) return;
-    if (turnId && sendLockHolder.turnId !== turnId) return;
+    if (!turnId || sendLockHolder.turnId !== turnId) return;
     clearTimeout(sendLockHolder.autoReleaseTimer);
     sendLockHolder = null;
     const next = sendLockWaiters.shift();
@@ -842,23 +842,25 @@
           return;
         }
 
+        const rec = await ensureSessionTab({
+          sessionId,
+          conversationUrl: payload.conversationUrl || null,
+          newChat: Boolean(payload.newChat),
+        });
+
         await acquireSendMutex(turnId);
         try {
-          const rec = await ensureSessionTab({
-            sessionId,
-            conversationUrl: payload.conversationUrl || null,
-            newChat: Boolean(payload.newChat),
-          });
-          rec.allowUrlMigration = Boolean(payload.newChat || !parseConversationId(payload.conversationUrl || rec.conversationUrl || ''));
-          rec.activeTurnId = turnId;
-          rec.generating = true;
-          rec.updatedAt = Date.now();
+          const current = sessionTabs.get(sessionId) || rec;
+          current.allowUrlMigration = Boolean(payload.newChat || !parseConversationId(payload.conversationUrl || current.conversationUrl || ''));
+          current.activeTurnId = turnId;
+          current.generating = true;
+          current.updatedAt = Date.now();
           ensureRotationLoop();
           await persistPoolToSessionStorage();
 
-          await activateTabQuietly(rec.tabId);
+          await activateTabQuietly(current.tabId);
 
-          const ack = await sendTabMessageWithRetry(rec.tabId, {
+          const ack = await sendTabMessageWithRetry(current.tabId, {
             type: 'GWA_RUN_TURN',
             payload: {
               ...payload,
@@ -866,14 +868,14 @@
               turnId,
             },
           });
-          replyOk({ accepted: true, tabId: rec.tabId, ...ack });
+          replyOk({ accepted: true, tabId: current.tabId, ...ack });
         } catch (err) {
           releaseSendMutex(turnId);
-          const rec = sessionTabs.get(sessionId);
-          if (rec && rec.activeTurnId === turnId) {
-            rec.generating = false;
-            rec.activeTurnId = null;
-            rec.allowUrlMigration = false;
+          const current = sessionTabs.get(sessionId);
+          if (current && current.activeTurnId === turnId) {
+            current.generating = false;
+            current.activeTurnId = null;
+            current.allowUrlMigration = false;
           }
           throw err;
         }
@@ -924,14 +926,15 @@
           replyOk({ cancelled: false, reason: 'no_bound_tab' });
           return;
         }
+        const effectiveTurnId = payload.turnId || rec.activeTurnId || null;
         rec.generating = false;
         rec.activeTurnId = null;
         rec.allowUrlMigration = false;
-        releaseSendMutex(payload.turnId);
+        releaseSendMutex(effectiveTurnId);
         await persistPoolToSessionStorage();
         const res = await sendTabMessageWithRetry(rec.tabId, {
           type: 'GWA_STOP_TURN',
-          turnId: payload.turnId || null,
+          turnId: effectiveTurnId,
         }, { maxWaitMs: 4000 }).catch(() => ({ clickedStop: false }));
         replyOk({ cancelled: true, tabId: rec.tabId, ...res });
         return;

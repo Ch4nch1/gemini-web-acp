@@ -173,6 +173,11 @@ class StdioMcpClient {
       this.closed = true;
       this.#failAll(new McpStdioError(`MCP server "${this.name}" exited (code ${code ?? 'null'}, signal ${signal ?? 'none'}).`));
     });
+    this.child.stdin.on('error', (error) => {
+      if (this.closed) return;
+      this.closed = true;
+      this.#failAll(new McpStdioError(`MCP server "${this.name}" stdin error: ${error.message}`));
+    });
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', (chunk) => {
       this.stderrTail = `${this.stderrTail}${chunk}`.slice(-MAX_STDERR_CHARS);
@@ -309,7 +314,7 @@ export class SessionMcpRegistry {
     if (existing && existing.signature === signature) return;
     if (existing) this.closeSession(sessionId);
     if (servers.length === 0) return;
-    this.sessions.set(sessionId, { signature, servers, clients: new Map(), tools: null, owners: null });
+    this.sessions.set(sessionId, { signature, servers, clients: new Map(), tools: null, owners: null, toolsPromise: null });
   }
 
   #state(sessionId) {
@@ -320,69 +325,98 @@ export class SessionMcpRegistry {
     const state = this.#state(sessionId);
     if (!state) return [];
     if (state.tools) return state.tools;
-    const tools = [];
-    const owners = new Map();
-    for (const server of state.servers) {
-      if (tools.length >= MAX_MCP_TOOLS_PER_SESSION) break;
-      let client = state.clients.get(server.name);
-      const createdHere = !client;
+    if (state.toolsPromise) return state.toolsPromise;
+    if (signal?.aborted) return [];
+
+    let discovery;
+    discovery = (async () => {
+      const tools = [];
+      const owners = new Map();
+      let hadError = false;
+      let wasAborted = Boolean(signal?.aborted);
       try {
-        if (!client) {
-          client = this.createClient(server);
-          state.clients.set(server.name, client);
-          await client.initialize({ signal });
-        }
-        const listed = await client.listTools({ signal });
-        for (const tool of listed) {
+        for (const server of state.servers) {
+          if (signal?.aborted) {
+            wasAborted = true;
+            break;
+          }
           if (tools.length >= MAX_MCP_TOOLS_PER_SESSION) break;
-          if (!isPlainObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) continue;
-          const toolName = tool.name.trim();
-          const qualified = qualifyToolName(server.name, toolName);
-          if (owners.has(qualified)) continue;
-          const rawAnnotations = isPlainObject(tool.annotations) ? tool.annotations : {};
-          const readOnlyHint = rawAnnotations.readOnlyHint === true;
-          const destructiveHint = readOnlyHint ? false : (rawAnnotations.destructiveHint === true);
-          const idempotentHint = rawAnnotations.idempotentHint === true;
-          const openWorldHint = rawAnnotations.openWorldHint === true;
-          const annotations = {
-            readOnlyHint,
-            destructiveHint,
-            idempotentHint,
-            openWorldHint,
-          };
-          owners.set(qualified, {
-            server: server.name,
-            tool: toolName,
-            readOnlyHint,
-            destructiveHint,
-            idempotentHint,
-            openWorldHint,
-            annotations,
-          });
-          tools.push({
-            name: qualified,
-            description: typeof tool.description === 'string' ? tool.description : '',
-            inputSchema: isPlainObject(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
-            readOnlyHint,
-            destructiveHint,
-            idempotentHint,
-            openWorldHint,
-            annotations,
-            mcpServer: server.name,
-            mcpTool: toolName,
-          });
+          let client = state.clients.get(server.name);
+          const createdHere = !client;
+          try {
+            if (!client) {
+              client = this.createClient(server);
+              state.clients.set(server.name, client);
+              await client.initialize({ signal });
+            }
+            const listed = await client.listTools({ signal });
+            for (const tool of listed) {
+              if (tools.length >= MAX_MCP_TOOLS_PER_SESSION) break;
+              if (!isPlainObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) continue;
+              const toolName = tool.name.trim();
+              const qualified = qualifyToolName(server.name, toolName);
+              if (owners.has(qualified)) continue;
+              const rawAnnotations = isPlainObject(tool.annotations) ? tool.annotations : {};
+              const readOnlyHint = rawAnnotations.readOnlyHint === true;
+              const destructiveHint = readOnlyHint ? false : (rawAnnotations.destructiveHint === true);
+              const idempotentHint = rawAnnotations.idempotentHint === true;
+              const openWorldHint = rawAnnotations.openWorldHint === true;
+              const annotations = {
+                readOnlyHint,
+                destructiveHint,
+                idempotentHint,
+                openWorldHint,
+              };
+              owners.set(qualified, {
+                server: server.name,
+                tool: toolName,
+                readOnlyHint,
+                destructiveHint,
+                idempotentHint,
+                openWorldHint,
+                annotations,
+              });
+              tools.push({
+                name: qualified,
+                description: typeof tool.description === 'string' ? tool.description : '',
+                inputSchema: isPlainObject(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
+                readOnlyHint,
+                destructiveHint,
+                idempotentHint,
+                openWorldHint,
+                annotations,
+                mcpServer: server.name,
+                mcpTool: toolName,
+              });
+            }
+          } catch (error) {
+            hadError = true;
+            if (signal?.aborted || error?.code === 'ERR_ABORTED') {
+              wasAborted = true;
+            }
+            if (createdHere && client) {
+              state.clients.delete(server.name);
+              try { client.close(); } catch {}
+            }
+            this.log({ event: 'session_mcp_unavailable', server: server.name, detail: String(error?.message || error).slice(0, 200) });
+            if (wasAborted) break;
+          }
         }
-      } catch (error) {
-        if (createdHere && client) {
-          state.clients.delete(server.name);
-          try { client.close(); } catch {}
+        const stillCurrent = this.sessions.get(sessionId) === state;
+        if (stillCurrent && !wasAborted && (!hadError || tools.length > 0)) {
+          state.tools = tools;
+          state.owners = owners;
         }
-        this.log({ event: 'session_mcp_unavailable', server: server.name, detail: String(error?.message || error).slice(0, 200) });
+        return tools;
+      } finally {
+        if (state.toolsPromise === discovery) {
+          state.toolsPromise = null;
+        }
       }
-    }
-    state.tools = tools;
-    state.owners = owners;
-    return tools;
+    })();
+
+    state.toolsPromise = discovery;
+    return discovery;
   }
 
   async listTools(sessionId, options) {

@@ -220,6 +220,7 @@ export class WebTaskCoordinator {
     this.tunnelStatusProvider = tunnelStatusProvider;
     this.cachedTunnelStatus = null;
     this.cachedTunnelStatusAt = 0;
+    this.tunnelStatusInFlight = null;
     this.autoBootstrap = new AutoBootstrapTracker();
     this.autoBootstrapEnabled = isAutoBootstrapEnabled(env);
     this.defaultTransport = defaultTransport;
@@ -1506,16 +1507,30 @@ export class WebTaskCoordinator {
     if (!force && this.cachedTunnelStatus && ts - this.cachedTunnelStatusAt < 10_000) {
       return this.cachedTunnelStatus;
     }
+    if (!force && this.tunnelStatusInFlight) {
+      return this.tunnelStatusInFlight;
+    }
     const gwPort = this.nativeMcpGateway?.status?.()?.port || resolveNativeMcpPort(this.env);
-    const computed = typeof this.tunnelStatusProvider === 'function'
-      ? await this.tunnelStatusProvider({ gatewayPort: gwPort, env: this.env })
-      : await getTunnelStatusAsync({ gatewayPort: gwPort, env: this.env });
-    this.cachedTunnelStatus = computed;
-    this.cachedTunnelStatusAt = this.now();
-    return computed;
+    let run;
+    run = (async () => {
+      try {
+        const computed = typeof this.tunnelStatusProvider === 'function'
+          ? await this.tunnelStatusProvider({ gatewayPort: gwPort, env: this.env })
+          : await getTunnelStatusAsync({ gatewayPort: gwPort, env: this.env });
+        this.cachedTunnelStatus = computed;
+        this.cachedTunnelStatusAt = this.now();
+        return computed;
+      } finally {
+        if (this.tunnelStatusInFlight === run) {
+          this.tunnelStatusInFlight = null;
+        }
+      }
+    })();
+    this.tunnelStatusInFlight = run;
+    return run;
   }
 
-  getNativeMcpHealth() {
+  async getNativeMcpHealth() {
     if (!this.nativeMcpGateway) {
       return {
         enabled: false,
@@ -1528,7 +1543,7 @@ export class WebTaskCoordinator {
     }
     const gw = this.nativeMcpGateway.status();
     const clientBound = Boolean(this.nativeMcpGateway.hasAuthorizedClients?.());
-    const tunnel = this.getTunnelStatus();
+    const tunnel = await this.getTunnelStatusAsync();
     const gatewayReachable = Boolean(gw.listening || this.nativeMcpGateway.allowInProcessAuto === true);
     return {
       enabled: true,
@@ -2736,7 +2751,7 @@ export function createDaemonServer({
         browser: browser.status(),
         preferences: effectiveCoordinator.getPreferences(),
         webcodex: wcStatus,
-        nativeMcp: effectiveCoordinator.getNativeMcpHealth(),
+        nativeMcp: await effectiveCoordinator.getNativeMcpHealth(),
         quotaCircuit: effectiveCoordinator.getQuotaCircuit(),
         tasks: store.counts(),
         activeSessionsCount: effectiveCoordinator.inFlightTasks.size,
@@ -3293,7 +3308,7 @@ export async function startDaemon(env = process.env) {
       onToolEvent: (taskId, evt) => coordinator.emitTaskEvent(taskId, evt),
       requestToolPermission: (taskId, opts) => coordinator.requestToolPermission(taskId, opts),
       requestUserElicitation: (taskId, opts) => coordinator.requestUserElicitation(taskId, opts),
-      tunnelActive: () => Boolean(coordinator.getTunnelStatus?.()?.funnelActive),
+      tunnelActive: async () => Boolean((await coordinator.getTunnelStatusAsync?.())?.funnelActive),
       standbyGrantsFile: standbyGrantsPath(env) || join(stateDir(env), 'native-mcp-standby-grants.json'),
       standbyGrantTtlMs: DEFAULT_STANDBY_GRANT_TTL_MS,
       env,

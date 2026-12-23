@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -112,4 +112,55 @@ test('standby grants file never lingers after a clean tmpdir sweep', () => {
     rmSync(dir, { recursive: true, force: true });
   }
   assert.equal(existsSync(file), false);
+});
+
+test('GWA-1 & GWA-6: standby roots resolve symlinks, fail closed on broken symlinks and multi-path escapes, and log atomic save failures', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gwa-standby-gwa16-'));
+  const repoDir = join(dir, 'repo');
+  const outsideDir = join(dir, 'outside');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'secret.txt'), 'nope');
+  const escapeLink = join(repoDir, 'escape-link');
+  symlinkSync(outsideDir, escapeLink);
+  const brokenLink = join(repoDir, 'broken-link');
+  symlinkSync(join(dir, 'does-not-exist'), brokenLink);
+
+  try {
+    // Symlink escaping repoDir must be rejected even for a non-existent child beneath it
+    assert.equal(isPathWithinStandbyRoots([repoDir], join(escapeLink, 'secret.txt')), false);
+    assert.equal(isPathWithinStandbyRoots([repoDir], join(escapeLink, 'new-file.txt')), false);
+    // Broken symlink fails closed
+    assert.equal(isPathWithinStandbyRoots([repoDir], brokenLink), false);
+    // Non-existent file directly inside repoDir resolves deepest existing ancestor and passes
+    assert.equal(isPathWithinStandbyRoots([repoDir], join(repoDir, 'sub', 'future.txt')), true);
+
+    // Multi-location check: valid first path + escaping second path must NOT match
+    const nowMs = 1_700_000_000_000;
+    const key = 'native_mcp:edit_project_files:edit';
+    const grants = [{ grantKey: key, roots: [repoDir], grantedAt: nowMs, expiresAt: nowMs + 60_000 }];
+    assert.equal(
+      findMatchingStandbyGrant(grants, key, { callPaths: [join(repoDir, 'a.txt'), join(escapeLink, 'secret.txt')], nowMs }),
+      null,
+    );
+    assert.ok(
+      findMatchingStandbyGrant(grants, key, { callPaths: [join(repoDir, 'a.txt'), join(repoDir, 'b.txt')], nowMs }),
+    );
+
+    // Atomic save leaves no .tmp artifacts behind and logs failures instead of swallowing silently
+    const okFile = join(dir, 'ok-grants.json');
+    assert.equal(saveStandbyGrants(okFile, grants, { nowMs }), true);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.includes('.tmp')), []);
+
+    const logs = [];
+    // Using an existing directory as the target file forces rename/write failure
+    const failingTarget = join(dir, 'target-is-dir');
+    mkdirSync(failingTarget, { recursive: true });
+    assert.equal(saveStandbyGrants(failingTarget, grants, { nowMs, log: (entry) => logs.push(entry) }), false);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].event, 'standby_grants_save_failed');
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.tmp')), [], 'failed save must clean up temp file');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -262,3 +262,77 @@ test('SessionMcpRegistry preserves full MCP 2025-06-18 ToolAnnotations (readOnly
     registry.closeAll();
   }
 });
+
+test('GWA-6: SessionMcpRegistry deduplicates concurrent discovery and does not permanently cache [] after abort or failure', async () => {
+  let initCalls = 0;
+  let shouldFail = true;
+  const registry = new SessionMcpRegistry({
+    createClient: () => ({
+      async initialize({ signal } = {}) {
+        initCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (signal?.aborted) {
+          const err = new Error('aborted');
+          err.code = 'ERR_ABORTED';
+          throw err;
+        }
+        if (shouldFail) throw new Error('temporary startup error');
+      },
+      async listTools() {
+        return [{ name: 'ping', description: 'ok', inputSchema: { type: 'object', properties: {} } }];
+      },
+      async callTool() { return { isError: false, output: 'ok', images: [] }; },
+      close() {},
+    }),
+  });
+
+  try {
+    registry.setServers('s-dedupe', [{ name: 'srv', command: process.execPath, args: ['-v'] }]);
+
+    // 1. Concurrent listTools calls share a single in-flight discovery promise; failure does not cache []
+    const [r1, r2] = await Promise.all([
+      registry.listTools('s-dedupe'),
+      registry.listTools('s-dedupe'),
+    ]);
+    assert.deepEqual(r1, []);
+    assert.deepEqual(r2, []);
+    assert.equal(initCalls, 1, 'concurrent callers must share one discovery promise');
+
+    // 2. Subsequent aborted call also does not poison cache with []
+    const ac = new AbortController();
+    ac.abort();
+    const rAborted = await registry.listTools('s-dedupe', { signal: ac.signal });
+    assert.deepEqual(rAborted, []);
+    assert.equal(initCalls, 1, 'pre-aborted signal must not spawn discovery');
+
+    // 3. Once upstream recovers, discovery retries and succeeds
+    shouldFail = false;
+    const r3 = await registry.listTools('s-dedupe');
+    assert.equal(r3.length, 1);
+    assert.equal(r3[0].name, 'srv__ping');
+    assert.equal(initCalls, 2);
+
+    // 4. Subsequent call hits cache without re-initializing
+    const r4 = await registry.listTools('s-dedupe');
+    assert.equal(r4.length, 1);
+    assert.equal(initCalls, 2);
+  } finally {
+    registry.closeAll();
+  }
+});
+
+test('GWA-6: StdioMcpClient absorbs child stdin EPIPE errors without crashing the host process', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gwa-mcp-epipe-'));
+  const exitEarly = join(dir, 'exit-early.mjs');
+  // Close stdin immediately and exit before the parent writes
+  writeFileSync(exitEarly, 'process.stdin.destroy(); process.exit(0);\n');
+  const registry = new SessionMcpRegistry({ discoveryTimeoutMs: 500 });
+  try {
+    registry.setServers('s-epipe', [{ name: 'epipe', command: process.execPath, args: [exitEarly] }]);
+    const tools = await registry.listTools('s-epipe');
+    assert.deepEqual(tools, []);
+  } finally {
+    registry.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

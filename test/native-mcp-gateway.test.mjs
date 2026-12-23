@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +17,21 @@ const gwUrl = (path = '') => makeUrl('http:', '127.0.0.1:18770', path);
 
 function pkceChallenge(verifier) {
   return createHash('sha256').update(verifier, 'utf8').digest('base64url');
+}
+
+function extractCsrfToken(html) {
+  const match = String(html || '').match(/name="csrf_token"\s+value="([^"]+)"/);
+  assert.ok(match && match[1], 'expected csrf_token hidden input in consent HTML');
+  return match[1];
+}
+
+async function fetchAuthorizeCsrf(gw, { clientId, redirectUri, challenge, state = '' }) {
+  const res = await gw.fetch(
+    gwUrl(`/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${state ? `&state=${encodeURIComponent(state)}` : ''}`),
+  );
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  return { html, csrfToken: extractCsrfToken(html) };
 }
 
 test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enforces OAuth 2.1 PKCE S256 + DCR', async () => {
@@ -83,16 +98,19 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
     const verifier = 'verifier_abcdefghijklmnopqrstuvwxyz0123456789_PKCE';
     const challenge = pkceChallenge(verifier);
 
-    const consentPage = await gw.fetch(
-      gwUrl(`/oauth/authorize?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(callbackUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=xyz123`),
-    );
-    assert.equal(consentPage.status, 200);
-    assert.match(await consentPage.text(), /Authorize gemini-web-acp Native MCP/);
+    const { html: consentHtml, csrfToken: csrf1 } = await fetchAuthorizeCsrf(gw, {
+      clientId: client.client_id,
+      redirectUri: callbackUri,
+      challenge,
+      state: 'xyz123',
+    });
+    assert.match(consentHtml, /Authorize gemini-web-acp Native MCP/);
 
     const wrongPass = await gw.fetch(gwUrl('/oauth/authorize'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
+        csrf_token: csrf1,
         client_id: client.client_id,
         redirect_uri: callbackUri,
         state: 'xyz123',
@@ -103,10 +121,17 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
     });
     assert.equal(wrongPass.status, 403);
 
+    const { csrfToken: csrf2 } = await fetchAuthorizeCsrf(gw, {
+      clientId: client.client_id,
+      redirectUri: callbackUri,
+      challenge,
+      state: 'xyz123',
+    });
     const approved = await gw.fetch(gwUrl('/oauth/authorize'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
+        csrf_token: csrf2,
         client_id: client.client_id,
         redirect_uri: callbackUri,
         state: 'xyz123',
@@ -127,6 +152,8 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         code: authCode,
         redirect_uri: callbackUri,
         code_verifier: 'wrong_verifier',
@@ -140,6 +167,8 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         code: authCode,
         redirect_uri: callbackUri,
         code_verifier: verifier,
@@ -148,10 +177,16 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
     assert.equal(replayRes.status, 400);
 
     // Fresh approval + valid PKCE verifier succeeds and mints Bearer + refresh token
+    const { csrfToken: csrf3 } = await fetchAuthorizeCsrf(gw, {
+      clientId: client.client_id,
+      redirectUri: callbackUri,
+      challenge,
+    });
     const approved2 = await gw.fetch(gwUrl('/oauth/authorize'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
+        csrf_token: csrf3,
         client_id: client.client_id,
         redirect_uri: callbackUri,
         code_challenge: challenge,
@@ -165,6 +200,8 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         code: code2,
         redirect_uri: callbackUri,
         code_verifier: verifier,
@@ -180,12 +217,28 @@ test('Native MCP Gateway isolates /internal/* & /ws/extension (hard 404) and enf
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'refresh_token',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         refresh_token: tokens.refresh_token,
       }).toString(),
     });
     assert.equal(refreshRes.status, 200);
     const refreshed = await refreshRes.json();
     assert.ok(refreshed.access_token.startsWith('gwa_at_'));
+    assert.notEqual(refreshed.refresh_token, tokens.refresh_token, 'refresh_token must rotate');
+
+    // Old refresh_token is revoked after rotation
+    const oldRtRes = await gw.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        refresh_token: tokens.refresh_token,
+      }).toString(),
+    });
+    assert.equal(oldRtRes.status, 400);
   } finally {
     await gw.close();
   }
@@ -750,19 +803,27 @@ test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) o
   });
 
   let issuedTokens = null;
+  let persistedClient = null;
   try {
     const reg = await (await gw1.fetch(gwUrl('/oauth/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_name: 'Cloud MCP Client', redirect_uris: [callbackUri] }),
     })).json();
+    persistedClient = reg;
 
     const verifier = 'persist_verifier_abcdefghijklmnopqrstuvwxyz0123456789';
     const challenge = pkceChallenge(verifier);
+    const { csrfToken } = await fetchAuthorizeCsrf(gw1, {
+      clientId: reg.client_id,
+      redirectUri: callbackUri,
+      challenge,
+    });
     const authRes = await gw1.fetch(gwUrl('/oauth/authorize'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
+        csrf_token: csrfToken,
         client_id: reg.client_id,
         redirect_uri: callbackUri,
         code_challenge: challenge,
@@ -776,6 +837,8 @@ test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) o
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
         code,
         redirect_uri: callbackUri,
         code_verifier: verifier,
@@ -818,10 +881,14 @@ test('Native MCP Gateway persists only SHA-256 token digests (zero raw tokens) o
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'refresh_token',
+        client_id: persistedClient.client_id,
+        client_secret: persistedClient.client_secret,
         refresh_token: issuedTokens.refresh_token,
       }).toString(),
     })).json();
     assert.ok(refreshed.access_token.startsWith('gwa_at_'));
+    assert.ok(refreshed.refresh_token.startsWith('gwa_rt_'));
+    assert.notEqual(refreshed.refresh_token, issuedTokens.refresh_token);
   } finally {
     await gw2.close();
     rmSync(stateRoot, { recursive: true, force: true });
@@ -1040,6 +1107,422 @@ test('Native MCP Gateway admits trusted local loopback mcp-bridge mutations even
     );
     assert.equal(publicHost.result.isError, true);
     assert.match(publicHost.result.content[0].text, /Tailscale funnel is active/);
+
+    // 4. Non-loopback or missing socket remoteAddress -> blocked (GWA-2)
+    const remoteRes = await (await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+        'X-Gwa-Local-Bridge': '1',
+      },
+      socket: { remoteAddress: '10.0.0.5' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'run_shell', arguments: { command: 'echo bad-remote' } },
+      }),
+    })).json();
+    assert.equal(remoteRes.result.isError, true);
+    assert.match(remoteRes.result.content[0].text, /Tailscale funnel is active/);
+
+    const missingRemoteRes = await (await gw.fetch(gwUrl('/mcp'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+        'X-Gwa-Local-Bridge': '1',
+      },
+      socket: {},
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'run_shell', arguments: { command: 'echo no-remote' } },
+      }),
+    })).json();
+    assert.equal(missingRemoteRes.result.isError, true);
+    assert.match(missingRemoteRes.result.content[0].text, /Tailscale funnel is active/);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('GWA-1 & GWA-2: localBridge cannot bypass active ACP turn gates and standby checks all canonical locations', async () => {
+  const secret = 'test_native_mcp_secret_gwa12_0123456789abcdef';
+  const dir = mkdtempSync(join(tmpdir(), 'gwa-nmcp-gwa12-'));
+  const wsDir = join(dir, 'ws');
+  const outDir = join(dir, 'outside');
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  symlinkSync(outDir, join(wsDir, 'sym-out'));
+  writeFileSync(join(wsDir, 'ok.txt'), 'ok\n');
+  const grantsFile = join(dir, 'standby.json');
+  writeFileSync(grantsFile, `${JSON.stringify({
+    schemaVersion: 1,
+    grants: [{
+      grantKey: 'native_mcp:edit_project_files:edit',
+      roots: [wsDir, process.cwd()],
+      grantedAt: Date.now() - 1000,
+      expiresAt: Date.now() + 600_000,
+    }],
+  })}\n`, { mode: 0o600 });
+
+  const permissionPrompts = [];
+  const gw = createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    standbyGrantsFile: grantsFile,
+    requestToolPermission: async (_taskId, req) => {
+      permissionPrompts.push(req.name);
+      return false;
+    },
+  });
+
+  const callLocal = async (id, name, args) => (await gw.fetch(gwUrl('/mcp'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'Content-Type': 'application/json',
+      'X-Gwa-Local-Bridge': '1',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+  })).json();
+
+  try {
+    // Active PLAN turn + localBridge header -> still blocked by Plan Mode Read-Only Gate
+    gw.registerActiveTurn({
+      taskId: 'plan-t',
+      sessionId: 'plan-s',
+      cwd: wsDir,
+      roots: [wsDir],
+      mode: 'plan',
+      approvalMode: 'default',
+      generation: '0:r0',
+    });
+    const planBlocked = await callLocal(1, 'run_shell', { command: 'echo bypass' });
+    assert.equal(planBlocked.result.isError, true);
+    assert.match(planBlocked.result.content[0].text, /Plan Mode Read-Only Gate/);
+    gw.unregisterActiveTurn('plan-t');
+
+    // Active TASK turn + localBridge header -> still requires HITL permission
+    gw.registerActiveTurn({
+      taskId: 'task-t',
+      sessionId: 'task-s',
+      cwd: wsDir,
+      roots: [wsDir],
+      mode: 'task',
+      approvalMode: 'default',
+      generation: '0:r0',
+    });
+    const hitlDenied = await callLocal(2, 'run_shell', { command: 'echo bypass-hitl' });
+    assert.equal(hitlDenied.result.isError, true);
+    assert.match(hitlDenied.result.content[0].text, /Permission denied/);
+    assert.equal(permissionPrompts.length, 1);
+    gw.unregisterActiveTurn('task-t');
+
+    // Turnless standby with multiple locations where locations[0] is inside cwd and locations[1] escapes via symlink
+    const escapeSym = join(process.cwd(), 'test-gwa1-tmp-escape-symlink');
+    try {
+      symlinkSync(outDir, escapeSym);
+      const escapeRes = await (await gw.fetch(gwUrl('/mcp'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'edit_project_files',
+            arguments: {
+              operations: [
+                { op: 'replace', path: 'package.json', old_text: 'never-matches', new_text: 'never-matches' },
+                { op: 'create', path: 'test-gwa1-tmp-escape-symlink/evil.txt', content: 'pwn' },
+              ],
+            },
+          },
+        }),
+      })).json();
+      assert.equal(escapeRes.result.isError, true);
+      assert.match(escapeRes.result.content[0].text, /No [Aa]ctive (ACP )?[Tt]urn|No standby authorization|has no standby/);
+      assert.equal(existsSync(join(outDir, 'evil.txt')), false);
+    } finally {
+      rmSync(escapeSym, { force: true });
+    }
+    // Turnless multi-worktree call resolves projectTargets -> callCwd BEFORE admitTurnlessMutation
+    const wtRoot = join(dir, 'wt-root');
+    const wtA = join(wtRoot, 'alpha');
+    const wtB = join(wtRoot, 'beta');
+    mkdirSync(wtA, { recursive: true });
+    mkdirSync(wtB, { recursive: true });
+    const wtGrants = join(dir, 'wt-grants.json');
+    writeFileSync(wtGrants, `${JSON.stringify({
+      schemaVersion: 1,
+      grants: [{
+        grantKey: 'native_mcp:run_shell:cmd:git:status',
+        roots: [realpathSync(wtA)],
+        grantedAt: Date.now() - 1000,
+        expiresAt: Date.now() + 600_000,
+      }],
+    })}\n`, { mode: 0o600 });
+    const gwWt = createNativeMcpGateway({
+      gatewaySecret: secret,
+      builtinToolsEnabled: false,
+      standbyGrantsFile: wtGrants,
+      webcodex: {
+        resolveTargets: async () => [
+          { gitRoot: realpathSync(wtA), projectName: 'alpha' },
+          { gitRoot: realpathSync(wtB), projectName: 'beta' },
+        ],
+        resolveContext: async () => ({ tools: [] }),
+        callTool: async (_name, _args, opts) => ({ isError: false, output: `cwd:${opts.cwd}` }),
+      },
+    });
+    try {
+      const wtAllowed = await (await gwWt.fetch(gwUrl('/mcp'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'run_shell', arguments: { command: 'git status -sb', project: 'alpha', cwd: wtA } },
+        }),
+      })).json();
+      assert.equal(wtAllowed.result.isError, false, JSON.stringify(wtAllowed).slice(0, 300));
+      assert.match(wtAllowed.result.content[0].text, /Standby Grant admitted/);
+      assert.ok(wtAllowed.result.content[0].text.includes(realpathSync(wtA)));
+
+      const wtDenied = await (await gwWt.fetch(gwUrl('/mcp'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'run_shell', arguments: { command: 'git status -sb', project: 'beta', cwd: wtB } },
+        }),
+      })).json();
+      assert.equal(wtDenied.result.isError, true, 'grant scoped to alpha must deny beta');
+    } finally {
+      await gwWt.close();
+    }
+  } finally {
+    await gw.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GWA-3: OAuth 2.1 enforces DCR caps/rate limits, registered clients, CSRF, passcode lockout, client auth, RT rotation/TTL, and mcpSession cap/idle TTL', async () => {
+  const secret = 'test_native_mcp_secret_gwa3_0123456789abcdef';
+  let clock = 1_700_000_000_000;
+  const gw = createNativeMcpGateway({
+    gatewaySecret: secret,
+    builtinToolsEnabled: true,
+    now: () => clock,
+  });
+
+  const cb = makeUrl('https:', 'client.internal', '/cb');
+  const register = async (idx) => gw.fetch(gwUrl('/oauth/register'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: `c-${idx}`, redirect_uris: [cb] }),
+  });
+
+  try {
+    // 1. DCR sliding window rate limit (10 per minute)
+    const first10 = [];
+    for (let i = 0; i < 10; i += 1) {
+      const r = await register(i);
+      assert.equal(r.status, 201, `expected client ${i} to register`);
+      first10.push(await r.json());
+    }
+    const rl = await register(10);
+    assert.equal(rl.status, 429);
+    assert.ok(rl.headers.get('retry-after'));
+
+    // Advance past rate-limit window; hit MAX_DCR_CLIENTS (16)
+    clock += 61_000;
+    for (let i = 10; i < 16; i += 1) {
+      const r = await register(i);
+      assert.equal(r.status, 201, `expected client ${i} to register`);
+    }
+    const capRes = await register(16);
+    assert.equal(capRes.status, 429);
+    assert.equal((await capRes.json()).error, 'too_many_clients');
+
+    const client = first10[0];
+    const verifier = 'gwa3_pkce_verifier_abcdefghijklmnopqrstuvwxyz0123456789';
+    const challenge = pkceChallenge(verifier);
+
+    // 2. Unregistered client_id rejected on GET and POST /oauth/authorize
+    const unregGet = await gw.fetch(
+      gwUrl(`/oauth/authorize?client_id=unknown_client&redirect_uri=${encodeURIComponent(cb)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`),
+    );
+    assert.equal(unregGet.status, 400);
+    assert.equal((await unregGet.json()).error, 'invalid_client');
+
+    // 3. Missing CSRF nonce rejected on POST /oauth/authorize
+    const noCsrf = await gw.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: cb,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // 4. Passcode failure lockout after 5 wrong attempts
+    for (let i = 0; i < 5; i += 1) {
+      const { csrfToken } = await fetchAuthorizeCsrf(gw, { clientId: client.client_id, redirectUri: cb, challenge });
+      const bad = await gw.fetch(gwUrl('/oauth/authorize'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          csrf_token: csrfToken,
+          client_id: client.client_id,
+          redirect_uri: cb,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          passcode: 'wrong',
+        }).toString(),
+      });
+      assert.equal(bad.status, i === 4 ? 429 : 403);
+    }
+    const { csrfToken: lockedCsrf } = await fetchAuthorizeCsrf(gw, { clientId: client.client_id, redirectUri: cb, challenge });
+    const lockedRes = await gw.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: lockedCsrf,
+        client_id: client.client_id,
+        redirect_uri: cb,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    assert.equal(lockedRes.status, 429);
+
+    // Advance past lockout window -> valid approval succeeds
+    clock += 16 * 60 * 1000;
+    const { csrfToken: okCsrf } = await fetchAuthorizeCsrf(gw, { clientId: client.client_id, redirectUri: cb, challenge });
+    const okAuth = await gw.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: okCsrf,
+        client_id: client.client_id,
+        redirect_uri: cb,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    assert.equal(okAuth.status, 302);
+    const code = new URL(okAuth.headers.get('location')).searchParams.get('code');
+
+    // 5. Missing/wrong client_secret fails closed (401 invalid_client)
+    const badClient = await gw.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        client_secret: 'wrong_secret',
+        code,
+        redirect_uri: cb,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(badClient.status, 401);
+
+    // Fresh code -> exchange via HTTP Basic Auth
+    const { csrfToken: okCsrf2 } = await fetchAuthorizeCsrf(gw, { clientId: client.client_id, redirectUri: cb, challenge });
+    const okAuth2 = await gw.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: okCsrf2,
+        client_id: client.client_id,
+        redirect_uri: cb,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    const code2 = new URL(okAuth2.headers.get('location')).searchParams.get('code');
+    const basicHeader = `Basic ${Buffer.from(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`).toString('base64')}`;
+    const missingRedirect = await gw.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code2,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(missingRedirect.status, 400);
+
+    // Valid token exchange with Basic auth + refresh token expiry
+    const { csrfToken: okCsrf3 } = await fetchAuthorizeCsrf(gw, { clientId: client.client_id, redirectUri: cb, challenge });
+    const okAuth3 = await gw.fetch(gwUrl('/oauth/authorize'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: okCsrf3,
+        client_id: client.client_id,
+        redirect_uri: cb,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        passcode: secret,
+      }).toString(),
+    });
+    const code3 = new URL(okAuth3.headers.get('location')).searchParams.get('code');
+    const tokRes = await gw.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code3,
+        redirect_uri: cb,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(tokRes.status, 200);
+    const issued = await tokRes.json();
+
+    // Expire refresh token after 90-day TTL
+    clock += 91 * 24 * 3600 * 1000;
+    const expiredRt = await gw.fetch(gwUrl('/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: issued.refresh_token,
+      }).toString(),
+    });
+    assert.equal(expiredRt.status, 400);
+
+    // 6. mcpSessions idle TTL and MAX_MCP_SESSIONS cap (64)
+    for (let i = 0; i < 70; i += 1) {
+      clock += 1000;
+      await gw.fetch(gwUrl('/mcp'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: i, method: 'initialize', params: {} }),
+      });
+    }
+    assert.equal(gw.status().mcpSessions, 64);
+
+    // Advance past 30-minute idle TTL -> idle sessions evicted
+    clock += 31 * 60 * 1000;
+    assert.equal(gw.status().mcpSessions, 0);
   } finally {
     await gw.close();
   }
