@@ -45,7 +45,8 @@ const ACCESS_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
 const REFRESH_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000;
 const AUTHORIZE_NONCE_TTL_MS = 10 * 60 * 1000;
 const MAX_AUTHORIZE_NONCES = 256;
-const MAX_DCR_CLIENTS = 16;
+const MAX_DCR_CLIENTS = 32;
+const REFRESH_TOKEN_GRACE_MS = 60 * 1000;
 const DCR_RATE_WINDOW_MS = 60 * 1000;
 const DCR_RATE_MAX_REQUESTS = 10;
 const AUTH_FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -233,13 +234,13 @@ export function createNativeMcpGateway({
     ? resolve(oauthStateFile.trim())
     : '';
 
-  const dcrClients = new Map(); // clientId -> { clientId, clientSecretHash, redirectUris, clientName }
+  const dcrClients = new Map(); // clientId -> { clientId, clientSecretHash, tokenEndpointAuthMethod, redirectUris, clientName }
   const authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, expiresAt }
   const authorizeNonces = new Map(); // csrfToken -> { clientId, redirectUri, codeChallenge, expiresAt }
   const dcrRegisterTimestamps = new Map(); // rateKey -> number[]
   const authFailures = new Map(); // rateKey -> { count, windowStart, lockedUntil }
   const accessTokens = new Map(); // sha256(token) -> { clientId, expiresAt }
-  const refreshTokens = new Map(); // sha256(token) -> { clientId, createdAt, expiresAt }
+  const refreshTokens = new Map(); // sha256(token) -> { clientId, createdAt, expiresAt, graceUntil? }
   let bearerClientBound = false;
   const mcpSessions = new Map(); // mcpSessionId -> { createdAt, sseClients: Set<res>, lastSeenAt }
   // taskId -> { taskId, sessionId, sid, cwd, roots, mode, approvalMode, clientCapabilities, generation, signal }
@@ -255,9 +256,16 @@ export function createNativeMcpGateway({
       if (Array.isArray(parsed.clients)) {
         for (const c of parsed.clients) {
           if (typeof c?.clientId === 'string' && Array.isArray(c?.redirectUris)) {
+            const clientSecretHash = typeof c.clientSecretHash === 'string' && c.clientSecretHash.trim()
+              ? c.clientSecretHash.trim()
+              : null;
+            const tokenEndpointAuthMethod = typeof c.tokenEndpointAuthMethod === 'string' && c.tokenEndpointAuthMethod.trim()
+              ? c.tokenEndpointAuthMethod.trim()
+              : (clientSecretHash ? 'client_secret_post' : 'none');
             dcrClients.set(c.clientId, {
               clientId: c.clientId,
-              clientSecretHash: typeof c.clientSecretHash === 'string' ? c.clientSecretHash : '',
+              clientSecretHash,
+              tokenEndpointAuthMethod,
               redirectUris: c.redirectUris.filter((u) => isAllowedRedirectUri(u)),
               clientName: typeof c.clientName === 'string' ? c.clientName.slice(0, 120) : 'Gemini Web Custom App',
             });
@@ -281,11 +289,16 @@ export function createNativeMcpGateway({
             const expiresAt = Number.isFinite(Number(rt.expiresAt))
               ? Number(rt.expiresAt)
               : createdAt + REFRESH_TOKEN_TTL_MS;
-            if (expiresAt > ts) {
+            const graceUntil = Number.isFinite(Number(rt.graceUntil)) && Number(rt.graceUntil) > 0
+              ? Number(rt.graceUntil)
+              : null;
+            const effectiveExpiry = graceUntil !== null ? Math.min(expiresAt, graceUntil) : expiresAt;
+            if (effectiveExpiry > ts) {
               refreshTokens.set(rt.tokenHash, {
                 clientId: String(rt.clientId || ''),
                 createdAt,
                 expiresAt,
+                ...(graceUntil !== null ? { graceUntil } : {}),
               });
             }
           }
@@ -316,6 +329,7 @@ export function createNativeMcpGateway({
           clientId: rec.clientId,
           createdAt: rec.createdAt || now(),
           expiresAt: rec.expiresAt || ((rec.createdAt || now()) + REFRESH_TOKEN_TTL_MS),
+          ...(Number.isFinite(rec.graceUntil) ? { graceUntil: rec.graceUntil } : {}),
         })),
       };
       const tmpFile = `${resolvedStateFile}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
@@ -340,7 +354,10 @@ export function createNativeMcpGateway({
       if (ts >= rec.expiresAt) accessTokens.delete(tokHash);
     }
     for (const [rtHash, rec] of refreshTokens.entries()) {
-      if (!Number.isFinite(rec.expiresAt) || ts >= rec.expiresAt) refreshTokens.delete(rtHash);
+      const effectiveExpiry = Number.isFinite(rec.graceUntil)
+        ? Math.min(rec.expiresAt, rec.graceUntil)
+        : rec.expiresAt;
+      if (!Number.isFinite(effectiveExpiry) || ts >= effectiveExpiry) refreshTokens.delete(rtHash);
     }
     for (const [key, failRec] of authFailures.entries()) {
       const windowExpired = ts - failRec.windowStart >= AUTH_FAIL_WINDOW_MS;
@@ -402,21 +419,41 @@ export function createNativeMcpGateway({
     };
   }
 
-  function verifyTokenClient(req, params, expectedClientId) {
+  function hasActiveTokensForClient(clientId) {
+    const ts = now();
+    for (const rec of accessTokens.values()) {
+      if (rec.clientId === clientId && ts < rec.expiresAt) return true;
+    }
+    for (const rec of refreshTokens.values()) {
+      const effectiveExpiry = Number.isFinite(rec.graceUntil)
+        ? Math.min(rec.expiresAt, rec.graceUntil)
+        : rec.expiresAt;
+      if (rec.clientId === clientId && Number.isFinite(effectiveExpiry) && ts < effectiveExpiry) return true;
+    }
+    return false;
+  }
+
+  function verifyTokenClient(req, params, expectedClientId, { allowMissingClientId = false } = {}) {
     const { clientId, clientSecret } = extractClientCredentials(req, params);
-    if (!clientId || clientId !== expectedClientId) {
-      return { ok: false, error: 'invalid_client', error_description: 'client_id is required and must match the grant.' };
+    if (clientId) {
+      if (clientId !== expectedClientId) {
+        return { ok: false, error: 'invalid_client', error_description: 'client_id must match the grant.' };
+      }
+    } else if (!allowMissingClientId) {
+      return { ok: false, error: 'invalid_client', error_description: 'client_id is required.' };
     }
-    const registered = dcrClients.get(clientId);
-    if (!registered) {
-      return { ok: false, error: 'invalid_client', error_description: 'client_id is not registered.' };
-    }
-    if (registered.clientSecretHash) {
+    const registered = expectedClientId ? dcrClients.get(expectedClientId) : null;
+    if (
+      registered
+      && registered.tokenEndpointAuthMethod
+      && registered.tokenEndpointAuthMethod !== 'none'
+      && registered.clientSecretHash
+    ) {
       if (!clientSecret || !safeTimingEqual(hashToken(clientSecret), registered.clientSecretHash)) {
         return { ok: false, error: 'invalid_client', error_description: 'Valid client_secret is required.' };
       }
     }
-    return { ok: true, client: registered };
+    return { ok: true, client: registered || null };
   }
 
   loadPersistedOAuthState();
@@ -642,7 +679,12 @@ export function createNativeMcpGateway({
 
   async function executeMcpToolCall(name, rawArgs, { localBridge = false } = {}) {
     const callArgs = isPlainObject(rawArgs) ? rawArgs : {};
-    const { turn, reason } = selectActiveTurn(callArgs);
+    // Trusted local stdio mcp-bridge requests operate on their own local MCP host
+    // plane and must not bind to, be blocked by, or emit events into an unrelated
+    // active ACP turn running in another window.
+    const { turn, reason } = localBridge
+      ? { turn: null, reason: null }
+      : selectActiveTurn(callArgs);
     if (!turn && reason === 'ambiguous_concurrent_turns') {
       const availableWorkspaces = [...new Set([...activeTurns.values()].flatMap((t) => [
         ...(typeof t.cwd === 'string' ? [t.cwd] : []),
@@ -714,10 +756,9 @@ export function createNativeMcpGateway({
     });
 
     // Turnless mutating calls: local stdio mcp-bridge requests (direct loopback +
-    // local gatewaySecret + no proxy headers) are owned by the local MCP host's
-    // own confirmation UI and bypass the public-tunnel / ACP-turn gate ONLY when
-    // no ACP turn is active. All other turnless calls still require standby
-    // authorization or the funnel-gated yolo killswitch.
+    // local gatewaySecret + no proxy headers) are isolated from active ACP turns
+    // and owned by the local MCP host's own confirmation UI. All other turnless
+    // calls still require standby authorization or the funnel-gated yolo killswitch.
     let turnlessStandby = false;
     if (!turn && !readOnly && !localBridge) {
       const admission = await admitTurnlessMutation({
@@ -1004,11 +1045,6 @@ export function createNativeMcpGateway({
         recent.push(ts);
         dcrRegisterTimestamps.set(rlKey, recent);
 
-        if (dcrClients.size >= MAX_DCR_CLIENTS) {
-          sendJson(res, 429, { error: 'too_many_clients', error_description: `Maximum of ${MAX_DCR_CLIENTS} registered OAuth clients reached.` });
-          return;
-        }
-
         const input = JSON.parse((await readRawBody(req)) || '{}');
         const redirectUris = Array.isArray(input?.redirect_uris)
           ? input.redirect_uris.filter((u) => isAllowedRedirectUri(u))
@@ -1017,25 +1053,44 @@ export function createNativeMcpGateway({
           sendJson(res, 400, { error: 'invalid_redirect_uri', error_description: 'At least one HTTPS or loopback redirect_uri is required.' });
           return;
         }
+        if (dcrClients.size >= MAX_DCR_CLIENTS) {
+          let evicted = false;
+          for (const cid of dcrClients.keys()) {
+            if (!hasActiveTokensForClient(cid)) {
+              dcrClients.delete(cid);
+              evicted = true;
+              break;
+            }
+          }
+          if (!evicted && dcrClients.size >= MAX_DCR_CLIENTS) {
+            sendJson(res, 429, { error: 'too_many_clients', error_description: `Maximum of ${MAX_DCR_CLIENTS} registered OAuth clients reached.` });
+            return;
+          }
+        }
+        const tokenEndpointAuthMethod = typeof input.token_endpoint_auth_method === 'string' && input.token_endpoint_auth_method.trim()
+          ? input.token_endpoint_auth_method.trim()
+          : 'none';
         const clientId = `gwa_client_${randomUUID().replaceAll('-', '')}`;
-        const clientSecret = randomBytes(24).toString('base64url');
+        const clientSecret = tokenEndpointAuthMethod !== 'none'
+          ? randomBytes(24).toString('base64url')
+          : null;
         const clientName = typeof input.client_name === 'string' ? input.client_name.slice(0, 120) : 'Gemini Web Custom App';
         dcrClients.set(clientId, {
           clientId,
-          clientSecretHash: hashToken(clientSecret),
+          clientSecretHash: clientSecret ? hashToken(clientSecret) : null,
+          tokenEndpointAuthMethod,
           redirectUris,
           clientName,
         });
         savePersistedOAuthState();
         sendJson(res, 201, {
           client_id: clientId,
-          client_secret: clientSecret,
-          client_secret_expires_at: 0,
+          ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
           client_name: clientName,
           redirect_uris: redirectUris,
           grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'],
-          token_endpoint_auth_method: input.token_endpoint_auth_method || 'none',
+          token_endpoint_auth_method: tokenEndpointAuthMethod,
         });
         return;
       }
@@ -1059,11 +1114,7 @@ export function createNativeMcpGateway({
           return;
         }
         const registered = dcrClients.get(clientId);
-        if (!registered) {
-          sendJson(res, 400, { error: 'invalid_client', error_description: 'client_id is not registered.' });
-          return;
-        }
-        if (!registered.redirectUris.includes(redirectUri)) {
+        if (registered && !registered.redirectUris.includes(redirectUri)) {
           sendJson(res, 400, { error: 'invalid_redirect_uri', error_description: 'redirect_uri does not match registered client.' });
           return;
         }
@@ -1185,7 +1236,7 @@ export function createNativeMcpGateway({
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'Authorization code is invalid or expired.' });
             return;
           }
-          const clientCheck = verifyTokenClient(req, params, record.clientId);
+          const clientCheck = verifyTokenClient(req, params, record.clientId, { allowMissingClientId: true });
           if (!clientCheck.ok) {
             sendJson(res, 401, { error: clientCheck.error, error_description: clientCheck.error_description });
             return;
@@ -1223,18 +1274,30 @@ export function createNativeMcpGateway({
           const rt = String(params.refresh_token || '').trim();
           const oldHash = hashToken(rt);
           const rec = rt ? refreshTokens.get(oldHash) : null;
-          if (!rec || !Number.isFinite(rec.expiresAt) || ts >= rec.expiresAt) {
+          const effectiveExpiry = rec && Number.isFinite(rec.graceUntil)
+            ? Math.min(rec.expiresAt, rec.graceUntil)
+            : rec?.expiresAt;
+          if (!rec || !Number.isFinite(effectiveExpiry) || ts >= effectiveExpiry) {
             if (rt) refreshTokens.delete(oldHash);
             sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown or expired refresh_token.' });
             return;
           }
-          const clientCheck = verifyTokenClient(req, params, rec.clientId);
+          const clientCheck = verifyTokenClient(req, params, rec.clientId, { allowMissingClientId: true });
           if (!clientCheck.ok) {
             sendJson(res, 401, { error: clientCheck.error, error_description: clientCheck.error_description });
             return;
           }
-          // Rotate refresh_token and revoke the previous one
-          refreshTokens.delete(oldHash);
+          // Smooth rotation: keep the previous token hash valid only until its
+          // original graceUntil (zero plaintext persisted, never extended).
+          const nextGraceUntil = Number.isFinite(rec.graceUntil)
+            ? rec.graceUntil
+            : Math.min(rec.expiresAt, ts + REFRESH_TOKEN_GRACE_MS);
+          refreshTokens.set(oldHash, {
+            clientId: rec.clientId,
+            createdAt: rec.createdAt,
+            expiresAt: rec.expiresAt,
+            graceUntil: nextGraceUntil,
+          });
           const accessToken = `gwa_at_${randomBytes(32).toString('base64url')}`;
           const nextRefreshToken = `gwa_rt_${randomBytes(32).toString('base64url')}`;
           accessTokens.set(hashToken(accessToken), { clientId: rec.clientId, expiresAt: ts + ACCESS_TOKEN_TTL_MS });
